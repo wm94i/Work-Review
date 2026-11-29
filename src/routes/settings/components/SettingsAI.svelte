@@ -74,7 +74,7 @@
     text_model_provider_cache?: Partial<Record<ProviderId, ProviderConfigCache>>;
     task_model_routing?: TaskModelRoutingConfig;
     assistant_web_access_enabled: boolean;
-    assistant_search_provider: 'duckduckgo' | 'tavily' | 'bocha';
+    assistant_search_provider: 'duckduckgo' | 'tavily' | 'bocha' | 'keenable';
     assistant_search_api_key: string;
     memory_semantic_enabled: boolean;
     semantic_auto_index?: boolean;
@@ -1195,6 +1195,7 @@
               <option value="duckduckgo">{t('settingsAI.webAccess.providerFreeBing')}</option>
               <option value="tavily">Tavily</option>
               <option value="bocha">{t('settingsAI.webAccess.providerBocha')}</option>
+              <option value="keenable">Keenable</option>
             </select>
 
             {#if config.assistant_search_provider !== 'duckduckgo'}
@@ -1210,7 +1211,7 @@
             />
             {/if}
           </div>
-          <p class="settings-muted">{config.assistant_search_provider === 'duckduckgo' ? t('settingsAI.webAccess.duckDuckGoHint') : t('settingsAI.webAccess.keyHint')}</p>
+          <p class="settings-muted">{#if config.assistant_search_provider === 'duckduckgo'}{t('settingsAI.webAccess.duckDuckGoHint')}{:else if config.assistant_search_provider === 'keenable'}{t('settingsAI.webAccess.keenableHint')}{:else}{t('settingsAI.webAccess.keyHint')}{/if}</p>
 
           <!-- 联网搜索连通性测试 -->
           <div class="flex items-center gap-2 pt-1">

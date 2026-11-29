@@ -1186,6 +1186,7 @@ export default {
         searchKeyPlaceholder: 'Without a key: page reading / weather only',
         keyHint: 'Both Tavily and Bocha have free tiers — paste your API key here to enable web search.',
         duckDuckGoHint: 'Free, no key needed; searches are actually sent to Bing.',
+        keenableHint: 'Optional key. Without one, Work Review uses Keenable\'s public endpoint. Keyed and keyless requests are both logged under Keenable\'s default data policy; only an Enterprise zero-data-retention agreement differs.',
         testSearch: 'Test search',
         testOk: 'Working ({count} results, {ms}ms)',
         providerFreeBing: 'Free search (Bing, no key)',

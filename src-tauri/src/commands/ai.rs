@@ -798,6 +798,29 @@ pub async fn test_assistant_search(
                 .map(|a| a.len())
                 .unwrap_or(0)
         }
+        "keenable" => {
+            let mut req = client.post(if api_key.trim().is_empty() {
+                "https://api.keenable.ai/v1/search/public"
+            } else {
+                "https://api.keenable.ai/v1/search"
+            });
+            req = req.header("X-Keenable-Title", "Work Review");
+            if !api_key.trim().is_empty() {
+                req = req.header("X-API-Key", api_key.trim());
+            }
+            let resp: serde_json::Value = req
+                .json(&serde_json::json!({ "query": "connection test", "max_results": 1 }))
+                .send()
+                .await
+                .map_err(|e| AppError::Analysis(format!("搜索请求失败: {e}")))?
+                .json()
+                .await
+                .map_err(|e| AppError::Analysis(format!("搜索结果解析失败: {e}")))?;
+            if let Some(err) = resp["error"].as_str() {
+                return Err(AppError::Analysis(format!("搜索服务返回错误: {err}")));
+            }
+            resp["results"].as_array().map(|a| a.len()).unwrap_or(0)
+        }
         _ => {
             if api_key.trim().is_empty() {
                 return Err(AppError::Config("请先填写 Tavily API Key".to_string()));

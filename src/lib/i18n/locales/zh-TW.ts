@@ -1171,6 +1171,7 @@ export default {
         searchKeyPlaceholder: '未配置時僅可讀網頁/查天氣',
         keyHint: 'Tavily / 博查皆有免費額度，註冊後把 API Key 貼到這裡即可聯網搜尋。',
         duckDuckGoHint: '免費、無需 Key；搜尋請求實際發往 Bing。',
+        keenableHint: 'Key 可選。不填則走 Keenable 的公共介面。無論是否使用金鑰，搜尋請求均按 Keenable 的預設資料政策記錄；僅企業零資料保留協議例外。',
         testSearch: '測試搜尋',
         testOk: '可用（回傳 {count} 條，{ms}ms）',
         providerFreeBing: '免費搜尋（Bing，無需 Key）',

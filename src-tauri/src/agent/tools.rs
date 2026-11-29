@@ -103,7 +103,7 @@ pub enum ToolExecutor {
 /// 联网工具配置（来自 AppConfig，仅在用户显式开启联网能力时存在）。
 #[derive(Debug, Clone)]
 pub struct WebToolsConfig {
-    /// 搜索服务商："tavily" / "bocha" / "duckduckgo"（免费，无需 Key）
+    /// 搜索服务商："tavily" / "bocha" / "duckduckgo"（免费，无需 Key） / "keenable"
     pub provider: String,
     /// 搜索服务 API Key；为空时 web_search 不注册（网页读取/天气不依赖它）。
     /// DuckDuckGo 不需要 Key，走 search_key() 特判。
@@ -112,9 +112,19 @@ pub struct WebToolsConfig {
 
 impl WebToolsConfig {
     fn search_key(&self) -> Option<&str> {
-        // DuckDuckGo 是免费的，不需要 API Key，直接返回 Some（空串占位）
+        // DuckDuckGo 是免费的，不需要 API Key，直接返回 Some（空串占位）。
+        // Keenable 在用户主动选择时允许无 Key（走 keyless 公共接口）。
         if self.provider == "duckduckgo" {
             return Some("");
+        }
+        if self.provider == "keenable" {
+            return Some(
+                self.api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or(""),
+            );
         }
         self.api_key
             .as_deref()
@@ -2154,6 +2164,30 @@ async fn web_search_execute(ctx: &ToolContext<'_>, args: Value) -> Result<String
                 serde_json::from_slice(&bytes).map_err(|e| format!("搜索结果解析失败: {e}"))?;
             parse_bocha_results(&resp)
         }
+        "keenable" => {
+            let mut req = client.post(if key.is_empty() {
+                "https://api.keenable.ai/v1/search/public"
+            } else {
+                "https://api.keenable.ai/v1/search"
+            });
+            req = req.header("X-Keenable-Title", "Work Review");
+            if !key.is_empty() {
+                req = req.header("X-API-Key", key);
+            }
+            let mut raw_resp = req
+                .json(&json!({ "query": query, "max_results": 5 }))
+                .send()
+                .await
+                .map_err(|e| format!("搜索请求失败: {e}"))?;
+            if !raw_resp.status().is_success() {
+                return Err(format!("搜索服务返回 HTTP {}", raw_resp.status()));
+            }
+            let bytes =
+                read_response_bytes_capped(&mut raw_resp, MAX_SEARCH_API_BYTES, false).await?;
+            let resp: Value =
+                serde_json::from_slice(&bytes).map_err(|e| format!("搜索结果解析失败: {e}"))?;
+            parse_keenable_results(&resp)
+        }
         _ => {
             let mut raw_resp = client
                 .post("https://api.tavily.com/search")
@@ -2193,6 +2227,30 @@ fn parse_tavily_results(resp: &Value) -> Vec<(String, String, String)> {
                     let title = item["title"].as_str()?.to_string();
                     let url = item["url"].as_str().unwrap_or("").to_string();
                     let snippet = item["content"].as_str().unwrap_or("").to_string();
+                    Some((title, url, snippet))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Keenable 响应 → (标题, URL, 摘要) 列表（纯函数，可单测）。
+/// 正文在 snippet；description 为空。
+fn parse_keenable_results(resp: &Value) -> Vec<(String, String, String)> {
+    resp["results"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let title = item["title"].as_str()?.to_string();
+                    let url = item["url"].as_str().unwrap_or("").to_string();
+                    let snippet = item["snippet"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| item["description"].as_str())
+                        .unwrap_or("")
+                        .to_string();
                     Some((title, url, snippet))
                 })
                 .collect()
@@ -4683,6 +4741,32 @@ mod tests {
         assert!(formatted.contains("「rust」"));
         assert!(formatted.contains("1. 标题A"));
         assert!(formatted.contains("来源: https://b.com"));
+
+        let keenable = json!({
+            "results": [
+                {"title": "Rust 1.88 发布", "url": "https://blog.rust-lang.org/x", "snippet": "新版本说明", "description": ""},
+                {"title": "无摘要条目", "url": "https://example.com"}
+            ]
+        });
+        let parsed = parse_keenable_results(&keenable);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "Rust 1.88 发布");
+        assert_eq!(parsed[0].2, "新版本说明");
+        assert_eq!(parsed[1].2, "");
+    }
+
+    #[test]
+    fn keenable无需密钥也应注册web_search() {
+        let no_key = ToolRegistry::with_web_tools(&WebToolsConfig {
+            provider: "keenable".to_string(),
+            api_key: None,
+        });
+        assert!(tool_names(&no_key).iter().any(|n| n == "web_search"));
+        let with_key = ToolRegistry::with_web_tools(&WebToolsConfig {
+            provider: "keenable".to_string(),
+            api_key: Some("kee-test".to_string()),
+        });
+        assert!(tool_names(&with_key).iter().any(|n| n == "web_search"));
     }
 
     /// 异步工具经 execute 统一入口可执行（用无效参数走纯校验路径，不发网络请求）。
