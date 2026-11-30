@@ -3,6 +3,8 @@ node_modules/
 
 # Build output
 dist/
+/playwright-report/
+/test-results/
 src-tauri/target/
 test_uia/target/
 test_uia/*.txt

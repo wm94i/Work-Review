@@ -1018,6 +1018,7 @@ impl AgentExecutor {
             external_untrusted: false,
         };
 
+        let mut time_budget_exhausted = false;
         for _ in 0..max_iter {
             if let Err(err) = ensure_event_receiver_open(&event_tx) {
                 ledger
@@ -1040,57 +1041,10 @@ impl AgentExecutor {
                 });
             }
 
-            // 时长预算：只在新一轮开始前检查。剩余时间进入收束预留后，
-            // 先按需压缩上下文，再走无工具的最后一次模型调用，把已有工具结果收成答案。
+            // 时长与轮数预算共用循环外的收束路径，统一记录取消、失败和超时。
             if deadline.remaining() <= wrap_reserve {
-                maybe_compact_messages(&mut messages, &sys, &context_budget, &mut ledger).await;
-                let result = Self::wrap_up(
-                    model_config,
-                    &sys,
-                    &mut messages,
-                    &tool_context,
-                    tool_labels,
-                    &event_tx,
-                    &mut cancel_rx,
-                    deadline,
-                )
-                .await;
-                return match result {
-                    Ok((res, used_fallback)) => {
-                        if res.answer == CANCELLED_ANSWER {
-                            ledger
-                                .finish_async(RunStatus::Cancelled, Some(&res.answer), taint, None)
-                                .await;
-                        } else if used_fallback {
-                            ledger
-                                .finish_with_meta_async(
-                                    RunStatus::TimedOut,
-                                    Some(&res.answer),
-                                    taint,
-                                    Some("请求超过时长预算"),
-                                    true,
-                                )
-                                .await;
-                        } else {
-                            ledger
-                                .finish_with_meta_async(
-                                    RunStatus::Completed,
-                                    Some(&res.answer),
-                                    taint,
-                                    None,
-                                    true,
-                                )
-                                .await;
-                        }
-                        Ok(res)
-                    }
-                    Err(err) => {
-                        ledger
-                            .finish_async(RunStatus::Failed, None, taint, Some(&format!("{err:?}")))
-                            .await;
-                        Err(err)
-                    }
-                };
+                time_budget_exhausted = true;
+                break;
             }
 
             // 上下文预算检查与确定性压缩（保持 tool_call/tool_result 成对及角色交替）。
@@ -1511,7 +1465,7 @@ impl AgentExecutor {
             // 时长预算检查已上移到每轮开始处（超预算走 wrap_up 收束而非硬报超时）
         }
 
-        // ── 超过最大迭代次数：先按需压缩上下文，再走收束路径，把已有工具结果转成答案 ──
+        // ── 时长或最大轮数耗尽：压缩上下文后统一收束已有工具结果 ──
         maybe_compact_messages(&mut messages, &sys, &context_budget, &mut ledger).await;
         let result = Self::wrap_up(
             model_config,
@@ -1525,10 +1479,28 @@ impl AgentExecutor {
         )
         .await;
         match result {
-            Ok((res, _used_fallback)) => {
+            Ok((res, used_fallback)) => {
                 if res.answer == CANCELLED_ANSWER {
                     ledger
                         .finish_async(RunStatus::Cancelled, Some(&res.answer), taint, None)
+                        .await;
+                } else if used_fallback {
+                    let (status, reason) = if time_budget_exhausted || deadline.is_expired() {
+                        (RunStatus::TimedOut, "请求超过时长预算")
+                    } else {
+                        (
+                            RunStatus::Failed,
+                            "达到工具调用轮数上限，收束请求未生成有效回答",
+                        )
+                    };
+                    ledger
+                        .finish_with_meta_async(
+                            status,
+                            Some(&res.answer),
+                            taint,
+                            Some(reason),
+                            true,
+                        )
                         .await;
                 } else {
                     ledger
@@ -1544,8 +1516,14 @@ impl AgentExecutor {
                 Ok(res)
             }
             Err(err) => {
+                let status = match &err {
+                    AgentRunError::EventReceiverClosed | AgentRunError::EventDeliveryFailed(_) => {
+                        RunStatus::Cancelled
+                    }
+                    AgentRunError::Execution(_) => RunStatus::Failed,
+                };
                 ledger
-                    .finish_async(RunStatus::Failed, None, taint, Some(&format!("{err:?}")))
+                    .finish_async(status, None, taint, Some(&format!("{err:?}")))
                     .await;
                 Err(err)
             }
@@ -2584,6 +2562,181 @@ mod tests {
         msg.content = None;
         let only_calls = compaction_message_text(&msg);
         assert!(only_calls.contains("project_stats"));
+    }
+
+    #[tokio::test]
+    async fn 收束的事件桥关闭或终态拒收应保留取消账本状态() {
+        for reject_delivery in [false, true] {
+            let db = Database::new(std::path::Path::new(":memory:")).unwrap();
+            let mut model = ModelConfig::default_text();
+            model.endpoint.clear();
+            let (sender, mut receiver) = StreamEventSender::channel(1);
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+            let run = AgentExecutor::run(
+                "停止本次运行",
+                AssistantRequestMode::WorkReview,
+                &model,
+                &db,
+                None,
+                &[],
+                Some(0),
+                vec![],
+                vec![],
+                None,
+                AssistantRuntime {
+                    run_source: Some("desktop".into()),
+                    cancel: Some(cancel_rx),
+                    ..Default::default()
+                },
+                Some(sender),
+                Deadline::after(Duration::from_secs(10)),
+            );
+            let result = if reject_delivery {
+                let reject = async {
+                    let envelope = receiver.recv().await.unwrap();
+                    assert!(
+                        matches!(envelope.event, StreamEvent::Done { ref answer, .. } if answer == CANCELLED_ANSWER)
+                    );
+                    envelope
+                        .delivery_ack
+                        .unwrap()
+                        .send(Err("synthetic delivery failure".into()))
+                        .unwrap();
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::join!(run, reject)
+                })
+                .await
+                .unwrap();
+                assert!(matches!(result, Err(AgentRunError::EventDeliveryFailed(_))));
+                result
+            } else {
+                drop(receiver);
+                let result = tokio::time::timeout(Duration::from_secs(3), run)
+                    .await
+                    .unwrap();
+                assert!(matches!(result, Err(AgentRunError::EventReceiverClosed)));
+                result
+            };
+            assert!(result.is_err());
+            let runs = db.list_agent_runs(None, 10).unwrap();
+            assert_eq!(runs[0].status, "cancelled");
+            let trace = db.get_agent_run_trace(&runs[0].id).unwrap().unwrap();
+            assert_eq!(trace.events.last().unwrap().event_kind, "run_cancelled");
+            assert!(!trace
+                .events
+                .iter()
+                .any(|event| event.event_kind == "run_failed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn 默认八轮工具后收束失败或超时不得记为完成() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (stall, expected_status) in [(false, "failed"), (true, "timed_out")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_calls = Arc::clone(&calls);
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let mut release = Some(release_rx);
+                for round in 0..=8 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (body_start, length) = loop {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                            let length = String::from_utf8_lossy(&bytes[..pos])
+                                .lines()
+                                .find_map(|line| {
+                                    let (key, value) = line.split_once(':')?;
+                                    key.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            break (pos + 4, length);
+                        }
+                    };
+                    while bytes.len() < body_start + length {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    server_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if round == 8 && stall {
+                        let _ = release.take().unwrap().await;
+                        break;
+                    }
+                    let (message, finish) = if round < 8 {
+                        (
+                            serde_json::json!({
+                                "role": "assistant", "content": null,
+                                "tool_calls": [{ "id": format!("call-{round}"), "type": "function", "function": {
+                                    "name": "list_todos", "arguments": "{}"
+                                } }]
+                            }),
+                            "tool_calls",
+                        )
+                    } else {
+                        (
+                            serde_json::json!({ "role": "assistant", "content": "" }),
+                            "stop",
+                        )
+                    };
+                    let body = serde_json::json!({
+                        "id": "synthetic-wrap-up", "choices": [{ "message": message, "finish_reason": finish }]
+                    }).to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let db = Database::new(std::path::Path::new(":memory:")).unwrap();
+            let mut model = ModelConfig::default_text();
+            model.provider = work_review_core::config::AiProvider::OpenAI;
+            model.endpoint = format!("http://127.0.0.1:{port}/v1");
+            model.model = "synthetic-wrap-up".into();
+            model.api_key = Some("synthetic-test-key".into());
+            let result = AgentExecutor::run(
+                "查询待办并汇总",
+                AssistantRequestMode::WorkReview,
+                &model,
+                &db,
+                None,
+                &[],
+                None,
+                vec![],
+                vec![],
+                None,
+                AssistantRuntime {
+                    run_source: Some("routine:wrap-regression".into()),
+                    ..Default::default()
+                },
+                None,
+                Deadline::after(Duration::from_secs(15)),
+            )
+            .await
+            .unwrap();
+            assert!(!result.answer.is_empty());
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                9,
+                "必须实际走完默认八轮工具与最后一次收束"
+            );
+            let runs = db.list_agent_runs(None, 10).unwrap();
+            assert_eq!(runs[0].status, expected_status);
+            let trace = db.get_agent_run_trace(&runs[0].id).unwrap().unwrap();
+            assert_eq!(trace.events.last().unwrap().event_kind, "run_failed");
+            assert!(!trace
+                .events
+                .iter()
+                .any(|event| event.event_kind == "run_completed"));
+            let _ = release_tx.send(());
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

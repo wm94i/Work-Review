@@ -146,4 +146,4 @@ flowchart LR
 
 ## 12. 变更日志
 
-- 参见 [CHANGELOG.md](./CHANGELOG.md)。当前稳定版本：[1.2.0](./CHANGELOG.md#120---2026-11-27)，历史候选版 [1.2.0-rc.1](./CHANGELOG.md#120-rc1---2026-11-26) 保留。1.2.0 汇总 M1–M4、效率洞察与助手扩展（运行记录、个人技能、自动任务、外部 HTTP MCP）；SQLite Schema 为 4，升级、备份范围及已知验收边界见正式版记录。后续变更见 [Unreleased](./CHANGELOG.md#unreleased)。
+- 参见 [CHANGELOG.md](./CHANGELOG.md)。当前稳定版本：[1.2.1](./CHANGELOG.md#121---2026-11-28)；[1.2.2-rc.1](./CHANGELOG.md#122-rc1---2026-11-30) 是针对分类确认、助手执行和桌宠可靠性修复的测试版；关于页开启「接收测试版」后可检查到本版，不替换稳定版 Latest。SQLite Schema 保持 4，测试前备份完整数据目录及单独存储的技能、自主任务与 MCP 配置。后续变更见 [Unreleased](./CHANGELOG.md#unreleased)。

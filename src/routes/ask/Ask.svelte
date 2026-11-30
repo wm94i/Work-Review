@@ -26,6 +26,7 @@
   import { interceptExternalLinks } from '$lib/actions/externalLinks.ts';
   import { cache } from '../../lib/stores/cache.ts';
   import { trapFocus } from '$lib/utils/focusTrap.ts';
+  import { portalToBody } from '$lib/actions/portal.ts';
   import AgentHarnessDrawer from './AgentHarnessDrawer.svelte';
   import type { SkillMetadata } from './agentHarnessTypes.ts';
 
@@ -1380,6 +1381,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="fixed inset-0 z-[160] flex justify-end bg-slate-950/32 backdrop-blur-sm animate-fadeIn"
+    use:portalToBody
     role="presentation"
     on:click|self={() => (showConversationList = false)}
   >

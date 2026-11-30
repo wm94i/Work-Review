@@ -38,7 +38,7 @@ test('全局样式应提供 Magpie 风格统一强调色、分段轨道、保存
   assert.match(css, /@keyframes ui-save-flash-b/);
 
   // 5. 助手与暗色弹窗统一走共享令牌，不再使用割裂色系
-  assert.match(css, /\.ask-workbench-shell\s*\{[^}]*--ask-accent:\s*var\(--ui-accent\);/);
+  assert.match(css, /\.ask-workbench-shell,\s*\.ask-history-drawer\s*\{[^}]*--ask-accent:\s*var\(--ui-accent\);/);
   assert.match(css, /\.dark \.modal-panel\s*\{[^}]*background:\s*var\(--editorial-surface-featured\);/);
 });
 

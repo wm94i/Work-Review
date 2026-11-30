@@ -1,7 +1,7 @@
 {
   "name": "work-review",
   "private": true,
-  "version": "1.2.1",
+  "version": "1.2.2-rc.1",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -12,6 +12,7 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json --threshold error",
     "test:components": "vitest run",
+    "test:ui": "npm run build && playwright test",
     "test:frontend": "node --import tsx --test \"**/*.test.ts\" && npm run test:components",
     "verify:frontend": "npm run check && npm run test:frontend && npm run build",
     "preview": "vite preview",

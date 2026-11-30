@@ -414,6 +414,11 @@ pub(crate) fn update_app_config_with_source(
         }
         config.save(&config_path)?;
 
+        if previous_config.avatar_enabled != config.avatar_enabled
+            || previous_config.avatar_proactive_ai_enabled != config.avatar_proactive_ai_enabled
+        {
+            crate::avatar_proactive::cancel_pending();
+        }
         state.config = config.clone();
         state.storage_manager.update_config(config.storage.clone());
         state.screenshot_service.update_config(&config.storage);

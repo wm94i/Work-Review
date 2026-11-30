@@ -43,6 +43,8 @@ struct McpDiscoveryCacheEntry {
     config_fingerprint: [u8; 32],
     bridge: Option<Arc<McpToolBridge>>,
     expires_at: Instant,
+    reservation: Arc<()>,
+    pending: bool,
 }
 
 static MCP_DISCOVERY_CACHE: OnceLock<Mutex<HashMap<PathBuf, McpDiscoveryCacheEntry>>> =
@@ -533,15 +535,38 @@ impl McpToolBridge {
 
         let fingerprint = compute_discovery_fingerprint(blocked_self_port, &enabled_servers);
         let now = Instant::now();
-        if let Ok(mut guard) = mcp_discovery_cache().lock() {
+        let reservation = if let Ok(mut guard) = mcp_discovery_cache().lock() {
+            guard.retain(|_, entry| entry.expires_at > now);
             if let Some(entry) = guard.get(data_dir) {
-                if entry.expires_at > now && entry.config_fingerprint == fingerprint {
+                if !entry.pending && entry.config_fingerprint == fingerprint {
                     return entry.bridge.clone();
                 }
-                // 读路径遇到过期或指纹变化的条目立即移除，避免旧条目滞留内存。
                 guard.remove(data_dir);
             }
-        }
+            if guard.len() >= MCP_DISCOVERY_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            let reservation = Arc::new(());
+            guard.insert(
+                data_dir.to_path_buf(),
+                McpDiscoveryCacheEntry {
+                    config_fingerprint: fingerprint,
+                    bridge: None,
+                    expires_at: now + Duration::from_secs(MCP_DISCOVERY_EMPTY_CACHE_TTL_SECS),
+                    reservation: Arc::clone(&reservation),
+                    pending: true,
+                },
+            );
+            Some(reservation)
+        } else {
+            None
+        };
 
         let discovered = Self::discover_for_servers(enabled_servers, blocked_self_port)
             .await
@@ -552,26 +577,18 @@ impl McpToolBridge {
             Duration::from_secs(MCP_DISCOVERY_EMPTY_CACHE_TTL_SECS)
         };
 
-        if let Ok(mut guard) = mcp_discovery_cache().lock() {
+        if let (Some(reservation), Ok(mut guard)) = (reservation, mcp_discovery_cache().lock()) {
             let now_store = Instant::now();
-            guard.retain(|_, entry| entry.expires_at > now_store);
-            if guard.len() >= MCP_DISCOVERY_CACHE_MAX_ENTRIES && !guard.contains_key(data_dir) {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.expires_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
+            // 失效或后续发现会移除/替换占位，迟到的请求不能重新填入旧结果。
+            if let Some(entry) = guard
+                .get_mut(data_dir)
+                .filter(|entry| Arc::ptr_eq(&entry.reservation, &reservation))
+            {
+                entry.bridge = discovered.clone();
+                entry.expires_at = now_store + ttl;
+                entry.pending = false;
             }
-            guard.insert(
-                data_dir.to_path_buf(),
-                McpDiscoveryCacheEntry {
-                    config_fingerprint: fingerprint,
-                    bridge: discovered.clone(),
-                    expires_at: now_store + ttl,
-                },
-            );
+            guard.retain(|_, entry| entry.expires_at > now_store);
         }
 
         discovered
@@ -1075,6 +1092,124 @@ mod tests {
 
         let _ = server_task.await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn 主动失效后迟到的失败发现不得重新填入负缓存() {
+        use work_review_agent_harness::mcp_client::{
+            load_mcp_servers_from_dir, save_mcp_server_in_dir, SaveMcpClientServerInput,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let initializes = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&initializes);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
+        let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let count = Arc::clone(&count);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (body_start, length) = loop {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                            let length = String::from_utf8_lossy(&bytes[..pos])
+                                .lines()
+                                .find_map(|line| {
+                                    let (key, value) = line.split_once(':')?;
+                                    key.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            break (pos + 4, length);
+                        }
+                    };
+                    while bytes.len() < body_start + length {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    let request: Value =
+                        serde_json::from_slice(&bytes[body_start..body_start + length]).unwrap();
+                    let id = request.get("id").cloned().unwrap_or(Value::Null);
+                    let payload = match request["method"].as_str().unwrap() {
+                        "initialize" if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            entered.lock().await.take().unwrap().send(()).unwrap();
+                            release.lock().await.take().unwrap().await.unwrap();
+                            let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }
+                        }),
+                        "notifications/initialized" => {
+                            let _ = socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        "tools/list" => serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "tools": [{ "name": "ping", "inputSchema": { "type": "object" } }] }
+                        }),
+                        method => panic!("unexpected MCP fixture method: {method}"),
+                    };
+                    let body = payload.to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let root = std::env::temp_dir().join(format!("wr-mcp-cache-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        save_mcp_server_in_dir(
+            &root,
+            SaveMcpClientServerInput {
+                id: "race".into(),
+                name: "Synthetic MCP".into(),
+                endpoint: format!("http://127.0.0.1:{port}/mcp"),
+                enabled: true,
+                allow_localhost: true,
+                auth_token: None,
+            },
+        )
+        .unwrap();
+        let config = load_mcp_servers_from_dir(&root).pop().unwrap();
+        let first_root = root.clone();
+        let first = tokio::spawn(async move {
+            McpToolBridge::discover_cached_for_data_dir(&first_root, None).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(test_mcp_server_connection(&config, None).await.ok);
+        invalidate_mcp_discovery_cache(&root);
+        release_tx.send(()).unwrap();
+        assert!(first.await.unwrap().is_none());
+        let recovered = McpToolBridge::discover_cached_for_data_dir(&root, None)
+            .await
+            .expect("失效后的下一次提问应重新发现服务");
+        assert_eq!(initializes.load(Ordering::SeqCst), 3);
+        let cached = McpToolBridge::discover_cached_for_data_dir(&root, None)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&recovered, &cached));
+        assert_eq!(initializes.load(Ordering::SeqCst), 3);
+        invalidate_mcp_discovery_cache(&root);
+        server.abort();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

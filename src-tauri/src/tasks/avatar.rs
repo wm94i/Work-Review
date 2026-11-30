@@ -8,6 +8,63 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 const FOLLOWUP_SCAN_MIN_INTERVAL: Duration = Duration::from_secs(2);
+const FOLLOWUP_SESSIONS_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct FollowupScanGate {
+    pending: bool,
+    last_scan_at: Option<Instant>,
+}
+
+impl FollowupScanGate {
+    fn poll(&mut self, window_changed: bool, now: Instant) -> bool {
+        self.pending |= window_changed;
+        if self.pending
+            && self.last_scan_at.is_none_or(|last| {
+                now.saturating_duration_since(last) >= FOLLOWUP_SCAN_MIN_INTERVAL
+            })
+        {
+            self.pending = false;
+            self.last_scan_at = Some(now);
+            return true;
+        }
+        false
+    }
+}
+
+struct FollowupSessionsCache {
+    captured_at: Instant,
+    date_from: String,
+    privacy_signature: u64,
+    sessions: Arc<Vec<work_review_core::work_intelligence::WorkSession>>,
+}
+
+impl FollowupSessionsCache {
+    fn resolve(
+        cached: Option<Self>,
+        now: Instant,
+        date_from: &str,
+        privacy_signature: u64,
+        load: impl FnOnce() -> Result<
+            Vec<work_review_core::work_intelligence::WorkSession>,
+            work_review_core::error::AppError,
+        >,
+    ) -> Result<Self, work_review_core::error::AppError> {
+        if let Some(cached) = cached.filter(|entry| {
+            entry.date_from == date_from
+                && entry.privacy_signature == privacy_signature
+                && now.saturating_duration_since(entry.captured_at) < FOLLOWUP_SESSIONS_TTL
+        }) {
+            return Ok(cached);
+        }
+        Ok(Self {
+            captured_at: now,
+            date_from: date_from.to_string(),
+            privacy_signature,
+            sessions: Arc::new(load()?),
+        })
+    }
+}
 
 pub(crate) fn avatar_monitor_poll_interval_ms_for_platform(is_macos: bool, active: bool) -> u64 {
     if is_macos {
@@ -226,7 +283,6 @@ fn followup_nudge_ready(last_emitted_at: Option<Instant>, now: Instant) -> bool 
 
 pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: AppHandle) {
     const GOAL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
-    const FOLLOWUP_SESSIONS_TTL: Duration = Duration::from_secs(30);
     const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(3);
     const MAX_TICK_ELAPSED_MS: u64 = 5_000;
     const SLEEP_GAP_THRESHOLD_MS: u64 = 15_000;
@@ -272,40 +328,15 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
     let mut active_app_since_ms: u64 = task_start_ms;
     let mut last_proactive_app: Option<String> = None;
     // 待跟进会话缓存（含日期与隐私过滤签名）与切窗防抖，避免切标签时高频扫 480 条数据库记录
-    let mut cached_followup_sessions: Option<(
-        Instant,
-        String,
-        u64,
-        Arc<Vec<work_review_core::work_intelligence::WorkSession>>,
-    )> = None;
-    let mut last_followup_scan_at = Instant::now()
-        .checked_sub(FOLLOWUP_SCAN_MIN_INTERVAL)
-        .unwrap_or_else(Instant::now);
+    let mut cached_followup_sessions: Option<FollowupSessionsCache> = None;
+    let mut followup_scan = FollowupScanGate::default();
     let mut last_followup_emitted_at: Option<Instant> = None;
 
     loop {
-        // 先非阻塞回收已完成的主动 AI 任务结果
-        if proactive_handle.as_ref().is_some_and(|h| h.is_finished()) {
-            if let Some(handle) = proactive_handle.take() {
-                match handle.await {
-                    Ok(outcome) => {
-                        if let Some((mode, expires)) = outcome.mood {
-                            proactive_mood = Some((mode, expires));
-                        }
-                        next_proactive_check_ms = outcome.next_check_ms;
-                    }
-                    Err(err) => {
-                        log::warn!("桌宠主动开口后台任务异常结束: {err}");
-                        let now_ms = chrono::Local::now().timestamp_millis().max(0) as u64;
-                        next_proactive_check_ms = now_ms + 15 * 60_000;
-                    }
-                }
-            }
-        }
-
         let (
             avatar_enabled,
             avatar_proactive_ai_enabled,
+            proactive_generation,
             avatar_generating_report,
             avatar_opacity,
             avatar_preset,
@@ -322,6 +353,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             (
                 state_guard.config.avatar_enabled,
                 state_guard.config.avatar_proactive_ai_enabled,
+                avatar_proactive::current_generation(),
                 state_guard.avatar_generating_report,
                 state_guard.config.avatar_opacity,
                 state_guard.config.avatar_preset.clone(),
@@ -335,6 +367,43 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 state_guard.config.break_reminder_interval_minutes,
             )
         };
+
+        if !avatar_proactive_ai_enabled {
+            if let Some(handle) = proactive_handle.take() {
+                handle.abort();
+            }
+            proactive_mood = None;
+        }
+
+        // 模型任务只返回数据；发送前在配置锁内复核授权与代次，避免关闭后迟到提示。
+        if proactive_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = proactive_handle.take() {
+                match handle.await {
+                    Ok(outcome) => {
+                        let current = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if current.config.avatar_enabled
+                            && current.config.avatar_proactive_ai_enabled
+                            && current.is_recording
+                            && !current.is_paused
+                            && outcome.generation == avatar_proactive::current_generation()
+                        {
+                            if let Some(payload) = outcome.bubble {
+                                avatar_engine::emit_avatar_bubble(&app, &payload);
+                            }
+                            if let Some(mood) = outcome.mood {
+                                proactive_mood = Some(mood);
+                            }
+                            next_proactive_check_ms = outcome.next_check_ms;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("桌宠主动开口后台任务异常结束: {err}");
+                        let now_ms = chrono::Local::now().timestamp_millis().max(0) as u64;
+                        next_proactive_check_ms = now_ms + 15 * 60_000;
+                    }
+                }
+            }
+        }
 
         if idle_threshold_minutes != last_idle_threshold_minutes {
             idle_detector.set_threshold_minutes(idle_threshold_minutes);
@@ -384,6 +453,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             pending_avatar_state = None;
             pending_avatar_hits = 0;
             last_window_signature = None;
+            followup_scan = FollowupScanGate::default();
             recent_app_switches_ms.clear();
             avatar_nudge_runtime.recent_switches_ms.clear();
 
@@ -440,6 +510,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 pending_avatar_state = None;
                 pending_avatar_hits = 0;
                 last_window_signature = None;
+                followup_scan = FollowupScanGate::default();
                 recent_app_switches_ms.clear();
             }
             tokio::time::sleep(Duration::from_millis(800)).await;
@@ -649,11 +720,13 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             last_window_signature = Some(window_signature);
         }
 
-        if avatar_enabled && window_changed {
+        let scan_followups = followup_scan.poll(window_changed, now_instant);
+        if avatar_enabled && (window_changed || scan_followups) {
             let now = chrono::Local::now();
             let now_ts = now.timestamp();
             let now_ms = now.timestamp_millis().max(0) as u64;
-            let switch_nudge_ready = record_avatar_window_switch(&mut avatar_nudge_runtime, now_ms);
+            let switch_nudge_ready =
+                window_changed && record_avatar_window_switch(&mut avatar_nudge_runtime, now_ms);
             let date_from = (now - chrono::Duration::days(3))
                 .format("%Y-%m-%d")
                 .to_string();
@@ -671,20 +744,10 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 )
             };
 
-            if now_instant.saturating_duration_since(last_followup_scan_at)
-                >= FOLLOWUP_SCAN_MIN_INTERVAL
-            {
-                last_followup_scan_at = now_instant;
+            if scan_followups {
                 let privacy_sig =
                     compute_privacy_filter_signature(&ignored_apps, &excluded_domains);
-                let cached_sessions = cached_followup_sessions
-                    .as_ref()
-                    .filter(|(ts, cached_date, cached_sig, _)| {
-                        cached_date == &date_from
-                            && *cached_sig == privacy_sig
-                            && now_instant.saturating_duration_since(*ts) < FOLLOWUP_SESSIONS_TTL
-                    })
-                    .map(|(_, _, _, sessions)| Arc::clone(sessions));
+                let cached_sessions = cached_followup_sessions.take();
 
                 let active_window_clone = active_window.clone();
                 let persona_clone = persona.clone();
@@ -692,9 +755,12 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 let date_from_owned = date_from.clone();
 
                 let followup_result = tokio::task::spawn_blocking(move || {
-                    let sessions = match cached_sessions {
-                        Some(existing) => existing,
-                        None => {
+                    let cache = FollowupSessionsCache::resolve(
+                        cached_sessions,
+                        now_instant,
+                        &date_from_owned,
+                        privacy_sig,
+                        || {
                             let raw = database.get_recent_activities_without_ocr(
                                 Some(date_from_owned.as_str()),
                                 None,
@@ -705,26 +771,25 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                                 &ignored_apps,
                                 &excluded_domains,
                             );
-                            Arc::new(work_review_core::work_intelligence::build_work_sessions(
+                            Ok(work_review_core::work_intelligence::build_work_sessions(
                                 &filtered,
                             ))
-                        }
-                    };
+                        },
+                    )?;
                     let suggestion = crate::avatar_followup::find_followup_suggestion_from_sessions(
-                        &sessions,
+                        &cache.sessions,
                         &active_window_clone,
                         &persona_clone,
                         &manual_followups_clone,
                         now_ts,
                         now_ms,
                     );
-                    Ok::<_, work_review_core::error::AppError>((sessions, suggestion))
+                    Ok::<_, work_review_core::error::AppError>((cache, suggestion))
                 })
                 .await;
 
-                if let Ok(Ok((sessions, suggestion))) = followup_result {
-                    cached_followup_sessions =
-                        Some((now_instant, date_from, privacy_sig, sessions));
+                if let Ok(Ok((cache, suggestion))) = followup_result {
+                    cached_followup_sessions = Some(cache);
                     if let Some(payload) = suggestion {
                         let emit_now_ms = chrono::Local::now().timestamp_millis().max(0) as u64;
                         if crate::avatar_followup::should_emit_followup(
@@ -742,7 +807,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 }
             }
 
-            if followup_nudge_ready(last_followup_emitted_at, Instant::now()) {
+            if window_changed && followup_nudge_ready(last_followup_emitted_at, Instant::now()) {
                 if switch_nudge_ready {
                     avatar_engine::emit_avatar_bubble(
                         &app,
@@ -806,7 +871,6 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                         state_guard.config.effective_work_segments(),
                     )
                 };
-                let app_clone = app.clone();
                 let app_name = active_window.app_name.clone();
                 let persona_clone = avatar_persona.clone();
                 let locale_clone = locale.clone();
@@ -828,12 +892,12 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                         hour,
                         minute,
                     };
-                    avatar_proactive::decide_and_speak(
-                        &app_clone,
+                    avatar_proactive::decide(
                         &text_model,
                         &persona_clone,
                         &locale_clone,
                         &context,
+                        proactive_generation,
                     )
                     .await
                 }));
@@ -849,6 +913,58 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
 mod tests {
     use super::*;
     use work_review_core::config::{AppCategoryRule, CustomCategory};
+
+    #[test]
+    fn 快速切窗后停留也应在节流结束时补扫最新窗口() {
+        let start = Instant::now();
+        let mut gate = FollowupScanGate::default();
+        assert!(gate.poll(true, start));
+        assert!(!gate.poll(true, start + Duration::from_secs(1)));
+        assert!(gate.poll(false, start + Duration::from_secs(3)));
+        assert!(!gate.poll(false, start + Duration::from_secs(8)));
+        assert!(gate.poll(true, start + Duration::from_millis(8500)));
+        assert!(!gate.poll(true, start + Duration::from_secs(9)));
+        assert!(gate.poll(false, start + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn 持续命中跟进会话缓存不应延长原始有效期() {
+        let start = Instant::now();
+        let loads = std::cell::Cell::new(0);
+        let mut cached = None;
+        for elapsed in (0..=100).step_by(10) {
+            cached = Some(
+                FollowupSessionsCache::resolve(
+                    cached.take(),
+                    start + Duration::from_secs(elapsed),
+                    "2026-11-26",
+                    1,
+                    || {
+                        loads.set(loads.get() + 1);
+                        Ok(Vec::new())
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(loads.get(), 4, "持续扫描也应在 0/30/60/90 秒重新读取会话");
+        for (date, privacy_signature) in [("2026-11-27", 1), ("2026-11-27", 2)] {
+            cached = Some(
+                FollowupSessionsCache::resolve(
+                    cached.take(),
+                    start + Duration::from_secs(101),
+                    date,
+                    privacy_signature,
+                    || {
+                        loads.set(loads.get() + 1);
+                        Ok(Vec::new())
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(loads.get(), 6, "日期和隐私规则变化应立即刷新会话");
+    }
 
     #[test]
     fn 跟进提示的静默期应跨过未重新扫描会话的后续帧() {

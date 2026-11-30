@@ -3638,12 +3638,8 @@
   border-color: var(--ui-accent);
 }
 
-.ask-workbench-shell {
-  position: relative;
-  padding: 0.8rem 1.15rem 0;
-  background:
-    radial-gradient(circle at 50% -18%, rgba(79, 70, 229, 0.05), transparent 38%),
-    color-mix(in srgb, var(--editorial-surface-subtle) 48%, transparent);
+.ask-workbench-shell,
+.ask-history-drawer {
   --ask-border: var(--surface-border-subtle);
   --ask-border-strong: var(--surface-border-default);
   --ask-surface: rgba(255, 255, 255, 0.96);
@@ -3653,6 +3649,14 @@
   --ask-ink-3: var(--ui-muted);
   --ask-accent: var(--ui-accent);
   --ask-accent-soft: var(--ui-accent-soft);
+}
+
+.ask-workbench-shell {
+  position: relative;
+  padding: 0.8rem 1.15rem 0;
+  background:
+    radial-gradient(circle at 50% -18%, rgba(79, 70, 229, 0.05), transparent 38%),
+    color-mix(in srgb, var(--editorial-surface-subtle) 48%, transparent);
 }
 
 .ask-workbench-frame {
@@ -4412,7 +4416,8 @@
   opacity: 0.35;
 }
 
-.dark .ask-workbench-shell {
+.dark .ask-workbench-shell,
+.dark .ask-history-drawer {
   --ask-border: var(--surface-border-subtle);
   --ask-border-strong: var(--surface-border-default);
   --ask-surface: rgba(22, 27, 34, 0.94);
@@ -4422,6 +4427,9 @@
   --ask-ink-3: var(--ui-muted);
   --ask-accent: var(--ui-accent);
   --ask-accent-soft: var(--ui-accent-soft);
+}
+
+.dark .ask-workbench-shell {
   background:
     radial-gradient(circle at 50% -18%, rgba(129, 140, 248, 0.08), transparent 40%),
     color-mix(in srgb, var(--editorial-surface-subtle) 58%, transparent);

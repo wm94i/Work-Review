@@ -5,6 +5,7 @@
     type ConfirmTone,
   } from '$lib/stores/confirm.ts';
   import { trapFocus } from '$lib/utils/focusTrap.ts';
+  import { portalToBody } from '$lib/actions/portal.ts';
 
   const toneMap: Record<ConfirmTone, { iconBg: string; button: string }> = {
     info: {
@@ -26,15 +27,17 @@
 
   function handleKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape' && dialogState) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
       resolveConfirm(false);
     }
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window onkeydowncapture={handleKeydown} />
 
 {#if dialogState}
-  <div class="fixed inset-0 z-[200] flex items-center justify-center px-4 py-6 bg-slate-950/48 backdrop-blur-md animate-fadeIn">
+  <div use:portalToBody class="fixed inset-0 z-[200] flex items-center justify-center px-4 py-6 bg-slate-950/48 backdrop-blur-md animate-fadeIn">
     <div
       use:trapFocus
       class="w-full max-w-md rounded-[var(--radius-lg)] border border-slate-200 dark:border-[#30363d] bg-white dark:bg-[#161b22] shadow-2xl shadow-slate-950/24 dark:shadow-black/50 p-6"

@@ -111,6 +111,10 @@
   let lastInputMotionBeatAt = 0;
   let windowVisible = true;
   let positionSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingPositionSave: { x: number; y: number } | null = null;
+  let positionSaveInFlight: Promise<void> = Promise.resolve();
+  let expansionRequestSeq = 0;
+  let disposed = false;
   let suppressPositionSaveUntil = 0;
   let bubbleEdgeTimer: ReturnType<typeof setTimeout> | null = null;
   let bubbleEdgeRequestSeq = 0;
@@ -445,38 +449,34 @@
     options: AvatarExpansionOptions = {},
   ): Promise<void> {
     const { force = false } = options;
-
-    if (!force && avatarExpanded === expanded) {
-      return;
-    }
-    const previous = avatarExpanded;
+    if (disposed || (!force && avatarExpanded === expanded)) return;
     avatarExpanded = expanded;
+    const requestSeq = ++expansionRequestSeq;
     if (sizeCorrectionTimer !== null) {
       clearTimeout(sizeCorrectionTimer);
       sizeCorrectionTimer = null;
     }
     suppressNextResizeCorrection = true;
-    suppressPositionSaveUntil = Date.now() + 450;
     if (resizeGuardTimer !== null) {
       clearTimeout(resizeGuardTimer);
       resizeGuardTimer = null;
     }
     try {
+      await flushAvatarPositionSave();
+      if (disposed || requestSeq !== expansionRequestSeq) return;
+      suppressPositionSaveUntil = Date.now() + 450;
       await invoke('set_avatar_window_expanded', { expanded });
       void refreshBubbleEdge();
     } catch (e) {
-      if (!force) {
-        avatarExpanded = previous;
-      }
+      if (requestSeq === expansionRequestSeq) avatarExpanded = null;
       console.error('更新桌宠窗口尺寸失败:', e);
     } finally {
-      if (resizeGuardTimer !== null) {
-        clearTimeout(resizeGuardTimer);
+      if (!disposed && requestSeq === expansionRequestSeq) {
+        resizeGuardTimer = setTimeout(() => {
+          suppressNextResizeCorrection = false;
+          resizeGuardTimer = null;
+        }, 220);
       }
-      resizeGuardTimer = setTimeout(() => {
-        suppressNextResizeCorrection = false;
-        resizeGuardTimer = null;
-      }, 220);
     }
   }
 
@@ -834,30 +834,33 @@
     }
   }
 
-  function scheduleAvatarPositionSave(position: PhysicalPosition): void {
-    if (Date.now() < suppressPositionSaveUntil) {
-      return;
-    }
-
-    const nextX = Math.round(position.x);
-    const nextY = Math.round(position.y);
-    const nextKey = `${nextX},${nextY}`;
-
+  async function flushAvatarPositionSave(): Promise<void> {
     if (positionSaveTimer !== null) {
       clearTimeout(positionSaveTimer);
+      positionSaveTimer = null;
     }
-    positionSaveTimer = setTimeout(async () => {
-      if (nextKey === lastSavedPositionKey) {
-        return;
+    for (;;) {
+      const pending = pendingPositionSave;
+      pendingPositionSave = null;
+      if (pending && !disposed) {
+        const key = `${pending.x},${pending.y}`;
+        positionSaveInFlight = positionSaveInFlight.then(async () => {
+          if (disposed || key === lastSavedPositionKey) return;
+          await invoke('save_avatar_position', pending);
+          lastSavedPositionKey = key;
+        }).catch(e => console.error('保存桌宠位置失败:', e));
       }
+      const current = positionSaveInFlight;
+      await current;
+      if (!pendingPositionSave && current === positionSaveInFlight) return;
+    }
+  }
 
-      try {
-        await invoke('save_avatar_position', { x: nextX, y: nextY });
-        lastSavedPositionKey = nextKey;
-      } catch (e) {
-        console.error('保存桌宠位置失败:', e);
-      }
-    }, 240);
+  function scheduleAvatarPositionSave(position: PhysicalPosition): void {
+    if (Date.now() < suppressPositionSaveUntil || disposed) return;
+    pendingPositionSave = { x: Math.round(position.x), y: Math.round(position.y) };
+    if (positionSaveTimer !== null) clearTimeout(positionSaveTimer);
+    positionSaveTimer = setTimeout(() => { void flushAvatarPositionSave(); }, 240);
   }
 
   // 根据窗口在屏幕中的水平位置决定气泡朝向：靠近右侧时气泡向左展开，
@@ -907,7 +910,6 @@
   }
 
   onMount(() => {
-    let disposed = false;
     let unlistenState = () => {};
     let unlistenBubble = () => {};
     let unlistenFollowup = () => {};
@@ -1133,6 +1135,7 @@
       if (bubbleEdgeTimer !== null) clearTimeout(bubbleEdgeTimer);
       if (transitionTimer !== null) clearTimeout(transitionTimer);
       if (positionSaveTimer !== null) clearTimeout(positionSaveTimer);
+      pendingPositionSave = null;
       if (motionTimer !== null) clearTimeout(motionTimer);
       if (sizeCorrectionTimer !== null) clearTimeout(sizeCorrectionTimer);
       if (resizeGuardTimer !== null) clearTimeout(resizeGuardTimer);

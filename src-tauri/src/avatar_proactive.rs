@@ -5,9 +5,22 @@
 //! 没配模型时整条链路由主循环短路，本模块不会被调用。
 
 use crate::agent::model::{chat_with_tools, Message};
-use crate::avatar_engine::{emit_avatar_bubble, AvatarBubblePayload};
-use tauri::AppHandle;
+use crate::avatar_engine::AvatarBubblePayload;
+use std::sync::OnceLock;
 use work_review_core::config::ModelConfig;
+
+fn generation_sender() -> &'static tokio::sync::watch::Sender<u64> {
+    static GENERATION: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+    GENERATION.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+pub(crate) fn current_generation() -> u64 {
+    *generation_sender().borrow()
+}
+
+pub(crate) fn cancel_pending() {
+    generation_sender().send_modify(|generation| *generation = generation.wrapping_add(1));
+}
 
 /// 喂给 LLM 的当前工作状态快照。
 pub struct ProactiveContext {
@@ -22,6 +35,8 @@ pub struct ProactiveContext {
 
 /// 一次主动开口判断的结果。
 pub struct ProactiveOutcome {
+    pub generation: u64,
+    pub bubble: Option<AvatarBubblePayload>,
     /// (覆盖的 mode, 过期时间戳 ms)。None 表示不覆盖表情。
     pub mood: Option<(String, u64)>,
     /// 下次该再来问 LLM 的时间戳 ms。
@@ -52,30 +67,42 @@ const FALLBACK_NEXT_CHECK_MIN: u64 = 15;
 
 /// 调一次 LLM，决定要不要主动开口。
 /// 错误 / JSON 解析失败一律回退为"闭嘴 + 15 分钟后再问"，绝不 panic。
-pub async fn decide_and_speak(
-    app: &AppHandle,
+pub async fn decide(
     text_model: &ModelConfig,
     avatar_persona: &str,
     locale: &str,
     context: &ProactiveContext,
+    generation: u64,
 ) -> ProactiveOutcome {
+    let mut cancellation = generation_sender().subscribe();
+    if *cancellation.borrow() != generation {
+        return fallback(
+            chrono::Local::now().timestamp_millis().max(0) as u64,
+            generation,
+        );
+    }
     let system = build_system_prompt(avatar_persona, locale);
     let event = build_event_prompt(context, avatar_persona);
-
-    let response = match chat_with_tools(
-        text_model,
-        &system,
-        &[Message::user(&event)],
-        &[],
-        crate::agent::deadline::Deadline::after(std::time::Duration::from_secs(120)),
-    )
-    .await
-    {
+    let messages = [Message::user(&event)];
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.changed() => {
+            return fallback(chrono::Local::now().timestamp_millis().max(0) as u64, generation);
+        }
+        result = chat_with_tools(
+            text_model,
+            &system,
+            &messages,
+            &[],
+            crate::agent::deadline::Deadline::after(std::time::Duration::from_secs(120)),
+        ) => result,
+    };
+    let response = match response {
         Ok(r) => r,
         Err(e) => {
             log::warn!("桌宠主动开口 LLM 调用失败: {e}");
             let completed_ms = chrono::Local::now().timestamp_millis().max(0) as u64;
-            return fallback(completed_ms);
+            return fallback(completed_ms, generation);
         }
     };
 
@@ -86,7 +113,7 @@ pub async fn decide_and_speak(
         Some(p) => p,
         None => {
             log::debug!("桌宠主动开口返回非 JSON，跳过: {content}");
-            return fallback(now_ms);
+            return fallback(now_ms, generation);
         }
     };
 
@@ -98,6 +125,8 @@ pub async fn decide_and_speak(
 
     if !parsed.speak || parsed.text.trim().is_empty() {
         return ProactiveOutcome {
+            generation,
+            bubble: None,
             mood: None,
             next_check_ms,
         };
@@ -109,27 +138,26 @@ pub async fn decide_and_speak(
         parsed.tone.trim().to_string()
     };
 
-    emit_avatar_bubble(
-        app,
-        &AvatarBubblePayload {
-            message: parsed.text.trim().to_string(),
-            tone: tone.clone(),
-            persistent: false,
-            duration_ms: Some(BUBBLE_DURATION_MS),
-            clear: false,
-        },
-    );
-
     let mood = tone_to_mode(&tone).map(|m| (m, now_ms + MOOD_DURATION_MS));
 
     ProactiveOutcome {
+        generation,
+        bubble: Some(AvatarBubblePayload {
+            message: parsed.text.trim().to_string(),
+            tone,
+            persistent: false,
+            duration_ms: Some(BUBBLE_DURATION_MS),
+            clear: false,
+        }),
         mood,
         next_check_ms,
     }
 }
 
-fn fallback(now_ms: u64) -> ProactiveOutcome {
+fn fallback(now_ms: u64, generation: u64) -> ProactiveOutcome {
     ProactiveOutcome {
+        generation,
+        bubble: None,
         mood: None,
         next_check_ms: now_ms + FALLBACK_NEXT_CHECK_MIN * 60_000,
     }
@@ -298,6 +326,65 @@ fn tone_to_mode(tone: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 关闭主动ai应取消在途模型且旧代次不能在重新开启后复用() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !headers.windows(4).any(|part| part == b"\r\n\r\n") {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                headers.extend_from_slice(&chunk[..count]);
+            }
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.await;
+        });
+        let mut model = ModelConfig::default_text();
+        model.provider = work_review_core::config::AiProvider::OpenAI;
+        model.endpoint = format!("http://127.0.0.1:{port}/v1");
+        model.model = "proactive-cancellation-fixture".into();
+        let context = ProactiveContext {
+            app_name: "Synthetic Editor".into(),
+            active_minutes: 5,
+            work_seconds_today: 300,
+            recent_switches: 0,
+            is_idle: false,
+            hour: 10,
+            minute: 30,
+        };
+        let generation = current_generation();
+        let request = decide(&model, "assistant", "zh-CN", &context, generation);
+        tokio::pin!(request);
+        tokio::select! {
+            _ = &mut request => panic!("服务尚未响应，模型请求不应提前完成"),
+            entered = tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx) => {
+                entered.unwrap().unwrap();
+            }
+        }
+        cancel_pending();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), &mut request)
+            .await
+            .unwrap();
+        assert!(outcome.bubble.is_none());
+        assert!(outcome.mood.is_none());
+        assert_ne!(outcome.generation, current_generation());
+        let stale = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            decide(&model, "assistant", "zh-CN", &context, generation),
+        )
+        .await
+        .expect("旧代次必须在发起网络请求前退出");
+        assert!(stale.bubble.is_none());
+        release_tx.send(()).unwrap();
+        server.await.unwrap();
+    }
 
     #[test]
     fn parse_reply_plain_json() {

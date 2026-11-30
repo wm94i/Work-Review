@@ -241,7 +241,9 @@ Work Review 的核心始終是**本地記錄**。AI 的作用是讓記錄更容�
 - 更新請下載便攜 ZIP，退出後替換 EXE 並保留原 `Data`，不要執行安裝版更新程式。便攜模式不能切換至外部資料目錄；退出並備份、移走 `Data` 後可恢復本機原有目錄。
 - WebView2 快取、自動啟動註冊及使用者選擇的外部匯出路徑仍由系統管理；`Data` 可能含 API Key，請勿公開分享。
 
-**[v1.2.0 正式版](https://github.com/wm94i/Work-Review/releases/tag/v1.2.0) 提供 Windows 安裝包與便攜 ZIP；升級內容及相容說明見[變更記錄](./CHANGELOG.md#120---2026-11-27)。**
+**[v1.2.1 正式版](https://github.com/wm94i/Work-Review/releases/tag/v1.2.1) 提供 Windows 安裝包與便攜 ZIP；升級內容及相容說明見[變更記錄](./CHANGELOG.md#121---2026-11-28)。**
+
+[v1.2.2-rc.1](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.1) 用於測試分類確認（#194）、助手執行和桌寵可靠性修復。在關於頁開啟「接收測試版」後使用檢查更新按鈕取得；測試更新需確認，便攜版與 Linux 按提示前往發布頁。測試前備份完整資料目錄，正式版 Latest 保持 1.2.1。詳見 [RC 說明](./docs/release-notes/v1.2.2-rc.1-tw.md)。
 
 > **Windows 11 智慧型應用程式控制**：目前 Windows 套件未設定商業 Authenticode 簽章，系統可能封鎖啟動。請從官方發布頁下載；受管理裝置請遵循管理員政策。詳見 [#139](https://github.com/wm94i/Work-Review/issues/139)。
 

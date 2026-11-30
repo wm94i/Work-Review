@@ -25,8 +25,18 @@ jobs:
         run: npm run check
       - name: 全量前端测试
         run: npm run test:frontend
-      - name: 生产构建
-        run: npm run build
+      - name: 安装浏览器测试依赖
+        run: npx playwright install --with-deps chromium --only-shell
+      - name: 生产构建与真实 App 浏览器回归
+        run: npm run test:ui
+      - name: 保留浏览器失败现场
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-ui-failures
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
 
   backend:
     name: Rust 检查与测试（${{ matrix.platform }}）

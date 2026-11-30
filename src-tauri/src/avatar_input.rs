@@ -2389,6 +2389,16 @@ pub fn start_avatar_input_monitor(app: &AppHandle) {
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn start_avatar_input_monitor(_app: &AppHandle) {}
 
+#[cfg(any(target_os = "macos", test))]
+fn cleanup_stopped_input_monitor(stopped_generation: u64, cleanup: impl FnOnce()) {
+    let _guard = INPUT_MONITOR_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if INPUT_MONITOR_GEN.load(Ordering::SeqCst) == stopped_generation {
+        cleanup();
+    }
+}
+
 /// 停止全局键鼠输入监听与桥接任务，释放平台 Hook / NSEvent Monitor / X11 Display。
 pub fn stop_avatar_input_monitor(app: &AppHandle) {
     #[cfg(target_os = "windows")]
@@ -2399,19 +2409,22 @@ pub fn stop_avatar_input_monitor(app: &AppHandle) {
         INPUT_MONITOR_GEN.fetch_add(1, Ordering::SeqCst);
         INPUT_BRIDGE_GEN.fetch_add(1, Ordering::SeqCst);
         INPUT_MONITOR_STARTED.store(false, Ordering::SeqCst);
+        clear_avatar_input_state();
         WINDOWS_HOOK_THREAD_ID.swap(0, Ordering::AcqRel)
     };
     #[cfg(not(target_os = "windows"))]
-    {
+    let _stopped_generation = {
         let _guard = INPUT_MONITOR_LIFECYCLE_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        INPUT_MONITOR_GEN.fetch_add(1, Ordering::SeqCst);
+        let stopped_generation = INPUT_MONITOR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         INPUT_BRIDGE_GEN.fetch_add(1, Ordering::SeqCst);
         INPUT_MONITOR_STARTED.store(false, Ordering::SeqCst);
-    }
-
-    clear_avatar_input_state();
+        #[cfg(target_os = "macos")]
+        INPUT_MONITOR_RETRY_GEN.fetch_add(1, Ordering::SeqCst);
+        clear_avatar_input_state();
+        stopped_generation
+    };
 
     #[cfg(target_os = "windows")]
     {
@@ -2426,9 +2439,11 @@ pub fn stop_avatar_input_monitor(app: &AppHandle) {
 
     #[cfg(target_os = "macos")]
     {
-        INPUT_MONITOR_RETRY_GEN.fetch_add(1, Ordering::SeqCst);
-        let _ = app.run_on_main_thread(|| unsafe {
-            remove_macos_input_monitors();
+        let _ = app.run_on_main_thread(move || {
+            cleanup_stopped_input_monitor(_stopped_generation, || {
+                // SAFETY: 在 AppKit 主线程且仍属于当前停止代次，句柄未交给新监听。
+                unsafe { remove_macos_input_monitors() };
+            });
         });
     }
 
@@ -3086,15 +3101,20 @@ mod tests {
         );
 
         // 模拟 stop 后立即重启进入新代次 gen2
-        {
+        let stopped_generation = {
             let _lock = INPUT_MONITOR_LIFECYCLE_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            INPUT_MONITOR_GEN.fetch_add(1, Ordering::SeqCst);
+            let stopped = INPUT_MONITOR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             INPUT_MONITOR_STARTED.store(false, Ordering::SeqCst);
-        }
+            stopped
+        };
         let gen2 = try_claim_input_monitor_generation().expect("停止后重启应获得新代次");
         assert!(gen2 > gen1);
+
+        let removed = std::cell::Cell::new(false);
+        cleanup_stopped_input_monitor(stopped_generation, || removed.set(true));
+        assert!(!removed.get(), "迟到的主线程停止闭包不得移除新监听");
 
         // 旧代次 gen1 迟到退出不得把 gen2 的 STARTED 复位为 false
         release_input_monitor_generation(gen1);
@@ -3103,6 +3123,8 @@ mod tests {
         // 新代次 gen2 正常退出才复位
         release_input_monitor_generation(gen2);
         assert!(!INPUT_MONITOR_STARTED.load(Ordering::SeqCst));
+        cleanup_stopped_input_monitor(gen2, || removed.set(true));
+        assert!(removed.get(), "当前停止代次应正常清理");
         AVATAR_ENABLED_FLAG.store(false, Ordering::SeqCst);
     }
 

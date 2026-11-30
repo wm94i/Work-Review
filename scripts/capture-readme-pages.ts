@@ -8,6 +8,7 @@ import { access, mkdir, readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseTimelineActivities } from '../src/routes/timeline/timelineData.ts';
 
 export const CAPTURE_TIMEZONE = 'Asia/Shanghai';
 const CAPTURE_DATE = '2026-07-28';
@@ -250,6 +251,9 @@ export function validateCaptureFixtures(): void {
       throw new Error(`README 模拟网站 ${domain.domain} 的页面时长不一致`);
     }
   }
+  for (const { locale } of LOCALES) {
+    parseTimelineActivities(buildTimelineActivities(locale));
+  }
 }
 
 const previousStats = {
@@ -318,7 +322,6 @@ function buildTimelineActivities(locale: CaptureLocale) {
     app_name: item.app,
     window_title: timelineTitles[locale][index] ?? item.app,
     screenshot_path: `readme-capture-${item.id}.png`,
-    screenshot_url: null,
     ocr_text: null,
     category: item.category,
     duration: item.duration,
@@ -496,13 +499,14 @@ function mockPayload(locale: CaptureLocale) {
 
 type CaptureMockPayload = ReturnType<typeof mockPayload>;
 
-async function installTauriMock(
+export async function installTauriMock(
   context: BrowserContext,
-  locale: CaptureLocale
+  locale: CaptureLocale,
+  theme: 'light' | 'dark' = 'light',
 ): Promise<void> {
   await context.addInitScript<CaptureMockPayload>((mock) => {
     window.localStorage.setItem('work-review.locale', mock.locale);
-    window.localStorage.setItem('theme', 'light');
+    window.localStorage.setItem('theme', mock.config.theme);
 
     const callbacks = new Map<number, TauriCallback>();
     let callbackId = 1;
@@ -583,6 +587,8 @@ async function installTauriMock(
           case 'get_categories':
             return structuredClone(mock.categories);
           case 'get_semantic_categories':
+            return ['编码开发', '内容撰写', '资料阅读', '资料调研', '任务规划', '设计创作', 'AI 协作', '即时聊天', '会议沟通', '视频内容', '音乐音频', '休息娱乐', '未知活动']
+              .map(name => ({ key: name, name, is_system: name === '未知活动' }));
           case 'get_custom_semantic_categories':
             return [];
           case 'list_assistant_conversations':
@@ -642,7 +648,7 @@ async function installTauriMock(
         }
       },
     };
-  }, mockPayload(locale));
+  }, { ...mockPayload(locale), config: { ...config, theme } });
 }
 
 async function waitForStablePage(page: Page, selector: string): Promise<void> {

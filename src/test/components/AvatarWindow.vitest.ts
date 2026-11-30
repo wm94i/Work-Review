@@ -44,11 +44,19 @@ vi.mock('@tauri-apps/api/event', () => ({
 import AvatarWindow from '../../routes/avatar/AvatarWindow.svelte';
 
 const expansionCalls: boolean[] = [];
+const positionCalls: { x: number; y: number }[] = [];
+const callOrder: string[] = [];
+let positionBarrier: Promise<void> | null = null;
 
 beforeEach(() => {
   vi.useFakeTimers();
   events.clear();
   expansionCalls.length = 0;
+  positionCalls.length = 0;
+  callOrder.length = 0;
+  positionBarrier = null;
+  callbacks.resized = null;
+  callbacks.moved = null;
   native.outerPosition.mockResolvedValue({ x: 50, y: 50 });
   native.outerPosition.mockClear();
   vi.stubGlobal('ResizeObserver', class {
@@ -63,8 +71,14 @@ beforeEach(() => {
       isIdle: true, isGeneratingReport: false, avatarOpacity: 0.82,
       avatarPreset: 'original-standard', avatarPersona: 'assistant', avatarBodyHidden: true,
     };
+    if (command === 'save_avatar_position') {
+      positionCalls.push(args as { x: number; y: number });
+      callOrder.push('position');
+      return positionBarrier;
+    }
     if (command === 'set_avatar_window_expanded') {
       expansionCalls.push((args as { expanded: boolean }).expanded);
+      callOrder.push('expansion');
       return null;
     }
     if (command === 'set_avatar_interactive_regions' || command === 'persist_avatar_position') return null;
@@ -85,7 +99,56 @@ async function mountReady() {
   return view;
 }
 
+async function showFollowup() {
+  events.get('avatar-followup-suggestion')?.({ payload: {
+    projectKey: 'project', date: '2026-11-27', title: '继续处理任务',
+    sourceApp: 'Editor', sourceTitle: 'Task', intentLabel: '跟进',
+    confidence: 0.9, sessionAgeHours: 2, persona: 'assistant',
+  } });
+  await tick();
+  await vi.advanceTimersByTimeAsync(0);
+}
+
 describe('Avatar window resize and movement', () => {
+  it('saves a queued manual position before expansion and cancels its late timer', async () => {
+    await mountReady();
+    callOrder.length = 0;
+    callbacks.moved?.({ payload: { x: 1650, y: 820 } });
+    await vi.advanceTimersByTimeAsync(60);
+    await showFollowup();
+    expect(callOrder).toEqual(['position', 'expansion']);
+    expect(positionCalls).toEqual([{ x: 1650, y: 820 }]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(positionCalls).toHaveLength(1);
+  });
+
+  it('waits for an in-flight position save before creating the expansion anchor', async () => {
+    await mountReady();
+    let release!: () => void;
+    positionBarrier = new Promise<void>(resolve => { release = resolve; });
+    callbacks.moved?.({ payload: { x: 1650, y: 820 } });
+    await vi.advanceTimersByTimeAsync(240);
+    expect(positionCalls).toHaveLength(1);
+    await showFollowup();
+    expect(expansionCalls).toEqual([false]);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(expansionCalls).toEqual([false, true]);
+  });
+
+  it('does not resize an unmounted window after a delayed position save', async () => {
+    const view = await mountReady();
+    let release!: () => void;
+    positionBarrier = new Promise<void>(resolve => { release = resolve; });
+    callbacks.moved?.({ payload: { x: 1650, y: 820 } });
+    await vi.advanceTimersByTimeAsync(240);
+    await showFollowup();
+    await view.unmount();
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(expansionCalls).toEqual([false]);
+  });
+
   it('cancels a queued size correction when a followup expands the window', async () => {
     await mountReady();
     expect(expansionCalls).toEqual([false]);

@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.2.2-rc.1] - 2026-11-30
+
+分类交互与助手、桌宠可靠性修复测试版，包含 #194 及本轮整体检查确认的问题。正式版 Latest 保持 `v1.2.1`。现有用户可在关于页开启「接收测试版」，再使用检查更新按钮获取本版；测试更新需确认。Windows 便携版与 Linux 按提示从发布页手动下载，测试前备份完整数据目录。
+
+### 修复
+- 全局确认框挂到页面最外层，修复网站分类菜单和时间线详情遮挡确认按钮的问题（#194）；Escape 仅取消当前确认，助手扩展与历史会话抽屉覆盖完整窗口并保留主题样式。
+- MCP 发现缓存按请求占位校验回填，失效或后续发现开始后，迟到的旧结果不能重新覆盖缓存。
+- 时长预算与工具轮数上限共用执行器收束流程，最后一次模型回复失败或超时分别记录 `failed` / `timed_out`；收束时事件桥关闭或停止终态投递失败均保留 `cancelled` 状态。
+- 桌宠快速切窗后停留也会补扫最后一个窗口；会话缓存命中不延长有效期，日期或隐私过滤变化时刷新。
+- macOS 迟到的输入监听停止操作只清理对应代次；展开前完成待保存的人工位置，避免迟到写入破坏收起锚点。
+- 关闭桌宠主动 AI 时取消在途请求，并在发送提示前复核配置与代次，阻止迟到的气泡和情绪更新。
+
+### 回归验证
+- 新增使用生产构建及真实 App 外壳的浅色/深色浏览器流程，检查分类确认/取消、时间线放大与删除确认、助手抽屉边界和键盘焦点，并接入前端 CI。
+- 本机 Windows 已通过 Node 22 / npm 10 环境下的 800 项 Node 测试、25 项组件测试、6 项浏览器流程，976 项 Rust 测试（另 3 项忽略），以及类型检查、生产构建、fmt、warnings-denied check 与 Clippy。发布仍须通过当前提交的跨平台 CI、安全审计和五平台打包门禁。
+
+### 测试与数据
+- 相对 `1.2.1` 不增加数据库迁移或配置变更，SQLite Schema 保持 4。测试前备份完整数据目录；内置备份不包含 `skills/`、`agent_routines.json` 和 `mcp_clients.json`，请另行安全备份。
+- Windows 便携版手动下载 ZIP，完全退出后替换 EXE 并保留原 `Data`；不要运行安装版更新器或用包内空目录覆盖已有数据。
+- 浏览器回归使用合成原生接口数据；macOS / Linux 真机、混合 DPI、锁屏 / 休眠恢复、安装升级及真实第三方 MCP 验收仍未完成。macOS 仍为 ad-hoc 签名，可能需要重新授权。
+
 ## [1.2.1] - 2026-11-28
 
 维护更新，重点提升桌宠稳定性与启动性能、完善助手扩展（Personal Agent Harness）执行语义与安全边界，并优化时间线详情交互与浏览器 URL 采集。
@@ -12,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 助手扩展（Personal Agent Harness）可靠性与安全
 - **自主任务状态语义修正**：修复配置可用 AI 模型但调用失败降级时仍被误报 `completed` 的问题；绑定了个人技能的自主任务在缺少可用 AI 模型（如未授权云模型）时明确报 `failed` 并说明原因；透传账本的 `timed_out` / `failed` / `cancelled` 终态，未授权云模型降级为本机统计时在摘要中显式标注；修正每日定时判定改用 `.earliest()` 避免夏令时歧义。
 - **个人技能建议工具生效与边界加固**：`allowed_tools`（兼容 `allowed-tools` 连字符写法，并按合法工具名校验过滤）现会注入技能目录提示词与 `load_skill` 正文；`load_skill` 同时中和正文内嵌的伪造开始/结束边界前缀。
-- **外部 MCP 发现缓存与脱敏**：桌面工作复盘的外部 MCP 发现新增短时 TTL 缓存（命中 60 秒、空结果/离线 20 秒），按 `(data_dir, blocked_self_port, enabled_servers)` 的 SHA-256 指纹校验（静态缓存不滞留明文 Token，过期项在读路径即时清理），并在保存、删除或连通性测试完成后主动失效，减少每轮对话重复握手与离线服务阻塞。
+- **外部 MCP 发现缓存与脱敏**：桌面工作复盘的外部 MCP 发现新增短时 TTL 缓存（命中 60 秒、空结果/离线 20 秒），按 `(data_dir, blocked_self_port, enabled_servers)` 的 SHA-256 指纹校验（缓存键不滞留明文 Token，过期项在读路径即时清理），并在保存、删除或连通性测试完成后主动失效，减少每轮对话重复握手与离线服务阻塞。
 - **执行器账本、超时与产物边界修复**：`RunLedgerRecorder` 异步热路径的 SQLite 写入迁入 `tokio::task::spawn_blocking` 并记录任务异常告警；请求时长预算耗尽触发兜底文案时正确写入 `RunStatus::TimedOut`；上下文压缩估算同时计入 assistant 文本与 `tool_calls`；`read_run_artifact` 按原始来源工具采用 fail-closed 信任边界（外部联网、外部 MCP 与未知工具产物保持 `<<<外部内容开始>>>` 边界且不重复包裹）。
 
 ### 修复与体验

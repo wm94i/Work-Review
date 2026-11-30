@@ -868,7 +868,8 @@ test('桌宠窗口应在继续提醒卡片出现/消失时动态扩展原生窗�
   assert.match(windowSource, /syncAvatarExpansion\(followup != null\)/);
   assert.match(windowSource, /avatarExpanded === expanded/);
   assert.match(windowSource, /let avatarExpanded = null/);
-  assert.match(windowSource, /avatarExpanded = previous/);
+  assert.match(windowSource, /requestSeq !== expansionRequestSeq/);
+  assert.match(windowSource, /requestSeq === expansionRequestSeq\) avatarExpanded = null/);
   assert.match(commandsSource, /pub async fn set_avatar_window_expanded/);
   assert.match(commandsSource, /apply_avatar_window_expansion/);
   assert.match(mainSource, /\.invoke_handler\(commands::handler\(\)\)/);
