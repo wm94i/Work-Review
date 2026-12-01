@@ -19,9 +19,11 @@ Release body 形如：
 ### 修复
 - ...
 
-### macOS 安装说明
+### macOS 安装与升级说明
 ...
 ```
+
+> 中文 Release body 末尾会由 `.github/workflows/release.yml` 自动追加「macOS 安装与升级说明」（含首次隔离属性处理与升级后重新授权步骤）；新建 `vX.Y.Z-en.md` / `vX.Y.Z-tw.md` 时建议在文末一并写入对应语言的 macOS 安装与升级权限说明。
 
 ## 命名规范
 

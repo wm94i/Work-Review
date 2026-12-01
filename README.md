@@ -231,7 +231,7 @@ Supported providers: Ollama (local) / LM Studio (local) / OpenAI compatible / De
 | Linux x86_64 (X11 / Wayland) | `.deb` / `.rpm` / `.AppImage` |
 | Linux ARM64 (aarch64) | `.deb` / `.rpm` / `.AppImage` |
 
-**macOS:** Screenshots require the "Screen Recording" permission, and avatar linkage requires "Accessibility + Input Monitoring". If you see a "damaged" warning on first launch: `sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`
+**macOS:** Screenshots require "Screen & System Audio Recording" ("Screen Recording") permission, and avatar linkage requires "Accessibility + Input Monitoring". If you see a "damaged" warning on first launch: `sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`. If permissions keep failing after an update (even when the toggle still looks enabled), open **System Settings › Privacy & Security › Screen & System Audio Recording / Accessibility** (and **Input Monitoring** if avatar linkage is enabled), select any old **Work Review** entries and remove them with **`-`**, then click **`+`** or drag `/Applications/Work Review.app` back in, enable it, and restart Work Review (see [#143](https://github.com/wm94i/Work-Review/issues/143)).
 
 **Windows:** Depends on Microsoft Edge WebView2 Runtime.
 

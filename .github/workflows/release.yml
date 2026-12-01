@@ -436,15 +436,16 @@ jobs:
           ${BODY}"
           fi
 
-          BODY="${BODY}
-
-          ### macOS 安装说明
-          首次打开可能提示「已损坏，无法打开」，请执行：
-          \`\`\`bash
-          sudo xattr -rd com.apple.quarantine '/Applications/Work Review.app'
-          \`\`\`"
-
           printf '%s\n' "$BODY" > release_notes.md
+          cat <<'EOF' >> release_notes.md
+
+          ### macOS 安装与升级说明
+          - **首次打开提示「已损坏，无法打开」**：在终端执行以下命令移除隔离属性：
+            ```bash
+            sudo xattr -rd com.apple.quarantine '/Applications/Work Review.app'
+            ```
+          - **升级后仍持续提示无权限（即使开关已开启）**：因当前公开包使用临时签名，更新后旧授权可能失效。请前往「系统设置 › 隐私与安全性 › 录屏与系统录音（屏幕录制）/ 辅助功能」（如开启桌宠联动，一并检查「输入监控」），选中所有旧的 **Work Review** 条目并点击下方 **`-`** 号移除，再点击 **`+`** 或拖入 `/Applications/Work Review.app` 重新勾选，最后重启 Work Review 即可恢复（背景见 [#143](https://github.com/wm94i/Work-Review/issues/143)）。
+          EOF
 
       - name: Build updater.json from signatures
         shell: bash

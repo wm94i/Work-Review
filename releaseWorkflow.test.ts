@@ -240,3 +240,18 @@ test('Release workflow 应构建并上传 Linux RPM 产物', () => {
   assert.match(source, /require_file "\*\/release\/bundle\/rpm\/\*\.rpm" "Linux x64 RPM"/);
   assert.match(source, /target\/\*\*\/release\/bundle\/rpm\/\*\.rpm/);
 });
+
+test('Release notes 应自动附加 macOS 隔离属性与升级后重新授权说明', () => {
+  const source = readFileSync(new URL('./.github/workflows/release.yml', import.meta.url), 'utf8');
+  const extractStep = source.match(
+    /- name: Extract changelog[\s\S]*?(?=\n\s+- name: Build updater\.json)/,
+  )?.[0] ?? '';
+
+  assert.ok(extractStep, '应存在 Extract changelog 步骤');
+  assert.match(extractStep, /cat <<'EOF' >> release_notes\.md/);
+  assert.match(extractStep, /### macOS 安装与升级说明/);
+  assert.match(extractStep, /sudo xattr -rd com\.apple\.quarantine '\/Applications\/Work Review\.app'/);
+  assert.match(extractStep, /录屏与系统录音（屏幕录制）\/ 辅助功能/);
+  assert.match(extractStep, /\/Applications\/Work Review\.app/);
+  assert.match(extractStep, /https:\/\/github\.com\/wm94i\/Work-Review\/issues\/143/);
+});

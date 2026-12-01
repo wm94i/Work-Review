@@ -231,7 +231,7 @@ Work Review 的核心始终是**本地记录**。AI 的作用是让记录更容�
 | Linux x86_64 (X11 / Wayland) | `.deb` / `.rpm` / `.AppImage` |
 | Linux ARM64 (aarch64) | `.deb` / `.rpm` / `.AppImage` |
 
-**macOS：** 截图需「屏幕录制」权限，桌宠联动需「辅助功能 + 输入监控」。首次提示"已损坏"时：`sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`
+**macOS：** 截图需「录屏与系统录音（屏幕录制）」权限，桌宠联动需「辅助功能 + 输入监控」。首次提示「已损坏」时：`sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`。升级后若仍持续提示无权限（即使开关已开启），请在「系统设置 › 隐私与安全性 › 录屏与系统录音（屏幕录制）/ 辅助功能」（如开启桌宠联动，一并检查「输入监控」）中，选中所有旧的 **Work Review** 条目点下方 **`-`** 号移除，再点 **`+`** 或拖入 `/Applications/Work Review.app` 重新勾选并重启应用即可恢复（原因见 [#143](https://github.com/wm94i/Work-Review/issues/143)）。
 
 **Windows：** 依赖 Microsoft Edge WebView2 Runtime。
 
