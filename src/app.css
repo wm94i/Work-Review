@@ -4711,6 +4711,35 @@
   padding: 0;
 }
 
+.settings-floating-save-dock {
+  position: sticky;
+  bottom: 1rem;
+  z-index: 35;
+  display: flex;
+  justify-content: center;
+  margin-top: 1.25rem;
+  padding-inline: 0.5rem;
+  pointer-events: none;
+}
+
+.settings-floating-save-bar {
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: min(100%, 34rem);
+  padding: 0.65rem 0.85rem 0.65rem 1rem;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--surface-border-default);
+  background: var(--editorial-surface-featured);
+  background: color-mix(in srgb, var(--editorial-surface-featured) 92%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-lg);
+}
+
 .dark .settings-editorial-shell .page-header {
   border-bottom-color: var(--surface-border-subtle);
 }

@@ -122,7 +122,9 @@
   let config: SettingsConfig | null = null;
   let loading = true;
   let saving = false;
+  let discarding = false;
   let dirty = false;
+  let headerScrolledPast = false;
   let restoringBackup = false;
   let saveConfigPromise: Promise<void> | null = null;
   let error: string | null = null;
@@ -136,6 +138,13 @@
   let settingsRuntimePlatform = '';
   let successTimer: ReturnType<typeof setTimeout> | null = null;
   $: currentLocale = $locale;
+  $: hasUnsavedChanges = dirty;
+  $: saveShortcutLabel = settingsRuntimePlatform === 'macos' ? '⌘S' : 'Ctrl+S';
+  $: showFloatingSaveBar =
+    !loading
+    && Boolean(config)
+    && headerScrolledPast
+    && (hasUnsavedChanges || saving || success);
 
   // 当前激活的导航项（连续滚动时随视口自动高亮，点击导航可平滑定位）
   let activeTab: SettingsTabId = 'general';
@@ -310,7 +319,15 @@
       }
     };
 
+    const syncHeaderScrollState = () => {
+      const scrollTop = activeScrollContainer
+        ? activeScrollContainer.scrollTop
+        : (typeof window !== 'undefined' ? window.scrollY : 0);
+      headerScrolledPast = scrollTop > 88;
+    };
+
     const scheduleSync = () => {
+      syncHeaderScrollState();
       // 点击定位锁定期间禁止入队 rAF，防止最后一帧 scroll → scrollend 解除锁 → 旧 rAF 误回写
       if (scrollLockTarget !== null || rafId !== null) return;
       rafId = requestAnimationFrame(() => {
@@ -350,6 +367,7 @@
     };
 
     const handleScrollEnd = () => {
+      syncHeaderScrollState();
       if (scrollLockTarget !== null) {
         // 先取消任何残余 rAF 再解除点击定位锁，保留用户显式选中的导航项，避免末尾较短分组被 atBottom 抢占
         cancelScheduledSync();
@@ -410,26 +428,9 @@
     { id: 'node', labelKey: 'settings.tabs.node', icon: 'node', beta: true },
   ];
 
-  // 加载配置
-  async function loadConfig() {
-    loading = true;
-    error = null;
-    try {
-      const [loadedConfig, loadedProviders, loadedStorageStats, loadedDataDir, loadedDefaultDataDir, loadedRuntimePlatform] = await Promise.all([
-        invoke<DraftSettingsConfig>('get_config'),
-        invoke<AiProvider[]>('get_ai_providers'),
-        invoke<StorageStats>('get_storage_stats'),
-        invoke<string>('get_data_dir'),
-        invoke<string>('get_default_data_dir'),
-        invoke<string>('get_runtime_platform'),
-      ]);
+  // 加载配置（规范化逻辑抽离给 loadConfig 与 discardChanges 共用，避免回退覆盖已自动保存项）
 
-      providers = loadedProviders;
-      storageStats = loadedStorageStats;
-      dataDir = loadedDataDir;
-      defaultDataDir = loadedDefaultDataDir;
-      settingsRuntimePlatform = loadedRuntimePlatform;
-
+  function normalizeLoadedConfig(loadedConfig: DraftSettingsConfig): SettingsConfig {
       // 确保对象存在
       if (!loadedConfig.ai_provider) {
         loadedConfig.ai_provider = { provider: 'ollama', endpoint: 'http://localhost:11434', api_key: null, model: 'llava', vision_model: 'llava' };
@@ -641,7 +642,31 @@
       }
       delete loadedConfig.privacy.sensitive_keywords;
 
-      config = loadedConfig as SettingsConfig;
+      return loadedConfig as SettingsConfig;
+  }
+
+  // 加载配置
+  async function loadConfig() {
+    loading = true;
+    error = null;
+    try {
+      const [loadedConfig, loadedProviders, loadedStorageStats, loadedDataDir, loadedDefaultDataDir, loadedRuntimePlatform] = await Promise.all([
+        invoke<DraftSettingsConfig>('get_config'),
+        invoke<AiProvider[]>('get_ai_providers'),
+        invoke<StorageStats>('get_storage_stats'),
+        invoke<string>('get_data_dir'),
+        invoke<string>('get_default_data_dir'),
+        invoke<string>('get_runtime_platform'),
+      ]);
+
+      providers = loadedProviders;
+      storageStats = loadedStorageStats;
+      dataDir = loadedDataDir;
+      defaultDataDir = loadedDefaultDataDir;
+      settingsRuntimePlatform = loadedRuntimePlatform;
+
+      config = normalizeLoadedConfig(loadedConfig);
+      dirty = false;
       cache.setConfig(config);
     } catch (e) {
       error = formatUserError(e, t('common.loadFailedRetry'));
@@ -738,6 +763,34 @@
     }
   }
 
+  async function discardChanges() {
+    if (discarding || saving || restoringBackup) return;
+    discarding = true;
+    try {
+      // 直接从后端重新读取已持久化配置，避免本地快照陈旧时误回滚子组件已自动保存的项
+      const freshConfig = normalizeLoadedConfig(await invoke<DraftSettingsConfig>('get_config'));
+      config = freshConfig;
+      dirty = false;
+      error = null;
+      cache.setConfig(freshConfig);
+    } catch (e) {
+      console.error('恢复已保存配置失败:', e);
+      showToast(formatUserError(e, t('common.loadFailedRetry')), 'error');
+    } finally {
+      discarding = false;
+    }
+  }
+
+  function handleSettingsKeydown(event: KeyboardEvent) {
+    if (event.repeat) return;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key?.toLowerCase() === 's') {
+      event.preventDefault();
+      if (!loading && !saving && !discarding && !restoringBackup && config) {
+        void saveConfig();
+      }
+    }
+  }
+
   function handleChildToast(event: CustomEvent<{ message: string; type: 'success' | 'error' }>) {
     showToast(event.detail.message, event.detail.type);
   }
@@ -785,8 +838,8 @@
     const unsubscribeCache = cache.subscribe((state) => {
       if (!state.config) return;
       // 保存中或用户已编辑配置时，不覆盖（避免丢弃未保存的修改）
-      if (saving) return;
-      if (config && dirty) return;
+      if (saving || discarding) return;
+      if (config && hasUnsavedChanges) return;
       config = state.config as SettingsConfig;
     });
 
@@ -800,6 +853,8 @@
     };
   });
 </script>
+
+<svelte:window on:keydown={handleSettingsKeydown} />
 
 <div class="page-shell settings-editorial-shell" data-locale={currentLocale}>
   <div class="page-header page-axis-operation">
@@ -821,6 +876,7 @@
       <button
         on:click={saveConfig}
         disabled={loading || saving || restoringBackup}
+        title={`${t('settings.save')} (${saveShortcutLabel})`}
         class="settings-action-primary px-4 rounded-xl"
       >
         {#if saving}
@@ -830,6 +886,9 @@
           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
           {t('settings.saved')}
         {:else}
+          {#if hasUnsavedChanges}
+            <span class="h-2 w-2 rounded-full bg-amber-300 shrink-0" aria-hidden="true"></span>
+          {/if}
           {t('settings.save')}
         {/if}
       </button>
@@ -1001,7 +1060,7 @@
               {storageStats}
               {dataDir}
               {defaultDataDir}
-              hasUnsavedChanges={dirty}
+              hasUnsavedChanges={hasUnsavedChanges}
               restoreLocked={restoringBackup}
               {waitForPendingSave}
               on:change={handleSettingsChange}
@@ -1027,5 +1086,63 @@
         </div>
       </div>
     </div>
+
+    {#if showFloatingSaveBar}
+      <div class="settings-floating-save-dock" role="region" aria-label={t('settings.save')}>
+        <div class="settings-floating-save-bar">
+          <div class="flex items-center gap-2.5 min-w-0">
+            {#if saving}
+              <div class="animate-spin rounded-full h-3.5 w-3.5 border-2 border-indigo-500 border-t-transparent shrink-0"></div>
+              <span class="text-xs font-medium text-slate-700 dark:text-[#e6edf3] truncate">
+                {t('settings.saving')}
+              </span>
+            {:else if success && !hasUnsavedChanges}
+              <svg class="w-4 h-4 text-emerald-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+              </svg>
+              <span class="text-xs font-medium text-emerald-700 dark:text-emerald-300 truncate">
+                {t('settings.saved')}
+              </span>
+            {:else}
+              <span class="h-2 w-2 rounded-full bg-amber-500 shrink-0" aria-hidden="true"></span>
+              <span class="text-xs font-medium text-slate-700 dark:text-[#e6edf3] truncate">
+                {t('settings.unsavedChanges')}
+              </span>
+            {/if}
+            <kbd class="hidden sm:inline-flex items-center rounded border border-slate-200 dark:border-[#30363d] bg-slate-100/80 dark:bg-[#0d1117]/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:text-[#8b949e]">
+              {saveShortcutLabel}
+            </kbd>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            {#if hasUnsavedChanges && !saving}
+              <button
+                type="button"
+                on:click={discardChanges}
+                disabled={discarding || restoringBackup}
+                class="inline-flex min-h-8 items-center justify-center rounded-lg border border-slate-200 dark:border-[#30363d] bg-white dark:bg-[#21262d] px-3 text-xs font-medium text-slate-600 dark:text-[#adbac7] hover:bg-slate-50 dark:hover:bg-[#30363d] disabled:opacity-50 transition-colors"
+              >
+                {t('settings.discardChanges')}
+              </button>
+            {/if}
+            {#if hasUnsavedChanges || saving}
+              <button
+                type="button"
+                on:click={saveConfig}
+                disabled={loading || saving || discarding || restoringBackup}
+                class="settings-action-primary min-h-8 px-3.5 text-xs rounded-lg"
+              >
+                {#if saving}
+                  <div class="animate-spin rounded-full h-3.5 w-3.5 border-2 border-white border-t-transparent"></div>
+                  {t('settings.saving')}
+                {:else}
+                  {t('settings.save')}
+                {/if}
+              </button>
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
   {/if}
 </div>

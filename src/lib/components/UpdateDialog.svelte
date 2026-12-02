@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { relaunch } from '@tauri-apps/plugin-process';
   import { locale, t, type InterpolationParams } from '$lib/i18n/index.ts';
   import { portalToBody } from '$lib/actions/portal.ts';
   import { trapFocus } from '$lib/utils/focusTrap.ts';
@@ -14,6 +15,7 @@
     markUpdateInstallerHandoff,
     markUpdateRestarting,
     setUpdateError,
+    setUpdateRestartRequired,
     updaterStore,
   } from '$lib/stores/updater.ts';
   import {
@@ -34,6 +36,7 @@
   const isPortable = $derived(release?.source === 'portable-release-api');
 
   let runtimePlatform = $state('');
+  let relaunching = $state(false);
 
   $effect(() => {
     if (!uiState.modalOpen || runtimePlatform) {
@@ -119,6 +122,25 @@
 
     if ('skipped' in result && result.skipped) {
       showToast(tr('updater.inProgress'), 'info');
+    } else if ('restartRequired' in result && result.restartRequired) {
+      const detail = result.error
+        ? tr('settingsGeneral.permissionsRelaunchFailed', { error: result.error })
+        : '';
+      setUpdateRestartRequired(
+        detail ? `${tr('updater.completed')}\n${detail}` : tr('updater.completed'),
+      );
+    }
+  }
+
+  async function handleManualRelaunch(): Promise<void> {
+    if (relaunching) return;
+    relaunching = true;
+    try {
+      await relaunch();
+    } catch (error) {
+      console.error('重启应用失败:', error);
+      showToast(tr('settingsGeneral.permissionsRelaunchFailed', { error: String(error) }), 'error');
+      relaunching = false;
     }
   }
 </script>
@@ -308,7 +330,16 @@
             >
               {tr('updater.later')}
             </button>
-            {#if release.autoUpdateReady}
+            {#if uiState.restartRequired}
+              <button
+                type="button"
+                onclick={handleManualRelaunch}
+                disabled={relaunching}
+                class="inline-flex min-h-9 items-center justify-center rounded-[var(--radius-md)] bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 px-4 text-xs font-semibold text-white transition-colors"
+              >
+                {relaunching ? tr('settingsGeneral.permissionsRestarting') : tr('settingsGeneral.permissionsRestart')}
+              </button>
+            {:else if release.autoUpdateReady}
               <button
                 type="button"
                 onclick={handleStartInstall}

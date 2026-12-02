@@ -235,6 +235,8 @@ async fn main() {
     };
 
     // 版本更新后重置 macOS 录屏权限引导标记，确保更新后能重新提示
+    #[cfg(target_os = "macos")]
+    let mut version_change_saved = true;
     if is_version_changed {
         #[cfg(target_os = "macos")]
         if just_updated_from.is_some() {
@@ -249,6 +251,15 @@ async fn main() {
         if config_load_status.allows_automatic_save() {
             if let Err(e) = config.save(&config_path) {
                 log::warn!("保存版本信息失败: {e}");
+                #[cfg(target_os = "macos")]
+                {
+                    version_change_saved = false;
+                }
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                version_change_saved = false;
             }
         }
     }
@@ -257,21 +268,17 @@ async fn main() {
     let tauri_context = tauri::generate_context!();
 
     // macOS: 启动时静默检查系统权限并交由应用内统一引导处理，避免连续弹出多个原生授权窗互相遮挡。
-    // 若检测到版本变更（无论应用内更新还是手动拖入覆盖），在首次启动新进程时对仍缺失且为 ad-hoc 签名的
-    // 权限精准清理旧版僵尸 TCC 记录；有效授权（Developer ID / 自签名 / 未变 CDHash）自动保留。
+    // 若检测到版本变更且版本号已成功落盘（防止磁盘满时每次启动重复触发），在首次启动新进程时对仍缺失且为
+    // ad-hoc 签名的三项权限（屏幕录制 / 辅助功能 / 输入监控）精准清理旧版僵尸 TCC 记录。
     #[cfg(target_os = "macos")]
     let (startup_permissions_initialized, should_prompt_screen_capture) = {
         let initialized = should_initialize_startup_permissions(config_load_status);
         let mut should_prompt_screen = false;
         if initialized {
-            if just_updated_from.is_some() {
+            if just_updated_from.is_some() && version_change_saved {
                 let bundle_id = tauri_context.config().identifier.as_str();
-                for perm in ["screen_capture", "accessibility"] {
+                for perm in ["screen_capture", "accessibility", "input_monitoring"] {
                     let _ = screenshot::reset_stale_adhoc_tcc_if_missing(bundle_id, perm);
-                }
-                if config.avatar_enabled {
-                    let _ =
-                        screenshot::reset_stale_adhoc_tcc_if_missing(bundle_id, "input_monitoring");
                 }
             }
 
@@ -307,11 +314,11 @@ async fn main() {
                 log::info!("✅ 辅助功能权限已授权");
             }
 
-            if config.avatar_enabled && !screenshot::has_input_monitoring_permission() {
+            if !screenshot::has_input_monitoring_permission() {
                 log::warn!(
                     "⚠️  输入监控权限未授权，将在应用内提示前往「系统设置 → 隐私与安全性 → 输入监控」授权"
                 );
-            } else if config.avatar_enabled {
+            } else {
                 log::info!("✅ 输入监控权限已授权");
             }
         }

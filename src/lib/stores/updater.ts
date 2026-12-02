@@ -24,6 +24,7 @@ export interface UpdaterUiState {
   phase: UpdateModalPhase;
   progress: UpdateProgressSnapshot | null;
   errorMessage: string | null;
+  restartRequired: boolean;
 }
 
 const INITIAL_STATE: UpdaterUiState = {
@@ -32,6 +33,7 @@ const INITIAL_STATE: UpdaterUiState = {
   phase: 'available',
   progress: null,
   errorMessage: null,
+  restartRequired: false,
 };
 
 const { subscribe, set, update } = writable<UpdaterUiState>(INITIAL_STATE);
@@ -143,6 +145,7 @@ export function openUpdateModal(info?: GithubUpdateInfo | null): void {
       phase: 'available',
       progress: null,
       errorMessage: null,
+      restartRequired: false,
     };
   });
 }
@@ -157,6 +160,7 @@ export function closeUpdateModal(force = false): void {
       modalOpen: false,
       phase: state.phase === 'error' ? 'available' : state.phase,
       errorMessage: state.phase === 'error' ? null : state.errorMessage,
+      restartRequired: state.phase === 'error' ? false : state.restartRequired,
     };
   });
 }
@@ -167,6 +171,7 @@ export function beginUpdateInstall(initialMessage: string): void {
     modalOpen: true,
     phase: 'downloading',
     errorMessage: null,
+    restartRequired: false,
     progress: {
       stage: 'checking',
       message: initialMessage,
@@ -241,6 +246,16 @@ export function setUpdateError(message: string): void {
     ...state,
     phase: 'error',
     errorMessage: message,
+    restartRequired: false,
+  }));
+}
+
+export function setUpdateRestartRequired(message: string): void {
+  update((state) => ({
+    ...state,
+    phase: 'error',
+    errorMessage: message,
+    restartRequired: true,
   }));
 }
 

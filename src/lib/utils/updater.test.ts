@@ -695,3 +695,35 @@ test('installConfirmedUpdate 在 Windows 交接或重启失败时不应误报更
   assert.equal(errorSummary, 'updater.completed');
   assert.ok(toasts.some((item) => item.type === 'warning'));
 });
+
+test('Connection refused (os error 61) 与 dns error 应归类为网络失败，timeout 优先于连接错误', async () => {
+  const connHarness = createHarness({
+    commandErrors: {
+      check_github_update: [
+        new Error(
+          'HTTP请求错误: error sending request for url (https://api.github.com/repos/wm94i/Work-Review/releases?per_page=100): error trying to connect: tcp connect error: Connection refused (os error 61)',
+        ),
+      ],
+    },
+  });
+  const connResult = await createUpdateFlow(connHarness.dependencies)();
+  assert.equal('updated' in connResult && connResult.updated, false);
+  assert.equal(connHarness.toasts.at(-1)?.message, 'updater.failedAllSources');
+
+  const dnsHarness = createHarness({
+    commandErrors: {
+      check_github_update: [new Error('dns error: failed to lookup address')],
+    },
+  });
+  await createUpdateFlow(dnsHarness.dependencies)();
+  assert.equal(dnsHarness.toasts.at(-1)?.message, 'updater.failedAllSources');
+
+  const timeoutHarness = createHarness({
+    commandErrors: {
+      check_github_update: [new Error('error trying to connect: operation timed out')],
+    },
+  });
+  await createUpdateFlow(timeoutHarness.dependencies)();
+  assert.equal(timeoutHarness.toasts.at(-1)?.message, 'updater.timeout');
+});
+

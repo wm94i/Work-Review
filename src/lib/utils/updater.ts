@@ -169,6 +169,28 @@ export function localizeRuntimeStatusMessage(
   return translate('updater.inProgress');
 }
 
+function classifyUpdateError(
+  errMsg: string,
+  translate: UpdateFlowDependencies['translate'],
+): string {
+  const lowerErr = errMsg.toLowerCase();
+  if (lowerErr.includes('timeout') || lowerErr.includes('timed out')) {
+    return translate('updater.timeout');
+  }
+  if (
+    lowerErr.includes('download request failed')
+    || lowerErr.includes('failed to download')
+    || lowerErr.includes('network')
+    || lowerErr.includes('connection refused')
+    || lowerErr.includes('error trying to connect')
+    || lowerErr.includes('tcp connect error')
+    || lowerErr.includes('dns error')
+  ) {
+    return translate('updater.failedAllSources');
+  }
+  return translate('updater.failed');
+}
+
 export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdateFlow {
   const {
     invoke,
@@ -334,21 +356,8 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
         return { updated: false, error: errMsg };
       }
 
-      const lowerErr = errMsg.toLowerCase();
-      if (lowerErr.includes('timeout') || lowerErr.includes('timed out')) {
-        onStatusChange(translate('updater.failed'));
-        showToast(translate('updater.timeout'), 'error');
-      } else if (
-        lowerErr.includes('download request failed')
-        || lowerErr.includes('failed to download')
-        || lowerErr.includes('network')
-      ) {
-        onStatusChange(translate('updater.failed'));
-        showToast(translate('updater.failedAllSources'), 'error');
-      } else {
-        onStatusChange(translate('updater.failed'));
-        showToast(translate('updater.failed'), 'error');
-      }
+      onStatusChange(translate('updater.failed'));
+      showToast(classifyUpdateError(errMsg, translate), 'error');
 
       await confirm({
         title: translate('updater.errorTitle'),
@@ -471,18 +480,7 @@ export async function installConfirmedUpdate(
     } catch (error) {
       const errMsg = String(error);
       logErrorFn('安装更新失败:', error);
-      const lowerErr = errMsg.toLowerCase();
-      let summary = translateFn('updater.failed');
-      if (lowerErr.includes('timeout') || lowerErr.includes('timed out')) {
-        summary = translateFn('updater.timeout');
-      } else if (
-        lowerErr.includes('download request failed')
-        || lowerErr.includes('failed to download')
-        || lowerErr.includes('network')
-      ) {
-        summary = translateFn('updater.failedAllSources');
-      }
-      callbacks.onError?.(summary, errMsg);
+      callbacks.onError?.(classifyUpdateError(errMsg, translateFn), errMsg);
       return { updated: false, error: errMsg };
     } finally {
       if (unlisten) {

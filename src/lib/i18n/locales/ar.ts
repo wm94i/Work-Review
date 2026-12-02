@@ -493,6 +493,8 @@ export default {
       saving: 'جاري الحفظ...',
       saved: 'تم الحفظ',
       saveSuccessToast: 'تم حفظ الإعدادات',
+      unsavedChanges: 'تغييرات غير محفوظة',
+      discardChanges: 'تجاهل',
       loadError: 'فشل تحميل الإعدادات',
       retry: 'إعادة المحاولة',
       tabs: {

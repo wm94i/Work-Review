@@ -381,4 +381,89 @@ describe('Settings continuous scroll-spy & click-to-scroll (behavioral tests)', 
       scrollHost.remove();
     }
   });
+
+  it('shows floating bottom save bar when scrolled with unsaved changes, preserves backend autosaved changes on Discard, and supports Ctrl+S save', async () => {
+    setLocale('zh-CN');
+    let savedCount = 0;
+    let lastSavedPayload: { privacy?: { excluded_keywords?: string[] } } | null = null;
+    let backendAutosavedKeyword: string | null = null;
+    setupSettingsMocks();
+    const baseMock = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (...args: unknown[]) => unknown } }).__TAURI_INTERNALS__;
+    const prevInvoke = baseMock?.invoke;
+    if (baseMock && prevInvoke) {
+      baseMock.invoke = async (cmd: unknown, args?: unknown, ...rest: unknown[]) => {
+        if (cmd === 'save_config') {
+          savedCount += 1;
+          lastSavedPayload = (args as { config?: { privacy?: { excluded_keywords?: string[] } } })?.config ?? null;
+          return null;
+        }
+        const res = await prevInvoke(cmd, args, ...rest);
+        if (cmd === 'get_config' && backendAutosavedKeyword && res && typeof res === 'object') {
+          const cfg = res as { privacy?: { excluded_keywords?: string[] } };
+          return {
+            ...cfg,
+            privacy: {
+              ...cfg.privacy,
+              excluded_keywords: [backendAutosavedKeyword],
+            },
+          };
+        }
+        return res;
+      };
+    }
+
+    const { scrollHost, flushRaf, bindSectionGeometry } = createScrollHarness();
+
+    try {
+      const { container } = render(Settings, { target: scrollHost });
+
+      await waitFor(() => {
+        expect(container.querySelectorAll('[data-settings-section]').length).toBe(8);
+      });
+      bindSectionGeometry(container);
+
+      // 向下滚动但未修改任何设置时，不应显示浮动保存栏
+      scrollHost.scrollTop = 900;
+      scrollHost.dispatchEvent(new Event('scroll'));
+      flushRaf();
+      expect(container.querySelector('.settings-floating-save-dock')).toBeNull();
+
+      // 修改常规区中的开关后，浮动底部保存栏应立即可见，避免再滚回右上角
+      const firstSwitch = container.querySelector<HTMLButtonElement>(
+        '#settings-section-general button[role="switch"]',
+      )!;
+      expect(firstSwitch).toBeTruthy();
+      await fireEvent.click(firstSwitch);
+
+      await waitFor(() => {
+        const dock = container.querySelector('.settings-floating-save-dock');
+        expect(dock).toBeTruthy();
+        expect(dock?.textContent).toContain('有未保存的更改');
+      });
+
+      // 模拟在用户存在未保存修改期间，子组件已将一项隐私关键词自动保存到后端
+      backendAutosavedKeyword = 'persisted-autosave-token';
+
+      // 点击“放弃”应直接从后端回源：还原未保存修改、保留已自动保存项，并自动隐藏浮动保存栏
+      const discardBtn = screen.getByRole('button', { name: '放弃' });
+      await fireEvent.click(discardBtn);
+      await waitFor(() => {
+        expect(container.querySelector('.settings-floating-save-dock')).toBeNull();
+        expect(container.textContent).toContain('1 个敏感词');
+      });
+
+      // 再次修改后按 Ctrl+S 应直接触发保存，且不会用陈旧快照覆盖掉之前自动保存的敏感词
+      await fireEvent.click(firstSwitch);
+      await waitFor(() => {
+        expect(container.querySelector('.settings-floating-save-dock')).toBeTruthy();
+      });
+      await fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+      await waitFor(() => {
+        expect(savedCount).toBe(1);
+        expect(lastSavedPayload?.privacy?.excluded_keywords).toEqual(['persisted-autosave-token']);
+      });
+    } finally {
+      scrollHost.remove();
+    }
+  });
 });

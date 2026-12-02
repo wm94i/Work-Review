@@ -236,6 +236,26 @@ pub async fn check_permissions() -> Result<serde_json::Value, AppError> {
     }))
 }
 
+fn compute_macos_permission_guide_should_prompt(
+    is_macos: bool,
+    startup_ctx: &crate::StartupPermissionGuideContext,
+    screen_capture: bool,
+    accessibility: bool,
+    input_monitoring: bool,
+) -> bool {
+    if !is_macos || !startup_ctx.startup_permissions_initialized {
+        return false;
+    }
+    let missing_any = !screen_capture || !accessibility || !input_monitoring;
+    if !missing_any {
+        return false;
+    }
+    startup_ctx.just_updated_from.is_some()
+        || startup_ctx.should_prompt_screen_capture
+        || !accessibility
+        || !input_monitoring
+}
+
 /// 返回 macOS 启动/升级后的权限引导上下文（非 macOS 平台返回无需提示）。
 #[tauri::command]
 pub async fn get_macos_permission_guide_state(
@@ -262,18 +282,13 @@ pub async fn get_macos_permission_guide_state(
         .await
         .map_err(|e| AppError::Unknown(format!("读取权限状态失败: {e}")))?;
 
-    let missing_required = if cfg!(target_os = "macos") {
-        !screen_capture || !accessibility || (avatar_enabled && !input_monitoring)
-    } else {
-        false
-    };
-    let should_prompt = cfg!(target_os = "macos")
-        && startup_ctx.startup_permissions_initialized
-        && missing_required
-        && (startup_ctx.just_updated_from.is_some()
-            || startup_ctx.should_prompt_screen_capture
-            || !accessibility
-            || (avatar_enabled && !input_monitoring));
+    let should_prompt = compute_macos_permission_guide_should_prompt(
+        cfg!(target_os = "macos"),
+        &startup_ctx,
+        screen_capture,
+        accessibility,
+        input_monitoring,
+    );
 
     Ok(serde_json::json!({
         "platform": std::env::consts::OS,
@@ -1608,5 +1623,59 @@ mod tests {
             cands.first().map(|p| p.as_str()),
             Some("/Applications/Microsoft Edge.app")
         );
+    }
+
+    #[test]
+    fn macos权限引导提示矩阵应包含输入监控并在非macos或全就绪时静默() {
+        let initialized_ctx = crate::StartupPermissionGuideContext {
+            just_updated_from: None,
+            startup_permissions_initialized: true,
+            should_prompt_screen_capture: false,
+        };
+        // 非 macOS 永远不提示
+        assert!(!super::compute_macos_permission_guide_should_prompt(
+            false,
+            &initialized_ctx,
+            false,
+            false,
+            false
+        ));
+        // 全部三项均已授权时不提示
+        assert!(!super::compute_macos_permission_guide_should_prompt(
+            true,
+            &initialized_ctx,
+            true,
+            true,
+            true
+        ));
+        // 仅缺少输入监控时也应纳入引导（macOS 15+ 键盘联动常用）
+        assert!(super::compute_macos_permission_guide_should_prompt(
+            true,
+            &initialized_ctx,
+            true,
+            true,
+            false
+        ));
+        // 刚升级后即使录屏曾被抑制提示也应重新提示
+        let updated_ctx = crate::StartupPermissionGuideContext {
+            just_updated_from: Some("1.2.2-rc.1".to_string()),
+            startup_permissions_initialized: true,
+            should_prompt_screen_capture: false,
+        };
+        assert!(super::compute_macos_permission_guide_should_prompt(
+            true,
+            &updated_ctx,
+            false,
+            true,
+            true
+        ));
+        // 仅缺录屏且非升级且已抑制过时不重复提示
+        assert!(!super::compute_macos_permission_guide_should_prompt(
+            true,
+            &initialized_ctx,
+            false,
+            true,
+            true
+        ));
     }
 }

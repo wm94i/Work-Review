@@ -496,6 +496,8 @@ export default {
       saving: 'Saving...',
       saved: 'Saved',
       saveSuccessToast: 'Settings saved',
+      unsavedChanges: 'Unsaved changes',
+      discardChanges: 'Discard',
       loadError: 'Failed to load settings',
       retry: 'Retry',
       tabs: {

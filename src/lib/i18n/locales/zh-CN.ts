@@ -635,6 +635,8 @@ export default {
       saving: '保存中...',
       saved: '已保存',
       saveSuccessToast: '设置已保存',
+      unsavedChanges: '有未保存的更改',
+      discardChanges: '放弃',
       loadError: '加载配置失败',
       retry: '重试',
       tabs: {

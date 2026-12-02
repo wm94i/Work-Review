@@ -11,6 +11,7 @@ import {
   openUpdateModal,
   resetUpdaterStore,
   setUpdateError,
+  setUpdateRestartRequired,
 } from '$lib/stores/updater.ts';
 
 const invokeMock = vi.fn<(command: string, args?: unknown) => Promise<unknown>>();
@@ -43,6 +44,9 @@ afterEach(() => {
   listenMock.mockResolvedValue(() => {});
   relaunchMock.mockReset();
   openMock.mockReset();
+  try {
+    window.localStorage.clear();
+  } catch {}
   try {
     window.sessionStorage.clear();
   } catch {}
@@ -118,6 +122,13 @@ describe('Toast action, UpdateDialog & MacPermissionGuideDialog', () => {
     await waitFor(() => {
       expect(dialog.textContent).toContain('在线更新超时');
       expect(screen.getByRole('button', { name: '立即重试' })).toBeTruthy();
+    });
+
+    // 安装已成功但仅重启失败时，应展示“立即重启”而非重复下载的“立即重试”
+    setUpdateRestartRequired('在线更新已完成\n重启应用失败: blocked');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '立即重启' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: '立即重试' })).toBeNull();
     });
   });
 
@@ -257,6 +268,8 @@ describe('Toast action, UpdateDialog & MacPermissionGuideDialog', () => {
 
     const dialog = await screen.findByRole('dialog', {}, { timeout: 2000 });
     expect(dialog.textContent).not.toContain('permissionGuide.');
+    // 即使桌宠未开启，也应完整展示输入监控（macOS 15+ 键盘联动常用）
+    expect(dialog.textContent).toContain('Input Monitoring');
 
     // 手动刷新仍缺权限时给出提示 Toast
     const refreshBtn = screen.getByRole('button', { name: 'Refresh' });
@@ -274,12 +287,32 @@ describe('Toast action, UpdateDialog & MacPermissionGuideDialog', () => {
       expect((relaunchBtn as HTMLButtonElement).disabled).toBe(false);
     });
 
-    // 按 Escape 关闭并写入 sessionStorage，同版本再次挂载不再弹出
+    // 按 Escape 关闭并持久化记录（优先 localStorage，受限测试环境降级 sessionStorage），同版本再次挂载不再弹出
     await fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull();
-      expect(window.sessionStorage.getItem('work-review.macos-perm-guide-dismissed:1.2.2')).toBe('1');
+      const key = 'work-review.macos-perm-guide-dismissed:1.2.2';
+      const persisted =
+        (typeof window.localStorage?.getItem === 'function' ? window.localStorage.getItem(key) : null)
+        ?? (typeof window.sessionStorage?.getItem === 'function' ? window.sessionStorage.getItem(key) : null);
+      expect(persisted).toBe('1');
     });
+
+    cleanup();
+    const callsBeforeRemount = invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === 'get_macos_permission_guide_state',
+    ).length;
+    render(MacPermissionGuideDialog);
+    await waitFor(
+      () => {
+        const callsAfterRemount = invokeMock.mock.calls.filter(
+          ([cmd]) => cmd === 'get_macos_permission_guide_state',
+        ).length;
+        expect(callsAfterRemount).toBeGreaterThan(callsBeforeRemount);
+      },
+      { timeout: 2000 },
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('suppresses MacPermissionGuideDialog when shouldPrompt is false or non-macos', async () => {

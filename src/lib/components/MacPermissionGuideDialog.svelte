@@ -45,16 +45,18 @@
 
   let open = $state(false);
   let guideState = $state<MacPermissionGuideState | null>(null);
-  let refreshing = $state(false);
+  let refreshing = false;
+  let manualRefreshing = $state(false);
   let pendingRefresh = false;
   let pendingRefreshShowNotice = false;
   let openingId = $state<MacPermissionId | null>(null);
   let relaunching = $state(false);
   let openedAnySettings = $state(false);
 
+  // macOS 三项核心权限始终完整展示（含 macOS 15+ 键盘联动所需的输入监控），与设置页保持一致。
   const rows = $derived.by<PermissionRow[]>(() => {
     if (!guideState) return [];
-    const list: PermissionRow[] = [
+    return [
       {
         id: 'screen_capture',
         labelKey: 'settingsAppearance.avatarScreenCapturePermission',
@@ -67,16 +69,13 @@
         descriptionKey: 'settingsAppearance.avatarAccessibilityPermissionHint',
         granted: guideState.accessibility,
       },
-    ];
-    if (guideState.avatarEnabled) {
-      list.push({
+      {
         id: 'input_monitoring',
         labelKey: 'settingsAppearance.avatarInputMonitoringPermission',
         descriptionKey: 'settingsAppearance.avatarInputMonitoringPermissionHint',
         granted: guideState.inputMonitoring,
-      });
-    }
-    return list;
+      },
+    ];
   });
 
   const allRequiredGranted = $derived(rows.length > 0 && rows.every((row) => row.granted));
@@ -84,24 +83,63 @@
     openedAnySettings || Boolean(guideState && !guideState.screenCapture),
   );
 
-  // 按应用会话 + 版本记录“稍后处理”：同一会话不再打扰，但若用户重启应用后权限仍缺失会再次提示完成修复。
+  // 按版本号持久化“稍后处理”：用户显式关闭后，当前版本不再每次启动重复弹出；
+  // 若后续升级到新版本，会自动以新版本号重新引导一次。
   function dismissStorageKey(version: string): string {
     return `${DISMISS_KEY_PREFIX}${version}`;
   }
 
   function isDismissedForVersion(version: string): boolean {
+    const key = dismissStorageKey(version);
     try {
-      return window.sessionStorage.getItem(dismissStorageKey(version)) === '1';
+      if (typeof window.localStorage?.getItem === 'function' && window.localStorage.getItem(key) === '1') {
+        return true;
+      }
+    } catch {
+      // localStorage 不可用时降级检查 sessionStorage
+    }
+    try {
+      return typeof window.sessionStorage?.getItem === 'function' && window.sessionStorage.getItem(key) === '1';
     } catch {
       return false;
     }
   }
 
-  function markDismissedForVersion(version: string): void {
+  function pruneOldDismissKeys(storage: Storage, keepKey: string): void {
     try {
-      window.sessionStorage.setItem(dismissStorageKey(version), '1');
+      const staleKeys: string[] = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (key && key.startsWith(DISMISS_KEY_PREFIX) && key !== keepKey) {
+          staleKeys.push(key);
+        }
+      }
+      for (const staleKey of staleKeys) {
+        storage.removeItem(staleKey);
+      }
     } catch {
-      // sessionStorage 不可用时忽略
+      // 存储枚举受限时跳过清理
+    }
+  }
+
+  function markDismissedForVersion(version: string): void {
+    const key = dismissStorageKey(version);
+    try {
+      if (typeof window.localStorage?.setItem === 'function') {
+        pruneOldDismissKeys(window.localStorage, key);
+        window.localStorage.setItem(key, '1');
+        return;
+      }
+    } catch {
+      // localStorage 不可用时降级写入 sessionStorage
+    }
+    try {
+      if (typeof window.sessionStorage?.setItem === 'function') {
+        pruneOldDismissKeys(window.sessionStorage, key);
+        window.sessionStorage.setItem(key, '1');
+      }
+    } catch {
+      // 浏览器存储不可用时忽略
     }
   }
 
@@ -121,14 +159,14 @@
     }
 
     refreshing = true;
+    if (showNotice) {
+      manualRefreshing = true;
+    }
     try {
       const status = await invoke<RawPermissionStatus | null>('check_permissions');
       if (!status || typeof status !== 'object') {
         if (showNotice) {
-          showToast(
-            tr('settingsGeneral.permissionsLoadFailed', { error: 'invalid status' }),
-            'error',
-          );
+          showToast(tr('common.loadFailedRetry'), 'error');
         }
         return;
       }
@@ -142,7 +180,7 @@
       const nowReady =
         guideState.screenCapture
         && guideState.accessibility
-        && (!guideState.avatarEnabled || guideState.inputMonitoring);
+        && guideState.inputMonitoring;
 
       if (nowReady) {
         open = false;
@@ -160,6 +198,7 @@
       }
     } finally {
       refreshing = false;
+      manualRefreshing = false;
       if (pendingRefresh && open) {
         const nextShowNotice = pendingRefreshShowNotice;
         pendingRefresh = false;
@@ -219,7 +258,7 @@
         const hasMissing =
           !state.screenCapture
           || !state.accessibility
-          || (state.avatarEnabled && !state.inputMonitoring);
+          || !state.inputMonitoring;
         if (!hasMissing || isDismissedForVersion(state.currentVersion)) {
           return;
         }
@@ -368,10 +407,10 @@
         <button
           type="button"
           onclick={() => refreshPermissions(true)}
-          disabled={refreshing}
+          disabled={manualRefreshing}
           class="inline-flex min-h-9 items-center justify-center rounded-[var(--radius-md)] border border-slate-200 dark:border-[#30363d] bg-white dark:bg-[#21262d] px-3 text-xs font-medium text-slate-700 dark:text-[#adbac7] transition-colors hover:bg-slate-50 dark:hover:bg-[#30363d] disabled:opacity-50"
         >
-          {refreshing ? tr('settingsGeneral.permissionsRefreshing') : tr('settingsGeneral.permissionsRefresh')}
+          {manualRefreshing ? tr('settingsGeneral.permissionsRefreshing') : tr('settingsGeneral.permissionsRefresh')}
         </button>
 
         <div class="flex items-center gap-2">

@@ -3,7 +3,7 @@
 use crate::AppState;
 use reqwest::Url;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::path::Path;
@@ -22,11 +22,16 @@ const GITHUB_RELEASES_API: &str =
 
 const UPDATE_STATUS_EVENT: &str = "update-status";
 
+const GITHUB_RELEASE_URL_PREFIX: &str = "https://github.com/wm94i/Work-Review/releases/";
+
 const UPDATER_JSON_ENDPOINTS: &[&str] = &[
     "https://github.com/wm94i/Work-Review/releases/latest/download/updater.json",
-    "https://gh-proxy.cn/https://github.com/wm94i/Work-Review/releases/latest/download/updater-ghproxy.json",
     "https://gh-proxy.com/https://github.com/wm94i/Work-Review/releases/latest/download/updater-ghp.json",
+    "https://gh-proxy.cn/https://github.com/wm94i/Work-Review/releases/latest/download/updater-ghproxy.json",
 ];
+
+// 仅用于检查更新（发现版本与说明）时的只读兜底镜像；安装校验摘要仍只信任官方 api.github.com。
+const GITHUB_API_MIRROR_PREFIXES: &[&str] = &["https://gh-proxy.com/"];
 
 const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
 
@@ -183,13 +188,166 @@ fn verify_asset_digest(bytes: &[u8], expected: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn update_http_client() -> Result<reqwest::Client, AppError> {
-    reqwest::Client::builder()
+fn build_update_http_client(no_proxy: bool) -> Result<reqwest::Client, AppError> {
+    let mut builder = reqwest::Client::builder()
         .user_agent("WorkReview-Updater")
         .timeout(Duration::from_secs(UPDATE_REQUEST_TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(UPDATE_CONNECT_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(UPDATE_CONNECT_TIMEOUT_SECS));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| AppError::Unknown(format!("创建更新检查客户端失败: {e}")))
+}
+
+fn is_connect_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("error trying to connect")
+        || lower.contains("tcp connect error")
+        || lower.contains("proxy connect")
+        || lower.contains("os error 61")
+        || lower.contains("os error 10061")
+}
+
+fn should_retry_direct_without_proxy(error: &reqwest::Error) -> bool {
+    error.is_connect() || is_connect_error_message(&error.to_string())
+}
+
+fn build_github_api_mirror_urls(official_url: &str) -> Vec<String> {
+    if !official_url.starts_with("https://api.github.com/repos/wm94i/Work-Review/") {
+        return Vec::new();
+    }
+    GITHUB_API_MIRROR_PREFIXES
+        .iter()
+        .map(|prefix| format!("{prefix}{official_url}"))
+        .collect()
+}
+
+fn canonical_official_release_url(html_url: &str, normalized_version: &str) -> String {
+    let canonical = format!("{GITHUB_RELEASE_URL_PREFIX}tag/v{normalized_version}");
+    let alt_without_v = format!("{GITHUB_RELEASE_URL_PREFIX}tag/{normalized_version}");
+    let trimmed = html_url.trim();
+    if trimmed == canonical || trimmed == alt_without_v {
+        return trimmed.to_string();
+    }
+    canonical
+}
+
+/// 请求指定 GitHub API URL 并解析 JSON；若默认网络/系统代理出现连接拒绝（如本机残留失效代理），
+/// 自动对同一官方/目标 URL 以 `.no_proxy()` 直连重试一次，不改变目标域名与 TLS 校验。
+async fn fetch_github_json_with_direct_fallback<T: DeserializeOwned>(
+    url: &str,
+) -> Result<T, AppError> {
+    let first_attempt = build_update_http_client(false)?
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await;
+
+    let response = match first_attempt {
+        Ok(resp) => resp,
+        Err(first_err) if should_retry_direct_without_proxy(&first_err) => {
+            log::warn!(
+                "默认网络/代理连接更新接口失败 ({url})，尝试绕过系统代理直连重试: {first_err}"
+            );
+            build_update_http_client(true)?
+                .get(url)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .send()
+                .await?
+        }
+        Err(first_err) => return Err(first_err.into()),
+    };
+
+    Ok(response.error_for_status()?.json::<T>().await?)
+}
+
+/// 仅用于检查更新（发现版本号与说明）：先尝试官方 api.github.com（含直连重试），
+/// 若官方 API 仍不可达再降级到只读镜像发现版本；返回的 `bool` 标记官方 API 是否可达。
+async fn fetch_releases_for_discovery(
+    official_endpoint: &str,
+    include_prerelease: bool,
+) -> Result<(Vec<GithubReleaseResponse>, bool), AppError> {
+    let official_result: Result<Vec<GithubReleaseResponse>, AppError> = if include_prerelease {
+        // shortcut: 查询最近 100 个发行版；超过此范围仍需发现旧发布时间的高版本时再增加分页。
+        fetch_github_json_with_direct_fallback(official_endpoint).await
+    } else {
+        fetch_github_json_with_direct_fallback::<GithubReleaseResponse>(official_endpoint)
+            .await
+            .map(|release| vec![release])
+    };
+
+    match official_result {
+        Ok(releases) => Ok((releases, true)),
+        Err(official_err) => {
+            for mirror_url in build_github_api_mirror_urls(official_endpoint) {
+                log::warn!(
+                    "官方 GitHub API 检查更新失败，尝试只读镜像发现版本 ({mirror_url}): {official_err}"
+                );
+                let mirror_result: Result<Vec<GithubReleaseResponse>, AppError> =
+                    if include_prerelease {
+                        fetch_github_json_with_direct_fallback(&mirror_url).await
+                    } else {
+                        fetch_github_json_with_direct_fallback::<GithubReleaseResponse>(&mirror_url)
+                            .await
+                            .map(|release| vec![release])
+                    };
+                if let Ok(releases) = mirror_result {
+                    return Ok((releases, false));
+                }
+            }
+            Err(official_err)
+        }
+    }
+}
+
+async fn run_updater_check_once(
+    app: &AppHandle,
+    endpoint_url: Url,
+    no_proxy: bool,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![endpoint_url])
+        .map(|builder| {
+            builder
+                .timeout(Duration::from_secs(UPDATE_REQUEST_TIMEOUT_SECS))
+                .configure_client(move |client| {
+                    let client = client
+                        .connect_timeout(Duration::from_secs(UPDATE_CONNECT_TIMEOUT_SECS))
+                        .user_agent("WorkReview-Updater");
+                    if no_proxy {
+                        client.no_proxy()
+                    } else {
+                        client
+                    }
+                })
+        })
+        .and_then(|builder| builder.build())
+        .map_err(|error| format!("构建更新器失败: {error}"))?;
+
+    match updater.check().await {
+        Ok(found) => Ok(found),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn check_updater_endpoint_with_direct_fallback(
+    app: &AppHandle,
+    endpoint_url: Url,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    match run_updater_check_once(app, endpoint_url.clone(), false).await {
+        Ok(found) => Ok(found),
+        Err(err_text) if is_connect_error_message(&err_text) => {
+            log::warn!(
+                "默认网络/代理连接更新源失败 ({endpoint_url})，尝试绕过代理直连重试: {err_text}"
+            );
+            run_updater_check_once(app, endpoint_url, true).await
+        }
+        Err(err_text) => Err(err_text),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,28 +395,7 @@ async fn check_installable_update(
                 }
             };
 
-            let updater = match app
-                .updater_builder()
-                .endpoints(vec![endpoint_url])
-                .map(|builder| {
-                    builder
-                        .timeout(Duration::from_secs(UPDATE_REQUEST_TIMEOUT_SECS))
-                        .configure_client(|client| {
-                            client
-                                .connect_timeout(Duration::from_secs(UPDATE_CONNECT_TIMEOUT_SECS))
-                                .user_agent("WorkReview-Updater")
-                        })
-                })
-                .and_then(|builder| builder.build())
-            {
-                Ok(updater) => updater,
-                Err(error) => {
-                    last_failure = Some(format!("{source_label}: 构建更新器失败: {error}"));
-                    continue;
-                }
-            };
-
-            match updater.check().await {
+            match check_updater_endpoint_with_direct_fallback(app, endpoint_url).await {
                 Ok(Some(update)) => {
                     if !is_update_allowed(
                         &current_version,
@@ -522,35 +659,27 @@ pub async fn check_github_update(
         }
     }
 
-    let client = update_http_client()?;
     let endpoint = if settings.include_prerelease {
         GITHUB_RELEASES_API
     } else {
         GITHUB_LATEST_RELEASE_API
     };
-    let response = client
-        .get(endpoint)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await?
-        .error_for_status()?;
-    let releases = if settings.include_prerelease {
-        // shortcut: 查询最近 100 个发行版；超过此范围仍需发现旧发布时间的高版本时再增加分页。
-        response.json::<Vec<GithubReleaseResponse>>().await?
-    } else {
-        vec![response.json::<GithubReleaseResponse>().await?]
-    };
+    let (releases, official_api_reachable) =
+        fetch_releases_for_discovery(endpoint, settings.include_prerelease).await?;
     let release = select_release(&releases, settings.include_prerelease)
         .ok_or_else(|| AppError::Unknown("未找到符合所选更新渠道的已发布版本".to_string()))?;
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let latest_version = normalize_version(&release.tag_name).to_string();
+    let release_url = canonical_official_release_url(&release.html_url, &latest_version);
     let available = is_update_allowed(
         &current_version,
         &latest_version,
         settings.include_prerelease,
         None,
     );
-    if available && installer_allowed {
+    // 仅当官方 api.github.com 可达时才标记 auto_update_ready（因为安装期必须从官方 API 校验 SHA-256 摘要）；
+    // 若仅通过只读镜像发现新版本，则返回手动发布页模式，避免用户点“立即更新”后再撞官方 API 报错。
+    if available && installer_allowed && official_api_reachable {
         if let Some(mut update_info) =
             check_installable_update(&app, Some(&latest_version), settings.include_prerelease).await
         {
@@ -567,11 +696,13 @@ pub async fn check_github_update(
         latest_version,
         available,
         auto_update_ready: false,
-        release_url: release.html_url.clone(),
+        release_url,
         body: release.body.clone(),
         source: Some(
             if portable_mode {
                 "portable-release-api"
+            } else if !official_api_reachable {
+                "github-release-mirror"
             } else {
                 "github-release-api"
             }
@@ -608,17 +739,12 @@ pub async fn download_and_install_github_update(
         ));
     }
     // 镜像提供的有效旧签名不能证明目标版本；摘要只信任 GitHub 官方 HTTPS API。
-    let trusted_release = update_http_client()?
-        .get(format!(
-            "https://api.github.com/repos/wm94i/Work-Review/releases/tags/v{}",
-            normalize_version(expected)
-        ))
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<GithubReleaseResponse>()
-        .await?;
+    let trusted_release_url = format!(
+        "https://api.github.com/repos/wm94i/Work-Review/releases/tags/v{}",
+        normalize_version(expected)
+    );
+    let trusted_release: GithubReleaseResponse =
+        fetch_github_json_with_direct_fallback(&trusted_release_url).await?;
     if trusted_release.draft
         || (!settings.include_prerelease && trusted_release.prerelease)
         || parse_release_version(&trusted_release.tag_name) != parse_release_version(expected)
@@ -656,26 +782,7 @@ pub async fn download_and_install_github_update(
                 AppError::Unknown(format!("解析更新源失败 ({manifest_endpoint}): {e}"))
             })?;
 
-            let updater = match app
-                .updater_builder()
-                .endpoints(vec![endpoint_url])
-                .map_err(|e| AppError::Unknown(format!("配置更新源失败 ({source_label}): {e}")))?
-                .timeout(Duration::from_secs(UPDATE_REQUEST_TIMEOUT_SECS))
-                .configure_client(|client| {
-                    client
-                        .connect_timeout(Duration::from_secs(UPDATE_CONNECT_TIMEOUT_SECS))
-                        .user_agent("WorkReview-Updater")
-                })
-                .build()
-            {
-                Ok(updater) => updater,
-                Err(error) => {
-                    last_check_error = Some(format!("{source_label}: 构建更新器失败: {error}"));
-                    continue;
-                }
-            };
-
-            match updater.check().await {
+            match check_updater_endpoint_with_direct_fallback(&app, endpoint_url).await {
                 Ok(Some(found_update)) => {
                     if !is_update_allowed(
                         env!("CARGO_PKG_VERSION"),
@@ -1038,11 +1145,18 @@ mod tests {
                 "{url}"
             );
         }
-        let pinned =
+        let pinned_ghp =
             build_updater_manifest_candidates(UPDATER_JSON_ENDPOINTS[1], Some("1.1.4-rc.10"));
         assert!(update_asset_matches_manifest(
+            &Url::parse("https://gh-proxy.com/https://github.com/wm94i/Work-Review/releases/download/v1.1.4-rc.10/setup.exe").unwrap(),
+            &pinned_ghp[0],
+            "1.1.4-rc.10",
+        ));
+        let pinned_cn =
+            build_updater_manifest_candidates(UPDATER_JSON_ENDPOINTS[2], Some("1.1.4-rc.10"));
+        assert!(update_asset_matches_manifest(
             &Url::parse("https://gh-proxy.cn/https://github.com/wm94i/Work-Review/releases/download/v1.1.4-rc.10/setup.exe").unwrap(),
-            &pinned[0],
+            &pinned_cn[0],
             "1.1.4-rc.10",
         ));
     }
@@ -1108,6 +1222,65 @@ mod tests {
         assert_eq!(
             UPDATER_JSON_ENDPOINTS.first().copied(),
             Some("https://github.com/wm94i/Work-Review/releases/latest/download/updater.json")
+        );
+    }
+
+    #[test]
+    fn 连接拒绝错误应触发绕过代理直连重试判定() {
+        assert!(is_connect_error_message(
+            "error sending request for url (https://api.github.com/...): error trying to connect: tcp connect error: Connection refused (os error 61)"
+        ));
+        assert!(is_connect_error_message(
+            "tcp connect error: os error 10061"
+        ));
+        assert!(!is_connect_error_message(
+            "HTTP status client error (403 Forbidden)"
+        ));
+        assert!(!is_connect_error_message(
+            "HTTP status server error (503 Service Unavailable)"
+        ));
+    }
+
+    #[test]
+    fn 只读镜像发现仅接受官方仓库接口并强制规范发布页链接() {
+        assert_eq!(
+            build_github_api_mirror_urls(GITHUB_RELEASES_API),
+            vec![format!("https://gh-proxy.com/{GITHUB_RELEASES_API}")]
+        );
+        assert!(build_github_api_mirror_urls("https://evil.example.com/releases").is_empty());
+
+        assert_eq!(
+            canonical_official_release_url(
+                "https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2",
+                "1.2.2-rc.2"
+            ),
+            "https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2"
+        );
+        assert_eq!(
+            canonical_official_release_url("https://phishing.example.com/fake", "1.2.2-rc.2"),
+            "https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2"
+        );
+        assert_eq!(
+            canonical_official_release_url(
+                "https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2 evil",
+                "1.2.2-rc.2"
+            ),
+            "https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2"
+        );
+        // 即使同域名，镜像篡改为其他版本或 latest/download 路径也必须被强制纠正为目标版本 tag 页
+        assert_eq!(
+            canonical_official_release_url(
+                "https://github.com/wm94i/Work-Review/releases/latest",
+                "1.2.2-rc.2"
+            ),
+            "https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2"
+        );
+        assert_eq!(
+            canonical_official_release_url(
+                "https://github.com/wm94i/Work-Review/releases/tag/v1.0.0",
+                "1.2.2-rc.2"
+            ),
+            "https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2"
         );
     }
 }

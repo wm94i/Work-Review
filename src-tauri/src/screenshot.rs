@@ -227,13 +227,16 @@ fn is_bundle_adhoc_signed(bundle_path: &Path) -> bool {
     }
 }
 
-/// 检测当前运行的 macOS `.app` 是否为无证书 ad-hoc 签名。
+/// 检测当前运行的 macOS `.app` 是否为无证书 ad-hoc 签名（进程生命周期内不可变，缓存结果避免重复派生 codesign）。
 #[cfg(target_os = "macos")]
 pub fn is_current_app_adhoc_signed() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| macos_app_bundle_path_from_exe(&exe))
-        .is_some_and(|bundle| is_bundle_adhoc_signed(&bundle))
+    static IS_ADHOC_SIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_ADHOC_SIGNED.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| macos_app_bundle_path_from_exe(&exe))
+            .is_some_and(|bundle| is_bundle_adhoc_signed(&bundle))
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1327,6 +1330,14 @@ impl ScreenshotService {
         time_str: &str,
     ) -> Result<DynamicImage> {
         use screenshots::Screen;
+
+        // 截屏前必须先静默预检系统权限：若未授权，直接中止，避免 CGDisplay::screenshot 或
+        // screencapture CLI 在后台采集循环中反复弹出 macOS 系统录屏授权提示框。
+        if !has_screen_capture_permission() {
+            return Err(AppError::Screenshot(
+                "未获得 macOS 屏幕录制权限，已暂停截屏以避免重复弹出系统授权提示".to_string(),
+            ));
+        }
 
         if should_capture_all_displays(&self.config) {
             self.capture_all_displays_macos(screenshots_dir, time_str)
@@ -2884,5 +2895,12 @@ TeamIdentifier=ABC1234567
             Some("ListenEvent")
         );
         assert_eq!(super::macos_tcc_service_for_permission("unknown"), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn 非macos平台屏幕录制权限预检应始终返回已授权以免影响截屏() {
+        assert!(super::has_screen_capture_permission());
+        assert!(!super::is_current_app_adhoc_signed());
     }
 }

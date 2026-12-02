@@ -97,6 +97,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
     let mut activity_clock = activity_clock::ActivityClock::new();
     let mut last_capture_time = std::time::Instant::now();
     let mut overlay_sessions = std::collections::HashMap::new();
+    let mut warned_missing_screen_capture_permission = false;
 
     // ===== 空闲检测器与初始轮询间隔 =====
     // 先以输入空闲进入”疑似空闲”，再结合前台变化做短时保留。
@@ -727,7 +728,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                 }
             }
             PrivacyAction::Record => {
-                let (classification, screenshots_enabled) = {
+                let (classification, config_screenshots_enabled) = {
                     let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         crate::resolve_activity_classification(
@@ -739,6 +740,21 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                         state_guard.config.storage.screenshots_enabled,
                     )
                 };
+                // macOS 缺少屏幕录制权限时，仅暂停截屏但仍正常记录应用与时长，
+                // 彻底避免后台循环反复触发系统“允许录制屏幕”弹窗与刷屏报错。
+                let has_screen_capture_permission = screenshot::has_screen_capture_permission();
+                if config_screenshots_enabled && !has_screen_capture_permission {
+                    if !warned_missing_screen_capture_permission {
+                        log::warn!(
+                            "⚠️  屏幕录制权限尚未生效，已暂停后台截屏以避免反复弹出系统提示（仍正常记录活动时长）"
+                        );
+                        warned_missing_screen_capture_permission = true;
+                    }
+                } else if has_screen_capture_permission {
+                    warned_missing_screen_capture_permission = false;
+                }
+                let screenshots_enabled =
+                    config_screenshots_enabled && has_screen_capture_permission;
                 let category = classification.base_category.clone();
 
                 // 先检查是否有可合并的记录（在截屏之前判断，避免不必要的截图保存）

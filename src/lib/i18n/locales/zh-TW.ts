@@ -486,6 +486,8 @@ export default {
       saving: '儲存中...',
       saved: '已儲存',
       saveSuccessToast: '設定已儲存',
+      unsavedChanges: '有未儲存的變更',
+      discardChanges: '捨棄',
       loadError: '載入設定失敗',
       retry: '重試',
       tabs: {
