@@ -192,6 +192,7 @@ pub(crate) fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         delete_activities_by_range,
         delete_activities_by_app,
         check_permissions,
+        get_macos_permission_guide_state,
         open_permission_settings,
         set_dock_visibility,
         get_app_icon,

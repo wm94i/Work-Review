@@ -19,6 +19,11 @@
   const toastState = $derived($toast);
   const iconPath = $derived(iconMap[toastState?.type ?? 'info']);
   const toastClass = $derived(colorMap[toastState?.type ?? 'info']);
+  function handleActionClick(): void {
+    const action = toastState?.action;
+    clearToast();
+    action?.onClick?.();
+  }
 </script>
 
 {#if toastState}
@@ -27,15 +32,39 @@
     role="status"
     aria-live="polite"
   >
-    <button
-      type="button"
-      onclick={() => clearToast()}
-      class={`toast-glass max-w-xl min-h-11 px-[18px] py-2.5 text-sm font-medium flex items-center gap-2 pointer-events-auto ${toastClass}`}
-    >
-      <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={iconPath} />
-      </svg>
-      <span class="leading-snug text-center break-words min-w-0">{toastState.message}</span>
-    </button>
+    {#if toastState.action}
+      <div
+        class={`toast-glass max-w-xl min-h-11 px-[18px] py-2 text-sm font-medium flex items-center gap-3 pointer-events-auto ${toastClass}`}
+      >
+        <button
+          type="button"
+          onclick={() => clearToast()}
+          class="flex items-center gap-2 min-w-0 text-start bg-transparent border-0 p-0 text-current cursor-pointer"
+        >
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={iconPath} />
+          </svg>
+          <span class="leading-snug break-words min-w-0">{toastState.message}</span>
+        </button>
+        <button
+          type="button"
+          onclick={handleActionClick}
+          class="shrink-0 rounded-full px-3 py-1 text-xs font-semibold bg-slate-900/10 hover:bg-slate-900/15 dark:bg-white/15 dark:hover:bg-white/20 transition-colors cursor-pointer"
+        >
+          {toastState.action.label}
+        </button>
+      </div>
+    {:else}
+      <button
+        type="button"
+        onclick={() => clearToast()}
+        class={`toast-glass max-w-xl min-h-11 px-[18px] py-2.5 text-sm font-medium flex items-center gap-2 pointer-events-auto ${toastClass}`}
+      >
+        <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={iconPath} />
+        </svg>
+        <span class="leading-snug text-center break-words min-w-0">{toastState.message}</span>
+      </button>
+    {/if}
   </div>
 {/if}

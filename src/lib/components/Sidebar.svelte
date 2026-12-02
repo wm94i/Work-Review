@@ -10,6 +10,7 @@
     type InterpolationParams,
     type Locale,
   } from '$lib/i18n/index.ts';
+  import { updaterStore } from '$lib/stores/updater.ts';
 
   type Theme = 'system' | 'light' | 'dark';
 
@@ -69,6 +70,7 @@
     })),
   );
   const currentLocaleLabel = $derived(getLocaleLabel(currentLocale));
+  const availableUpdate = $derived($updaterStore.availableUpdate);
 
   function cycleTheme(): void {
     const themes: Theme[] = ['system', 'light', 'dark'];
@@ -241,6 +243,16 @@
                 </div>
 
                 <span class="sidebar-nav-label {activeStates[item.path] ? 'sidebar-nav-label-active' : ''}">{translate(item.labelKey)}</span>
+                {#if item.path === '/about' && availableUpdate}
+                  <span
+                    class="ms-auto h-2 w-2 shrink-0 rounded-full {availableUpdate.prerelease ? 'bg-amber-500' : 'bg-indigo-500'}"
+                    title={translate('updater.availableBadgeTitle', { version: availableUpdate.latestVersion })}
+                    aria-hidden="true"
+                  ></span>
+                  <span class="sr-only">
+                    {translate('updater.availableBadgeTitle', { version: availableUpdate.latestVersion })}
+                  </span>
+                {/if}
               </div>
             </a>
           </li>

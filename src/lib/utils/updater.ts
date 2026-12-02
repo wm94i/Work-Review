@@ -4,10 +4,16 @@ import { relaunch as relaunchApp } from '@tauri-apps/plugin-process';
 import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { confirm as openConfirm, type ConfirmOptions } from '$lib/stores/confirm.ts';
 import { resolveExternalHref } from '$lib/actions/externalLinks.ts';
-import { showToast as displayToast, type ToastType } from '$lib/stores/toast.ts';
+import { showToast as defaultShowToast, type ToastType } from '$lib/stores/toast.ts';
 import { t } from '$lib/i18n/index.ts';
 
 const UPDATE_STATUS_EVENT = 'update-status';
+
+function defaultInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return tauriInvoke<T>(command, args);
+}
+
+let sharedRuntimeUpdateInFlight = false;
 
 export interface GithubUpdateInfo {
   currentVersion: string;
@@ -42,12 +48,22 @@ export interface GithubUpdateStatusPayload {
 export interface RunUpdateFlowOptions {
   silentWhenUpToDate?: boolean;
   confirmBeforeDownload?: boolean;
+  notifyOnly?: boolean;
+  silentOnError?: boolean;
   onStatusChange?: (status: string) => void;
+  onUpdateAvailable?: (release: GithubUpdateInfo) => void;
+  onProgress?: (payload: GithubUpdateStatusPayload, localizedMessage: string) => void;
 }
 
 export type RunUpdateFlowResult =
   | { skipped: true; reason: 'in-flight' }
   | { updated: false; available: false }
+  | {
+      updated: false;
+      available: true;
+      notified: true;
+      release: GithubUpdateInfo;
+    }
   | {
       updated: false;
       available: true;
@@ -78,7 +94,7 @@ export interface UpdateFlowDependencies {
   error: (message: string, error: unknown) => void;
 }
 
-function localizeRuntimeStatusMessage(
+export function localizeRuntimeStatusMessage(
   message: unknown,
   translate: UpdateFlowDependencies['translate'],
 ): string {
@@ -139,7 +155,7 @@ function localizeRuntimeStatusMessage(
     });
   }
 
-  matched = text.match(/^下载完成，正在安装（(.+)）\.\.\.$/);
+  matched = text.match(/^下载(?:及校验)?完成，正在安装（(.+)）\.\.\.$/);
   if (matched) {
     return translate('updater.installingFromSource', { sourceLabel: matched[1] });
   }
@@ -166,6 +182,7 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
     error: logError,
   } = dependencies;
 
+  const isRuntimeSingleton = dependencies.invoke === defaultInvoke;
   let updateInFlight = false;
   let runtimePlatformPromise: Promise<string> | null = null;
 
@@ -184,14 +201,21 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
     const {
       silentWhenUpToDate = false,
       confirmBeforeDownload = true,
+      notifyOnly = false,
+      silentOnError = false,
       onStatusChange = () => {},
+      onUpdateAvailable,
+      onProgress,
     } = options;
 
-    if (updateInFlight) {
+    if (updateInFlight || (isRuntimeSingleton && sharedRuntimeUpdateInFlight)) {
       return { skipped: true, reason: 'in-flight' };
     }
 
     updateInFlight = true;
+    if (isRuntimeSingleton) {
+      sharedRuntimeUpdateInFlight = true;
+    }
 
     try {
       onStatusChange(translate('updater.checking'));
@@ -204,6 +228,17 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
       if (!releaseInfo.available) {
         onStatusChange(silentWhenUpToDate ? '' : translate('updater.upToDate'));
         return { updated: false, available: false };
+      }
+
+      if (notifyOnly) {
+        onStatusChange('');
+        onUpdateAvailable?.(releaseInfo);
+        return {
+          updated: false,
+          available: true,
+          notified: true,
+          release: releaseInfo,
+        };
       }
 
       if (!releaseInfo.autoUpdateReady) {
@@ -259,12 +294,15 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
       >(
         UPDATE_STATUS_EVENT,
         (event) => {
-          const statusMessage = event.payload?.message;
-          if (statusMessage) {
-            onStatusChange(
-              localizeRuntimeStatusMessage(statusMessage, translate),
-            );
+          const payload = event.payload;
+          if (!payload) return;
+          const localized = payload.message
+            ? localizeRuntimeStatusMessage(payload.message, translate)
+            : '';
+          if (localized) {
+            onStatusChange(localized);
           }
+          onProgress?.(payload, localized);
         },
       );
 
@@ -291,13 +329,19 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
       const errMsg = String(error);
       logError('检查更新失败:', error);
 
-      if (errMsg.includes('timeout') || errMsg.includes('timed out')) {
+      if (silentOnError) {
+        onStatusChange('');
+        return { updated: false, error: errMsg };
+      }
+
+      const lowerErr = errMsg.toLowerCase();
+      if (lowerErr.includes('timeout') || lowerErr.includes('timed out')) {
         onStatusChange(translate('updater.failed'));
         showToast(translate('updater.timeout'), 'error');
       } else if (
-        errMsg.includes('Download request failed')
-        || errMsg.includes('failed to download')
-        || errMsg.includes('Network')
+        lowerErr.includes('download request failed')
+        || lowerErr.includes('failed to download')
+        || lowerErr.includes('network')
       ) {
         onStatusChange(translate('updater.failed'));
         showToast(translate('updater.failedAllSources'), 'error');
@@ -317,20 +361,164 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
       return { updated: false, error: errMsg };
     } finally {
       updateInFlight = false;
+      if (isRuntimeSingleton) {
+        sharedRuntimeUpdateInFlight = false;
+      }
     }
   };
 }
 
 export const runUpdateFlow: RunUpdateFlow = createUpdateFlow({
-  invoke: <T>(command: string, args?: Record<string, unknown>) =>
-    tauriInvoke<T>(command, args),
+  invoke: defaultInvoke,
   listen: <T>(event: string, handler: (event: { payload: T }) => void) =>
     tauriListen<T>(event, handler),
   relaunch: relaunchApp,
   open: (url: string) => openExternal(url),
   confirm: openConfirm,
-  showToast: displayToast,
+  showToast: defaultShowToast,
   translate: t,
   warn: (message: string, error: unknown) => console.warn(message, error),
   error: (message: string, error: unknown) => console.error(message, error),
 });
+
+export interface InstallConfirmedUpdateCallbacks {
+  onStart?: (initialMessage: string) => void;
+  onProgress?: (payload: GithubUpdateStatusPayload, localizedMessage: string) => void;
+  onRestarting?: (message: string) => void;
+  onInstallerHandoff?: (message: string) => void;
+  onError?: (localizedSummary: string, rawError: string) => void;
+}
+
+export interface InstallConfirmedUpdateDependencies {
+  invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+  listen: <T>(
+    event: string,
+    handler: (event: { payload: T }) => void,
+  ) => Promise<() => void>;
+  relaunch: () => Promise<void>;
+  open: (url: string) => Promise<void>;
+  showToast: (message: unknown, type?: ToastType, duration?: number) => void;
+  translate: (key: string, params?: Record<string, unknown>) => string;
+  error: (message: string, error: unknown) => void;
+}
+
+export type InstallConfirmedUpdateResult =
+  | RunUpdateFlowResult
+  | { updated: true; restartRequired: true; error: string };
+
+export async function openSafeReleaseUrl(
+  url: string,
+  openFn: (url: string) => Promise<void> = openExternal,
+): Promise<boolean> {
+  const safeUrl = resolveExternalHref(url);
+  if (!safeUrl || !safeUrl.startsWith('https://')) {
+    return false;
+  }
+  await openFn(safeUrl);
+  return true;
+}
+
+export async function installConfirmedUpdate(
+  releaseInfo: GithubUpdateInfo,
+  callbacks: InstallConfirmedUpdateCallbacks = {},
+  dependencies: Partial<InstallConfirmedUpdateDependencies> = {},
+): Promise<InstallConfirmedUpdateResult> {
+  const invokeFn = dependencies.invoke ?? defaultInvoke;
+  const listenFn = dependencies.listen
+    ?? (<T>(event: string, handler: (event: { payload: T }) => void) =>
+      tauriListen<T>(event, handler));
+  const relaunchFn = dependencies.relaunch ?? relaunchApp;
+  const openFn = dependencies.open ?? openExternal;
+  const showToastFn = dependencies.showToast ?? defaultShowToast;
+  const translateFn = dependencies.translate ?? t;
+  const logErrorFn = dependencies.error ?? ((message: string, error: unknown) => console.error(message, error));
+
+  if (sharedRuntimeUpdateInFlight) {
+    return { skipped: true, reason: 'in-flight' };
+  }
+
+  if (!releaseInfo.autoUpdateReady) {
+    await openSafeReleaseUrl(releaseInfo.releaseUrl, openFn);
+    return {
+      updated: false,
+      available: true,
+      autoUpdateReady: false,
+      releaseUrl: releaseInfo.releaseUrl,
+    };
+  }
+
+  sharedRuntimeUpdateInFlight = true;
+  let unlisten: (() => void) | null = null;
+
+  try {
+    try {
+      callbacks.onStart?.(translateFn('updater.inProgress'));
+      unlisten = await listenFn<GithubUpdateStatusPayload | null | undefined>(
+        UPDATE_STATUS_EVENT,
+        (event) => {
+          const payload = event.payload;
+          if (!payload) return;
+          const localized = payload.message
+            ? localizeRuntimeStatusMessage(payload.message, translateFn)
+            : '';
+          callbacks.onProgress?.(payload, localized);
+        },
+      );
+
+      await invokeFn<GithubUpdateInstallResult>('download_and_install_github_update', {
+        expectedVersion: releaseInfo.latestVersion,
+      });
+    } catch (error) {
+      const errMsg = String(error);
+      logErrorFn('安装更新失败:', error);
+      const lowerErr = errMsg.toLowerCase();
+      let summary = translateFn('updater.failed');
+      if (lowerErr.includes('timeout') || lowerErr.includes('timed out')) {
+        summary = translateFn('updater.timeout');
+      } else if (
+        lowerErr.includes('download request failed')
+        || lowerErr.includes('failed to download')
+        || lowerErr.includes('network')
+      ) {
+        summary = translateFn('updater.failedAllSources');
+      }
+      callbacks.onError?.(summary, errMsg);
+      return { updated: false, error: errMsg };
+    } finally {
+      if (unlisten) {
+        try {
+          unlisten();
+        } catch {}
+        unlisten = null;
+      }
+    }
+
+    // 下载与安装已成功完成：将退出/重启与下载安装失败分开处理，避免已安装完成却误报“更新失败”。
+    try {
+      const runtimePlatform = await invokeFn<string>('get_runtime_platform');
+      if (runtimePlatform === 'windows') {
+        const handoffMessage = translateFn('updater.installerStartedStatus');
+        callbacks.onInstallerHandoff?.(handoffMessage);
+        showToastFn(translateFn('updater.installerStartedToast'), 'success');
+        await invokeFn<void>('quit_app_for_update');
+        return { updated: true, handoffToInstaller: true };
+      }
+
+      const restartingMessage = translateFn('updater.restarting');
+      callbacks.onRestarting?.(restartingMessage);
+      await relaunchFn();
+      return { updated: true };
+    } catch (handoffError) {
+      const errMsg = String(handoffError);
+      logErrorFn('更新已安装，但重启应用失败:', handoffError);
+      const restartErrorSummary = translateFn('settingsGeneral.permissionsRelaunchFailed', {
+        error: errMsg,
+      });
+      showToastFn(restartErrorSummary, 'warning', 6000);
+      callbacks.onError?.(translateFn('updater.completed'), restartErrorSummary);
+      return { updated: true, restartRequired: true, error: errMsg };
+    }
+  } finally {
+    sharedRuntimeUpdateInFlight = false;
+  }
+}

@@ -4,6 +4,8 @@ import { access, readFile } from 'node:fs/promises';
 
 import {
   createUpdateFlow,
+  installConfirmedUpdate,
+  openSafeReleaseUrl,
   type GithubUpdateInfo,
   type GithubUpdateInstallResult,
   type GithubUpdateStatusPayload,
@@ -487,4 +489,209 @@ test('平台没有 RC 在线包时应警告并打开对应发布页，不尝试�
   assert.match(harness.confirmations[0]?.message ?? '', /updater\.prereleaseManualMessage.*1\.1\.4-rc\.1/);
   assert.deepEqual(harness.opened, [releaseUrl]);
   assert.equal(harness.commands.some(c => c.command === 'download_and_install_github_update'), false);
+});
+
+test('notifyOnly 模式发现新版本时仅通知回调，不弹确认框也不开始下载', async () => {
+  const notified: Array<{ latestVersion: string }> = [];
+  const harness = createHarness({
+    checkedRelease: releaseInfo({ latestVersion: '1.2.2-rc.1', prerelease: true }),
+  });
+
+  const result = await createUpdateFlow(harness.dependencies)({
+    silentWhenUpToDate: true,
+    confirmBeforeDownload: true,
+    notifyOnly: true,
+    silentOnError: true,
+    onUpdateAvailable: (release) => notified.push({ latestVersion: release.latestVersion }),
+  });
+
+  assert.equal('notified' in result && result.notified, true);
+  assert.deepEqual(notified, [{ latestVersion: '1.2.2-rc.1' }]);
+  assert.equal(harness.confirmations.length, 0);
+  assert.equal(
+    harness.commands.some(({ command }) => command === 'download_and_install_github_update'),
+    false,
+  );
+});
+
+test('silentOnError 模式检查失败时静默返回错误，不弹错误确认框', async () => {
+  const harness = createHarness({
+    commandErrors: { check_github_update: [new Error('network down')] },
+  });
+
+  const result = await createUpdateFlow(harness.dependencies)({
+    notifyOnly: true,
+    silentOnError: true,
+  });
+
+  assert.deepEqual(result, { updated: false, error: 'Error: network down' });
+  assert.equal(harness.confirmations.length, 0);
+  assert.equal(harness.toasts.length, 0);
+});
+
+test('下载及校验完成状态消息应正确本地化为安装阶段文案', async () => {
+  const harness = createHarness({
+    statusPayload: updateStatusPayload({
+      stage: 'installing',
+      message: '下载及校验完成，正在安装（github.com）...',
+    }),
+    confirmResults: [true],
+  });
+
+  const result = await createUpdateFlow(harness.dependencies)({
+    onStatusChange: (status) => harness.statuses.push(status),
+  });
+
+  assert.deepEqual(result, { updated: true });
+  assert.ok(
+    harness.statuses.some((status) => status.includes('updater.installingFromSource')),
+    `期望匹配安装阶段文案，实际状态: ${harness.statuses.join(' | ')}`,
+  );
+});
+
+test('openSafeReleaseUrl 应只允许 https 链接并拒绝危险协议', async () => {
+  const opened: string[] = [];
+  const openFn = async (url: string) => {
+    opened.push(url);
+  };
+
+  assert.equal(await openSafeReleaseUrl('http://example.com/release', openFn), false);
+  assert.equal(await openSafeReleaseUrl('javascript:alert(1)', openFn), false);
+  assert.equal(await openSafeReleaseUrl('data:text/html,hi', openFn), false);
+  assert.equal(await openSafeReleaseUrl('', openFn), false);
+  assert.equal(opened.length, 0);
+
+  assert.equal(
+    await openSafeReleaseUrl('https://github.com/wm94i/Work-Review/releases/tag/v1.2.2', openFn),
+    true,
+  );
+  assert.deepEqual(opened, ['https://github.com/wm94i/Work-Review/releases/tag/v1.2.2']);
+});
+
+test('installConfirmedUpdate 应覆盖手动发布页分支、并发防重入、纯字节进度与失败清理', async () => {
+  // 1. autoUpdateReady: false 仅打开 https 发布页，不触发安装命令
+  const openedUrls: string[] = [];
+  const manualResult = await installConfirmedUpdate(
+    releaseInfo({ autoUpdateReady: false, releaseUrl: 'https://github.com/wm94i/Work-Review/releases' }),
+    {},
+    {
+      open: async (url) => {
+        openedUrls.push(url);
+      },
+      invoke: async () => {
+        throw new Error('should not invoke');
+      },
+    },
+  );
+  assert.equal('autoUpdateReady' in manualResult && manualResult.autoUpdateReady, false);
+  assert.deepEqual(openedUrls, ['https://github.com/wm94i/Work-Review/releases']);
+
+  // 2. 并发重入拦截 + 纯字节进度回调 + 安装失败时正确 unlisten 且识别小写 network 错误
+  let releaseInstall!: () => void;
+  let unlistened = 0;
+  let capturedErrorSummary = '';
+  const progressSnapshots: Array<{ percent: number | null; message: string }> = [];
+  const statusRef: {
+    handler: ((event: { payload: GithubUpdateStatusPayload | null | undefined }) => void) | null;
+  } = { handler: null };
+
+  const firstPromise = installConfirmedUpdate(
+    releaseInfo({ latestVersion: '1.2.2' }),
+    {
+      onProgress: (payload, localized) => {
+        progressSnapshots.push({ percent: payload.percent, message: localized });
+      },
+      onError: (summary) => {
+        capturedErrorSummary = summary;
+      },
+    },
+    {
+      listen: async (_event, handler) => {
+        statusRef.handler = handler as typeof statusRef.handler;
+        return () => {
+          unlistened += 1;
+        };
+      },
+      invoke: async (command) => {
+        if (command === 'download_and_install_github_update') {
+          await new Promise<void>((resolve) => {
+            releaseInstall = resolve;
+          });
+          throw new Error('transient network error');
+        }
+        return 'macos' as never;
+      },
+      translate: (key) => key,
+      error: () => {},
+    },
+  );
+
+  // 等待进入 install 命令
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const concurrentResult = await installConfirmedUpdate(releaseInfo({ latestVersion: '1.2.2' }));
+  assert.deepEqual(concurrentResult, { skipped: true, reason: 'in-flight' });
+
+  // 推送无 message 的纯字节进度事件，应仍然送达 onProgress
+  statusRef.handler?.({
+    payload: updateStatusPayload({
+      stage: 'downloading',
+      message: '',
+      percent: 62,
+      downloadedBytes: 620,
+      totalBytes: 1000,
+    }),
+  });
+
+  releaseInstall();
+  const failedResult = await firstPromise;
+  assert.equal('updated' in failedResult && failedResult.updated, false);
+  assert.equal(unlistened, 1);
+  assert.equal(capturedErrorSummary, 'updater.failedAllSources');
+  assert.deepEqual(progressSnapshots, [{ percent: 62, message: '' }]);
+});
+
+test('installConfirmedUpdate 在 Windows 交接或重启失败时不应误报更新安装失败', async () => {
+  const toasts: Array<{ message: unknown; type?: string }> = [];
+  let errorSummary = '';
+
+  const result = await installConfirmedUpdate(
+    releaseInfo({ latestVersion: '1.2.2' }),
+    {
+      onError: (summary) => {
+        errorSummary = summary;
+      },
+    },
+    {
+      listen: async () => () => {},
+      invoke: async (command) => {
+        if (command === 'download_and_install_github_update') {
+          return {
+            updated: true,
+            available: true,
+            version: '1.2.2',
+            source: 'github.com',
+            message: 'ok',
+            attemptedSources: ['github.com'],
+          } as never;
+        }
+        if (command === 'get_runtime_platform') {
+          return 'windows' as never;
+        }
+        if (command === 'quit_app_for_update') {
+          throw new Error('exit blocked');
+        }
+        return null as never;
+      },
+      showToast: (message, type) => {
+        toasts.push({ message, type });
+      },
+      translate: (key) => key,
+      error: () => {},
+    },
+  );
+
+  assert.equal('restartRequired' in result && result.restartRequired, true);
+  assert.equal('updated' in result && result.updated, true);
+  assert.equal(errorSummary, 'updater.completed');
+  assert.ok(toasts.some((item) => item.type === 'warning'));
 });

@@ -243,7 +243,7 @@ Supported providers: Ollama (local) / LM Studio (local) / OpenAI compatible / De
 
 **[v1.2.1 stable](https://github.com/wm94i/Work-Review/releases/tag/v1.2.1) includes the Windows installer and portable ZIP. See the [changelog](./CHANGELOG.md#121---2026-11-28) for upgrade and compatibility details.**
 
-[v1.2.2-rc.1](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.1) tests fixes for category confirmations (#194), assistant execution and avatar reliability. Enable “Receive test versions” on About and use the check button to receive it; test updates require confirmation, while portable and Linux builds use the release page. Back up the complete data directory before testing; stable Latest remains 1.2.1. See the [RC notes](./docs/release-notes/v1.2.2-rc.1-en.md).
+[v1.2.2-rc.2](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2) tests the non-intrusive update dialog, macOS post-upgrade permission recovery guide, and earlier 1.2.2-rc.1 reliability fixes. Enable “Receive test versions” on About and use the check button to receive it; test updates require confirmation, while portable and Linux builds use the release page. Back up the complete data directory before testing; stable Latest remains 1.2.1. See the [RC notes](./docs/release-notes/v1.2.2-rc.2-en.md).
 
 > **Windows 11 Smart App Control:** Windows packages currently have no commercial Authenticode signing, so Windows may block startup. Download from the official release page; follow administrator policy on managed devices. See [#139](https://github.com/wm94i/Work-Review/issues/139).
 

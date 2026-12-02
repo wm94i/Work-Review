@@ -297,10 +297,16 @@ type ExpectedRecordingStore = {
 
 type ExpectedToastType = 'info' | 'success' | 'error' | 'warning';
 
+type ExpectedToastAction = {
+  label: string;
+  onClick: () => void;
+};
+
 type ExpectedToastState = {
   id: number;
   message: string;
   type: ExpectedToastType;
+  action?: ExpectedToastAction;
 };
 
 type ExpectedToastStore = Readable<ExpectedToastState | null>;
@@ -536,12 +542,22 @@ type ExpectedGithubUpdateStatusPayload = {
 type ExpectedRunUpdateFlowOptions = {
   silentWhenUpToDate?: boolean;
   confirmBeforeDownload?: boolean;
+  notifyOnly?: boolean;
+  silentOnError?: boolean;
   onStatusChange?: (status: string) => void;
+  onUpdateAvailable?: (release: ExpectedGithubUpdateInfo) => void;
+  onProgress?: (payload: ExpectedGithubUpdateStatusPayload, localizedMessage: string) => void;
 };
 
 type ExpectedRunUpdateFlowResult =
   | { skipped: true; reason: 'in-flight' }
   | { updated: false; available: false }
+  | {
+      updated: false;
+      available: true;
+      notified: true;
+      release: ExpectedGithubUpdateInfo;
+    }
   | {
       updated: false;
       available: true;
@@ -1084,7 +1100,12 @@ type ToastStoreContract = Expect<Equal<ToastStore, ExpectedToastStore>>;
 type ToastStoreValueContract = Expect<Equal<typeof toast, ExpectedToastStore>>;
 type ToastShowContract = Expect<Equal<
   typeof showToast,
-  (message: unknown, type?: ExpectedToastType, duration?: number) => void
+  (
+    message: unknown,
+    type?: ExpectedToastType,
+    duration?: number,
+    action?: ExpectedToastAction,
+  ) => void
 >>;
 type ToastClearContract = Expect<Equal<typeof clearToast, () => void>>;
 

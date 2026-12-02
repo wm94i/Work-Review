@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { relaunch } from '@tauri-apps/plugin-process';
   import { locale, t } from '$lib/i18n/index.ts';
   import { showToast } from '$lib/stores/toast.ts';
 
@@ -60,6 +61,7 @@
   let permissionStatus: PermissionStatus | null = null;
   let linuxSessionSupport: LinuxSessionSupport | null = null;
   let refreshing = false;
+  let relaunching = false;
   let gnomeExtensionInstalling = false;
   let pendingPermissionItem: PermissionItem | null = null;
   let permissionDetailsExpanded = false;
@@ -195,7 +197,7 @@
       }
     } catch (error) {
       console.error('读取系统权限状态失败:', error);
-      showToast(t('settingsGeneral.permissionsLoadFailed', { error }), 'error');
+      showToast(t('settingsGeneral.permissionsLoadFailed', { error: String(error) }), 'error');
       runtimePlatform = '';
       permissionStatus = null;
       linuxSessionSupport = null;
@@ -206,7 +208,28 @@
 
   onMount(() => {
     refreshPlatformSupport();
+    const handleWindowFocus = () => {
+      if (runtimePlatform === 'macos' && !refreshing) {
+        void refreshPlatformSupport(false);
+      }
+    };
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+    };
   });
+
+  async function handleRelaunchClick() {
+    if (relaunching) return;
+    relaunching = true;
+    try {
+      await relaunch();
+    } catch (error) {
+      console.error('重启应用失败:', error);
+      showToast(t('settingsGeneral.permissionsRelaunchFailed', { error: String(error) }), 'error');
+      relaunching = false;
+    }
+  }
 
   function handleRefreshClick() {
     refreshPlatformSupport(true);
@@ -230,7 +253,7 @@
       await invoke('open_permission_settings', { permission });
     } catch (error) {
       console.error('打开系统权限设置失败:', error);
-      showToast(t('settingsGeneral.permissionsOpenFailed', { error }), 'error');
+      showToast(t('settingsGeneral.permissionsOpenFailed', { error: String(error) }), 'error');
     }
   }
 
@@ -358,6 +381,23 @@
             </div>
           </div>
         {/each}
+        {#if permissionNeedsAttention}
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/70 dark:border-[#30363d] bg-slate-50/70 dark:bg-[#0d1117]/50 px-3 py-2">
+            <span class="text-xs text-slate-500 dark:text-[#8b949e]">
+              {t('settingsGeneral.permissionsMacRuntimeHint')}
+            </span>
+            <button
+              type="button"
+              class="permission-refresh-button shrink-0"
+              on:click={handleRelaunchClick}
+              disabled={relaunching}
+            >
+              {relaunching
+                ? t('settingsGeneral.permissionsRestarting')
+                : t('settingsGeneral.permissionsRestart')}
+            </button>
+          </div>
+        {/if}
       {:else if runtimePlatform === 'windows' && permissionStatus}
         <div class={`permission-item-card ${permissionStatus.screenshotSupported ? 'permission-item-card-ready' : 'permission-item-card-action'}`}>
           <div class="permission-item-main">

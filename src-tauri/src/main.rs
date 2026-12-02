@@ -70,6 +70,17 @@ use work_review_core::privacy::PrivacyFilter;
 // 全局 AppHandle，供原生系统回调恢复窗口。
 pub(crate) static APP_HANDLE: OnceCell<AppHandle> = OnceCell::new();
 pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
+
+/// 启动期记录的升级与 macOS 权限引导上下文，供前端权限恢复弹窗动态判定。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StartupPermissionGuideContext {
+    pub just_updated_from: Option<String>,
+    pub startup_permissions_initialized: bool,
+    pub should_prompt_screen_capture: bool,
+}
+
+pub(crate) static STARTUP_PERMISSION_GUIDE: OnceCell<StartupPermissionGuideContext> =
+    OnceCell::new();
 /// 应用状态
 pub struct AppState {
     pub config: AppConfig,
@@ -215,13 +226,21 @@ async fn main() {
     let mut screenshot_service = ScreenshotService::new(&data_dir, &config.storage);
     screenshot_service.update_privacy(&config.privacy);
 
-    // 版本更新后重置 macOS 录屏权限引导标记，确保更新后能重新弹窗
+    // 记录升级前版本号，供前端展示「已更新到 vX.Y.Z」及按需权限恢复引导
+    let previous_app_version = config.last_app_version.clone();
+    let just_updated_from = if is_version_changed {
+        previous_app_version
+    } else {
+        None
+    };
+
+    // 版本更新后重置 macOS 录屏权限引导标记，确保更新后能重新提示
     if is_version_changed {
         #[cfg(target_os = "macos")]
-        if config.last_app_version.is_some() {
+        if just_updated_from.is_some() {
             log::info!(
                 "检测到版本更新 ({} → {})，重置录屏权限引导标记",
-                config.last_app_version.as_deref().unwrap_or("-"),
+                just_updated_from.as_deref().unwrap_or("-"),
                 current_version
             );
             config.macos_screen_capture_permission_prompted = false;
@@ -234,24 +253,40 @@ async fn main() {
         }
     }
 
-    // macOS: 启动时检查并请求必要的系统权限
+    // 生成 Tauri 上下文以便读取与 tauri.conf.json 一致的 bundle identifier（零硬编码漂移）
+    let tauri_context = tauri::generate_context!();
+
+    // macOS: 启动时静默检查系统权限并交由应用内统一引导处理，避免连续弹出多个原生授权窗互相遮挡。
+    // 若检测到版本变更（无论应用内更新还是手动拖入覆盖），在首次启动新进程时对仍缺失且为 ad-hoc 签名的
+    // 权限精准清理旧版僵尸 TCC 记录；有效授权（Developer ID / 自签名 / 未变 CDHash）自动保留。
     #[cfg(target_os = "macos")]
-    {
-        if should_initialize_startup_permissions(config_load_status) {
-            // 1. 屏幕录制权限（截图功能必需）
+    let (startup_permissions_initialized, should_prompt_screen_capture) = {
+        let initialized = should_initialize_startup_permissions(config_load_status);
+        let mut should_prompt_screen = false;
+        if initialized {
+            if just_updated_from.is_some() {
+                let bundle_id = tauri_context.config().identifier.as_str();
+                for perm in ["screen_capture", "accessibility"] {
+                    let _ = screenshot::reset_stale_adhoc_tcc_if_missing(bundle_id, perm);
+                }
+                if config.avatar_enabled {
+                    let _ =
+                        screenshot::reset_stale_adhoc_tcc_if_missing(bundle_id, "input_monitoring");
+                }
+            }
+
             let has_screen_capture_permission = screenshot::has_screen_capture_permission();
             let already_prompted = config.macos_screen_capture_permission_prompted;
-            if should_request_screen_capture_permission(
+            should_prompt_screen = should_request_screen_capture_permission(
                 has_screen_capture_permission,
                 already_prompted,
-            ) {
-                log::warn!("⚠️  屏幕录制权限未授权，正在请求...");
+            );
+            if should_prompt_screen {
                 log::warn!(
-                    "   请在「系统设置 → 隐私与安全性 → 屏幕录制」中授权 Work Review，然后重启应用"
+                    "⚠️  屏幕录制权限未授权，将在应用内提示前往「系统设置 → 隐私与安全性 → 录屏与系统录音」授权"
                 );
-                screenshot::request_screen_capture_permission();
             } else if !has_screen_capture_permission {
-                log::warn!("⚠️  屏幕录制权限仍未授权，跳过重复请求，请在系统设置中确认后重启应用");
+                log::warn!("⚠️  屏幕录制权限仍未授权，请在系统设置中确认后重启应用");
             } else {
                 log::info!("✅ 屏幕录制权限已授权");
             }
@@ -264,26 +299,32 @@ async fn main() {
                 }
             }
 
-            // 2. 辅助功能权限（读取窗口标题、浏览器 URL 必需）
             if !screenshot::has_accessibility_permission(false) {
-                log::warn!("⚠️  辅助功能权限未授权，正在请求...");
-                log::warn!("   请在「系统设置 → 隐私与安全性 → 辅助功能」中授权 Work Review");
-                // prompt=true 会弹出系统引导对话框
-                screenshot::has_accessibility_permission(true);
+                log::warn!(
+                    "⚠️  辅助功能权限未授权，将在应用内提示前往「系统设置 → 隐私与安全性 → 辅助功能」授权"
+                );
             } else {
                 log::info!("✅ 辅助功能权限已授权");
             }
 
-            // 3. 输入监控权限（桌宠键鼠联动必需）
             if config.avatar_enabled && !screenshot::has_input_monitoring_permission() {
-                log::warn!("⚠️  输入监控权限未授权，正在请求...");
-                log::warn!("   请在「系统设置 → 隐私与安全性 → 输入监控」中授权 Work Review");
-                screenshot::request_input_monitoring_permission();
+                log::warn!(
+                    "⚠️  输入监控权限未授权，将在应用内提示前往「系统设置 → 隐私与安全性 → 输入监控」授权"
+                );
             } else if config.avatar_enabled {
                 log::info!("✅ 输入监控权限已授权");
             }
         }
-    }
+        (initialized, should_prompt_screen)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (startup_permissions_initialized, should_prompt_screen_capture) = (false, false);
+
+    let _ = STARTUP_PERMISSION_GUIDE.set(StartupPermissionGuideContext {
+        just_updated_from,
+        startup_permissions_initialized,
+        should_prompt_screen_capture,
+    });
 
     // 初始化存储管理器（启动清理已移入窗口出现后的 storage_cleanup_task 后台首轮执行，不阻塞首屏）
     let storage_manager = StorageManager::new(&data_dir, config.storage.clone());
@@ -749,7 +790,7 @@ async fn main() {
             Ok(())
         })
         .invoke_handler(commands::handler())
-        .build(tauri::generate_context!())
+        .build(tauri_context)
         .expect("构建 Tauri 应用时出错")
         .run(|_app_handle, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {

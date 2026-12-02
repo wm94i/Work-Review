@@ -53,7 +53,8 @@ test('测试版必须默认关闭并保存到独立更新设置，手动检查�
   assert.match(source, /await invoke\('save_update_settings', \{ settings \}\);\s*updateStatus = '';/);
   assert.match(source, /else includePrerelease = previous/);
   assert.match(source, /t\('about\.updateSettingsSaveFailed'\)/);
-  assert.match(source, /confirmBeforeDownload: true/);
+  assert.match(source, /notifyOnly: true/);
+  assert.match(source, /openUpdateModal\(release\)/);
   assert.match(source, /t\('about\.includePrerelease'\)/);
 });
 

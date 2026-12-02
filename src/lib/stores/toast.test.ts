@@ -183,3 +183,32 @@ test('clearToast 应清空状态并取消当前隐藏定时器', () => {
   assert.equal(snapshot(), null);
   assert.equal(fakeTimers.pendingCount(), 0);
 });
+
+test('showToast 应仅保留合法的可执行 action，忽略无效 onClick 或空标签', () => {
+  let clicked = 0;
+  showToast('有新版本', 'info', 5000, {
+    label: '  查看更新  ',
+    onClick: () => {
+      clicked += 1;
+    },
+  });
+
+  const valid = snapshot();
+  assert.ok(valid?.action);
+  assert.equal(valid.action.label, '查看更新');
+  valid.action.onClick();
+  assert.equal(clicked, 1);
+
+  showToast('非法动作', 'info', 5000, {
+    label: '点击',
+    onClick: 'not-a-fn' as unknown as () => void,
+  });
+  assert.equal(snapshot()?.action, undefined);
+
+  showToast('空标签动作', 'info', 5000, {
+    label: '   ',
+    onClick: () => {},
+  });
+  assert.equal(snapshot()?.action, undefined);
+});
+

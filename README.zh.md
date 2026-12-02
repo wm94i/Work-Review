@@ -243,7 +243,7 @@ Work Review 的核心始终是**本地记录**。AI 的作用是让记录更容�
 
 **[v1.2.1 正式版](https://github.com/wm94i/Work-Review/releases/tag/v1.2.1) 提供 Windows 安装包与便携 ZIP；升级内容及兼容说明见 [变更记录](./CHANGELOG.md#121---2026-11-28)。**
 
-[v1.2.2-rc.1](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.1) 用于测试分类确认（#194）、助手执行和桌宠可靠性修复。在关于页开启「接收测试版」后使用检查更新按钮获取；测试更新需确认，便携版与 Linux 按提示前往发布页。测试前备份完整数据目录，正式版 Latest 保持 1.2.1。详见 [RC 变更记录](./CHANGELOG.md#122-rc1---2026-11-30)。
+[v1.2.2-rc.2](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.2) 用于测试非侵入式更新弹窗、macOS 升级后权限恢复向导，并包含 `1.2.2-rc.1` 的分类确认（#194）、助手执行和桌宠可靠性修复。在关于页开启「接收测试版」后使用检查更新按钮获取；测试更新需确认，便携版与 Linux 按提示前往发布页。测试前备份完整数据目录，正式版 Latest 保持 1.2.1。详见 [RC 变更记录](./CHANGELOG.md#122-rc2---2026-12-02)。
 
 > **Windows 11 智能应用控制**：当前 Windows 包未配置商业 Authenticode 签名，系统可能拦截启动。请从官方发布页下载；受管理设备请遵循管理员策略。详见 [#139](https://github.com/wm94i/Work-Review/issues/139)。
 

@@ -5,6 +5,8 @@
   import Sidebar from './lib/components/Sidebar.svelte';
   import Toast from './lib/components/Toast.svelte';
   import ConfirmDialog from './lib/components/ConfirmDialog.svelte';
+  import UpdateDialog from './lib/components/UpdateDialog.svelte';
+  import MacPermissionGuideDialog from './lib/components/MacPermissionGuideDialog.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
@@ -12,6 +14,8 @@
   import { recordingStore } from './lib/stores/recording.ts';
   import { applyLocaleToDocument, initializeLocale, locale, t } from '$lib/i18n/index.ts';
   import { preloadAppIcons, type AppIconInvoke } from './lib/stores/iconCache.ts';
+  import { showToast } from './lib/stores/toast.ts';
+  import { openUpdateModal, setAvailableUpdate } from './lib/stores/updater.ts';
   import { runUpdateFlow } from './lib/utils/updater.ts';
   import { isTimelineActivity } from './routes/timeline/timelineData.ts';
 
@@ -630,7 +634,7 @@
       // 启动预加载
       preloadApp();
 
-      // 启动后延迟执行一次自动更新检查，避免阻塞首屏渲染
+      // 启动后延迟执行一次静默更新检查：点亮侧栏关于角标并给轻提示，不再启动即弹出阻塞确认框
       const autoUpdateTimer = setTimeout(async () => {
         try {
           const shouldCheck = await invoke<boolean>('should_check_updates');
@@ -638,8 +642,26 @@
 
           await runUpdateFlow({
             silentWhenUpToDate: true,
-            confirmBeforeDownload: true,
+            notifyOnly: true,
+            silentOnError: true,
             onStatusChange: () => {},
+            onUpdateAvailable: (release) => {
+              setAvailableUpdate(release);
+              showToast(
+                t(
+                  release.prerelease
+                    ? 'updater.availableToastPrerelease'
+                    : 'updater.availableToast',
+                  { version: release.latestVersion },
+                ),
+                release.prerelease ? 'warning' : 'info',
+                8000,
+                {
+                  label: t('updater.viewUpdateAction'),
+                  onClick: () => openUpdateModal(),
+                },
+              );
+            },
           });
         } catch (e) {
           console.warn('自动检查更新失败:', e);
@@ -801,6 +823,8 @@
           {/key}
         </main>
         <Toast />
+        <UpdateDialog />
+        <MacPermissionGuideDialog />
         <ConfirmDialog />
       </div>
     </section>

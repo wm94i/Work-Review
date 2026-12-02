@@ -236,6 +236,58 @@ pub async fn check_permissions() -> Result<serde_json::Value, AppError> {
     }))
 }
 
+/// 返回 macOS 启动/升级后的权限引导上下文（非 macOS 平台返回无需提示）。
+#[tauri::command]
+pub async fn get_macos_permission_guide_state(
+    state: State<'_, Arc<Mutex<AppState>>>,
+) -> Result<serde_json::Value, AppError> {
+    let avatar_enabled = {
+        let s = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+        s.config.avatar_enabled
+    };
+    let startup_ctx = crate::STARTUP_PERMISSION_GUIDE
+        .get()
+        .cloned()
+        .unwrap_or_default();
+
+    let (screen_capture, accessibility, input_monitoring, is_adhoc_signed) =
+        tokio::task::spawn_blocking(|| {
+            (
+                crate::screenshot::has_screen_capture_permission(),
+                crate::screenshot::has_accessibility_permission(false),
+                crate::screenshot::has_input_monitoring_permission(),
+                crate::screenshot::is_current_app_adhoc_signed(),
+            )
+        })
+        .await
+        .map_err(|e| AppError::Unknown(format!("读取权限状态失败: {e}")))?;
+
+    let missing_required = if cfg!(target_os = "macos") {
+        !screen_capture || !accessibility || (avatar_enabled && !input_monitoring)
+    } else {
+        false
+    };
+    let should_prompt = cfg!(target_os = "macos")
+        && startup_ctx.startup_permissions_initialized
+        && missing_required
+        && (startup_ctx.just_updated_from.is_some()
+            || startup_ctx.should_prompt_screen_capture
+            || !accessibility
+            || (avatar_enabled && !input_monitoring));
+
+    Ok(serde_json::json!({
+        "platform": std::env::consts::OS,
+        "currentVersion": env!("CARGO_PKG_VERSION"),
+        "justUpdatedFrom": startup_ctx.just_updated_from,
+        "shouldPrompt": should_prompt,
+        "avatarEnabled": avatar_enabled,
+        "isAdhocSigned": is_adhoc_signed,
+        "screenCapture": screen_capture,
+        "accessibility": accessibility,
+        "inputMonitoring": input_monitoring,
+    }))
+}
+
 #[cfg(target_os = "macos")]
 fn macos_permission_settings_url(permission: &str) -> Option<&'static str> {
     match permission {
@@ -252,11 +304,29 @@ fn macos_permission_settings_url(permission: &str) -> Option<&'static str> {
     }
 }
 
-/// 打开系统权限设置页
+/// 打开系统权限设置页。
+/// `reset_stale` 默认为 false，避免用户在刚授权但尚未重启期间重复点击「前往设置」误清刚授予的权限；
+/// 仅在用户显式点击「清理旧记录并打开设置」时才对缺失且为 ad-hoc 签名的条目执行 `tccutil reset`。
 #[tauri::command]
-pub async fn open_permission_settings(permission: String) -> Result<(), AppError> {
+pub async fn open_permission_settings(
+    app: tauri::AppHandle,
+    permission: String,
+    reset_stale: Option<bool>,
+) -> Result<(), AppError> {
     #[cfg(target_os = "macos")]
     {
+        let target = macos_permission_settings_url(&permission)
+            .ok_or_else(|| AppError::Unknown(format!("不支持的权限类型: {permission}")))?;
+
+        if reset_stale.unwrap_or(false) {
+            let bundle_id = app.config().identifier.clone();
+            let perm_for_reset = permission.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::screenshot::reset_stale_adhoc_tcc_if_missing(&bundle_id, &perm_for_reset)
+            })
+            .await;
+        }
+
         match permission.as_str() {
             "screen_capture" => crate::screenshot::request_screen_capture_permission(),
             "accessibility" => {
@@ -265,9 +335,6 @@ pub async fn open_permission_settings(permission: String) -> Result<(), AppError
             "input_monitoring" => crate::screenshot::request_input_monitoring_permission(),
             _ => {}
         }
-
-        let target = macos_permission_settings_url(&permission)
-            .ok_or_else(|| AppError::Unknown(format!("不支持的权限类型: {permission}")))?;
 
         std::process::Command::new("open")
             .arg(target)
@@ -279,7 +346,7 @@ pub async fn open_permission_settings(permission: String) -> Result<(), AppError
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = permission;
+        let _ = (app, permission, reset_stale);
         Err(AppError::Unknown(
             "当前平台暂不支持直接跳转系统权限设置".to_string(),
         ))

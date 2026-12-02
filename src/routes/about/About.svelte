@@ -4,6 +4,7 @@
   import { open } from '@tauri-apps/plugin-shell';
   import { getVersion } from '@tauri-apps/api/app';
   import { locale, t } from '$lib/i18n/index.ts';
+  import { openUpdateModal, setAvailableUpdate, updaterStore } from '$lib/stores/updater.ts';
   import { runUpdateFlow } from '$lib/utils/updater.ts';
 
   interface UpdateSettings {
@@ -27,6 +28,7 @@
   let updateStatus = '';
   let updateStatusTimer: ReturnType<typeof setTimeout> | null = null;
   $: currentLocale = $locale;
+  $: availableUpdate = $updaterStore.availableUpdate;
 
   onMount(async () => {
     try {
@@ -57,6 +59,12 @@
       settings[key] = !previous;
       await invoke('save_update_settings', { settings });
       updateStatus = '';
+      if (key === 'includePrerelease') {
+        // 开启预发布通道时清除缓存以便探测更高测试版；关闭时仅当缓存本身为预发布版才清除，保留有效正式版提醒
+        if (!previous || availableUpdate?.prerelease) {
+          setAvailableUpdate(null);
+        }
+      }
     } catch (e) {
       console.error('保存更新设置失败:', e);
       if (key === 'autoCheck') autoCheckUpdate = previous;
@@ -89,6 +97,10 @@
 
   async function checkForUpdates() {
     if (isCheckingUpdate || isSavingUpdateSettings) return;
+    if (availableUpdate) {
+      openUpdateModal(availableUpdate);
+      return;
+    }
     if (updateStatusTimer !== null) {
       clearTimeout(updateStatusTimer);
       updateStatusTimer = null;
@@ -96,20 +108,33 @@
     isCheckingUpdate = true;
     updateStatus = t('about.checkingUpdates');
 
-    await runUpdateFlow({
-      confirmBeforeDownload: true,
-      onStatusChange: (status) => {
-        updateStatus = status;
-      },
-    });
+    try {
+      const result = await runUpdateFlow({
+        notifyOnly: true,
+        onStatusChange: (status) => {
+          updateStatus = status;
+        },
+        onUpdateAvailable: (release) => {
+          setAvailableUpdate(release);
+          openUpdateModal(release);
+        },
+      });
 
-    isCheckingUpdate = false;
-    if (updateStatus) {
-      if (updateStatusTimer !== null) clearTimeout(updateStatusTimer);
-      updateStatusTimer = setTimeout(() => {
-        updateStatus = '';
-        updateStatusTimer = null;
-      }, 3000);
+      if ('available' in result && !result.available) {
+        setAvailableUpdate(null);
+      }
+    } catch (e) {
+      console.error('检查更新失败:', e);
+      updateStatus = t('updater.failed');
+    } finally {
+      isCheckingUpdate = false;
+      if (updateStatus) {
+        if (updateStatusTimer !== null) clearTimeout(updateStatusTimer);
+        updateStatusTimer = setTimeout(() => {
+          updateStatus = '';
+          updateStatusTimer = null;
+        }, 3000);
+      }
     }
   }
 
@@ -199,6 +224,9 @@
           {#if isCheckingUpdate}
             <svg class="h-3.5 w-3.5 shrink-0 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
             <span class="leading-none">{t('about.checkingUpdates')}</span>
+          {:else if availableUpdate}
+            <span class="h-2 w-2 shrink-0 rounded-full {availableUpdate.prerelease ? 'bg-amber-500' : 'bg-indigo-500'}" aria-hidden="true"></span>
+            <span class="leading-none">{t('updater.viewUpdateVersion', { version: availableUpdate.latestVersion })}</span>
           {:else}
             <svg class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
             <span class="leading-none">{t('about.checkUpdates')}</span>

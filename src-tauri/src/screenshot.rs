@@ -147,6 +147,157 @@ pub fn has_input_monitoring_permission() -> bool {
     true
 }
 
+/// 解析 `codesign -dv` 的 stderr 输出，仅在明确为无证书 ad-hoc 签名且不存在
+/// Apple TeamIdentifier 时返回 true；本地自签名证书与正式 Developer ID 均返回 false。
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_codesign_is_adhoc(codesign_stderr: &str) -> bool {
+    let mut is_adhoc = false;
+    let mut has_team_id = false;
+
+    for raw_line in codesign_stderr.lines() {
+        let line = raw_line.trim();
+        if line == "Signature=adhoc" {
+            is_adhoc = true;
+        } else if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            let trimmed = team.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("not set") {
+                has_team_id = true;
+            }
+        }
+    }
+
+    is_adhoc && !has_team_id
+}
+
+/// 从 `.../Work Review.app/Contents/MacOS/Work_Review` 还原 `.app` 包路径。
+/// 仅当路径满足标准 macOS App Bundle 层级时返回 Some，开发期 `target/debug/...` 返回 None。
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_app_bundle_path_from_exe(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    if app_bundle.extension().and_then(|s| s.to_str()) != Some("app") {
+        return None;
+    }
+    Some(app_bundle.to_path_buf())
+}
+
+/// 将前端权限标识映射为 macOS `tccutil reset` 对应的 TCC 服务名。
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_tcc_service_for_permission(permission: &str) -> Option<&'static str> {
+    match permission {
+        "screen_capture" => Some("ScreenCapture"),
+        "accessibility" => Some("Accessibility"),
+        "input_monitoring" => Some("ListenEvent"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_bundle_adhoc_signed(bundle_path: &Path) -> bool {
+    match Command::new("/usr/bin/codesign")
+        .arg("-dv")
+        .arg(bundle_path)
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            parse_codesign_is_adhoc(&String::from_utf8_lossy(&output.stderr))
+        }
+        Ok(output) => {
+            log::warn!(
+                "检测 macOS 代码签名返回非零状态 ({}): status={}",
+                bundle_path.display(),
+                output.status
+            );
+            false
+        }
+        Err(error) => {
+            log::warn!(
+                "检测 macOS 代码签名状态失败 ({}): {error}",
+                bundle_path.display()
+            );
+            false
+        }
+    }
+}
+
+/// 检测当前运行的 macOS `.app` 是否为无证书 ad-hoc 签名。
+#[cfg(target_os = "macos")]
+pub fn is_current_app_adhoc_signed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| macos_app_bundle_path_from_exe(&exe))
+        .is_some_and(|bundle| is_bundle_adhoc_signed(&bundle))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_current_app_adhoc_signed() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn run_tccutil_reset(bundle_id: &str, service: &str) -> bool {
+    let trimmed_bundle = bundle_id.trim();
+    if trimmed_bundle.is_empty() {
+        return false;
+    }
+    match Command::new("/usr/bin/tccutil")
+        .args(["reset", service, trimmed_bundle])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            log::info!(
+                "已执行 macOS ad-hoc TCC 清理命令: service={service}, bundle={trimmed_bundle}"
+            );
+            true
+        }
+        Ok(output) => {
+            log::warn!(
+                "清理 macOS TCC 记录返回非零状态: service={service}, bundle={trimmed_bundle}, status={}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            false
+        }
+        Err(error) => {
+            log::warn!("执行 tccutil reset 失败 (service={service}): {error}");
+            false
+        }
+    }
+}
+
+/// 仅在“当前应用为 ad-hoc 签名”且“该项权限实测确实缺失”时，重置对应的僵尸 TCC 记录，
+/// 消除升级后系统设置里「开关显示已开启、实际权限已失效」的状态。
+/// 调用方必须只在升级后首次启动或用户显式触发修复时调用，避免误清刚授权待重启的新记录。
+#[cfg(target_os = "macos")]
+pub fn reset_stale_adhoc_tcc_if_missing(bundle_id: &str, permission: &str) -> bool {
+    let Some(service) = macos_tcc_service_for_permission(permission) else {
+        return false;
+    };
+
+    let already_granted = match permission {
+        "screen_capture" => has_screen_capture_permission(),
+        "accessibility" => has_accessibility_permission(false),
+        "input_monitoring" => has_input_monitoring_permission(),
+        _ => true,
+    };
+    if already_granted {
+        return false;
+    }
+
+    if !is_current_app_adhoc_signed() {
+        return false;
+    }
+
+    run_tccutil_reset(bundle_id, service)
+}
+
 /// 截屏结果
 #[derive(Debug, Clone)]
 pub struct ScreenshotResult {
@@ -2669,5 +2820,69 @@ Monitors: 2
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(super::ocr_temp_root(&data_dir));
+    }
+
+    #[test]
+    fn codesign输出解析应准确区分adhoc与证书签名() {
+        let adhoc_stderr = "\
+Executable=/Applications/Work Review.app/Contents/MacOS/Work_Review
+Identifier=com.workreview.app
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 size=50675 flags=0x10002(adhoc,runtime) hashes=1573+7 location=embedded
+Signature=adhoc
+Info.plist entries=22
+TeamIdentifier=not set
+";
+        assert!(super::parse_codesign_is_adhoc(adhoc_stderr));
+
+        let self_signed_stderr = "\
+Executable=/Applications/Work Review.app/Contents/MacOS/Work_Review
+Identifier=com.workreview.app
+Authority=WorkReview Self-Signed
+Signature size=1428
+TeamIdentifier=not set
+";
+        assert!(!super::parse_codesign_is_adhoc(self_signed_stderr));
+
+        let developer_id_stderr = "\
+Executable=/Applications/Work Review.app/Contents/MacOS/Work_Review
+Identifier=com.workreview.app
+Authority=Developer ID Application: Work Review (ABC1234567)
+TeamIdentifier=ABC1234567
+";
+        assert!(!super::parse_codesign_is_adhoc(developer_id_stderr));
+
+        // 即便异常输出同时含 Signature=adhoc 与有效 TeamIdentifier，也不应误判为 ad-hoc
+        let mixed_stderr = "Signature=adhoc\nTeamIdentifier=ABC1234567\n";
+        assert!(!super::parse_codesign_is_adhoc(mixed_stderr));
+    }
+
+    #[test]
+    fn macos应用包路径解析与tcc服务映射应准确处理边界() {
+        let valid = Path::new("/Applications/Work Review.app/Contents/MacOS/Work_Review");
+        assert_eq!(
+            super::macos_app_bundle_path_from_exe(valid),
+            Some(std::path::PathBuf::from("/Applications/Work Review.app"))
+        );
+
+        let dev_binary = Path::new("/Users/dev/Work_Review/target/debug/work-review");
+        assert_eq!(super::macos_app_bundle_path_from_exe(dev_binary), None);
+
+        let wrong_parent = Path::new("/Applications/Work Review.app/Contents/Helpers/Work_Review");
+        assert_eq!(super::macos_app_bundle_path_from_exe(wrong_parent), None);
+
+        assert_eq!(
+            super::macos_tcc_service_for_permission("screen_capture"),
+            Some("ScreenCapture")
+        );
+        assert_eq!(
+            super::macos_tcc_service_for_permission("accessibility"),
+            Some("Accessibility")
+        );
+        assert_eq!(
+            super::macos_tcc_service_for_permission("input_monitoring"),
+            Some("ListenEvent")
+        );
+        assert_eq!(super::macos_tcc_service_for_permission("unknown"), None);
     }
 }
