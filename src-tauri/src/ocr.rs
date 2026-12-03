@@ -22,6 +22,31 @@ const OCR_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_OCR_COMMAND_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// 从 `--list-langs` 输出中挑选已安装的识别模型，忽略表头、方向检测与方程模型。
+#[cfg(any(target_os = "linux", test))]
+fn tesseract_recognition_languages(list: &str) -> Option<String> {
+    let available: Vec<_> = list
+        .lines()
+        .map(str::trim)
+        .filter(|lang| {
+            !lang.is_empty()
+                && !matches!(*lang, "osd" | "equ")
+                && lang
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+        .collect();
+    let preferred: Vec<_> = ["chi_sim", "chi_tra", "eng"]
+        .into_iter()
+        .filter(|lang| available.contains(lang))
+        .collect();
+    if preferred.is_empty() {
+        available.first().map(|lang| (*lang).to_owned())
+    } else {
+        Some(preferred.join("+"))
+    }
+}
+
 /// OCR 结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrResult {
@@ -247,8 +272,10 @@ while ($null -ne ($encodedLine = [Console]::In.ReadLine())) {
         }
 
         $lines = New-Object System.Collections.Generic.List[string]
+        # WinRT 在汉字间插入词间空格。仅合拢两个汉字之间的空格，保留英文分词和行界。
+        $han = '[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]'
         foreach ($line in $result.Lines) {
-            [void]$lines.Add($line.Text)
+            [void]$lines.Add([regex]::Replace($line.Text, "(?<=$han)\p{Zs}+(?=$han)", ''))
         }
 
         Write-OcrJson @{
@@ -972,7 +999,7 @@ if __name__ == "__main__":
                     }))
                 } else {
                     if !stdout.trim().is_empty() {
-                        log::warn!("Windows OCR 输出无法解析为 JSON: {}", stdout.trim());
+                        log::warn!("Windows OCR 输出无法解析为 JSON（{} 字节）", stdout.len());
                     }
                     Ok(None)
                 }
@@ -987,44 +1014,32 @@ if __name__ == "__main__":
     /// 使用 macOS Vision 框架提取文字
     #[cfg(target_os = "macos")]
     fn extract_with_vision(&self, image_path: &Path) -> Result<Option<OcrResult>> {
-        let script = format!(
-            r#"
+        const SCRIPT: &str = r#"
 use framework "Vision"
 use framework "Foundation"
-use scripting additions
 
-set imagePath to "{}"
-set theImage to current application's NSImage's alloc()'s initWithContentsOfFile:imagePath
-
-if theImage is missing value then
-    return ""
-end if
-
-set requestHandler to current application's VNImageRequestHandler's alloc()'s initWithData:(theImage's TIFFRepresentation()) options:(current application's NSDictionary's dictionary())
-set theRequest to current application's VNRecognizeTextRequest's alloc()'s init()
-theRequest's setRecognitionLevel:(current application's VNRequestTextRecognitionLevelAccurate)
-theRequest's setRecognitionLanguages:{{"zh-Hans", "en"}}
-
-requestHandler's performRequests:{{theRequest}} |error|:(missing value)
-
-set theResults to theRequest's results()
-set outputText to ""
-
-repeat with observation in theResults
-    set outputText to outputText & (observation's topCandidates:1)'s firstObject()'s |string|() & linefeed
-end repeat
-
-return outputText
-            "#,
-            image_path.to_string_lossy()
-        );
+on run argv
+    set imageURL to current application's NSURL's fileURLWithPath:(item 1 of argv)
+    set requestHandler to current application's VNImageRequestHandler's alloc()'s initWithURL:imageURL options:(current application's NSDictionary's dictionary())
+    set theRequest to current application's VNRecognizeTextRequest's alloc()'s init()
+    theRequest's setRecognitionLevel:(current application's VNRequestTextRecognitionLevelAccurate)
+    theRequest's setRecognitionLanguages:{"zh-Hans", "zh-Hant", "en"}
+    requestHandler's performRequests:{theRequest} |error|:(missing value)
+    set outputText to ""
+    repeat with observation in theRequest's results()
+        set outputText to outputText & (observation's topCandidates:1)'s firstObject()'s |string|() & linefeed
+    end repeat
+    return outputText
+end run
+"#;
 
         let output = Self::run_command_with_timeout(
             Command::new("osascript")
                 .arg("-l")
                 .arg("AppleScript")
                 .arg("-e")
-                .arg(&script),
+                .arg(SCRIPT)
+                .arg(image_path),
             "Vision OCR",
         );
 
@@ -1059,12 +1074,27 @@ return outputText
     /// 使用 Tesseract OCR 提取文字 (Linux)
     #[cfg(target_os = "linux")]
     fn extract_with_tesseract(&self, image_path: &Path) -> Result<Option<OcrResult>> {
-        // 使用 tesseract 命令行工具，支持中英文混合辨识
+        static LANGUAGES: OnceLock<Option<String>> = OnceLock::new();
+        let languages = LANGUAGES.get_or_init(|| {
+            let output = Self::run_command_with_timeout(
+                Command::new("tesseract").arg("--list-langs"),
+                "Tesseract 语言检测",
+            )
+            .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            tesseract_recognition_languages(&String::from_utf8_lossy(&output.stdout))
+        });
+        let Some(languages) = languages else {
+            return self.extract_with_paddle(image_path);
+        };
         let output = Self::run_command_with_timeout(
             Command::new("tesseract")
                 .arg(image_path)
                 .arg("stdout")
-                .args(["-l", "chi_tra+chi_sim+eng"])
+                .arg("-l")
+                .arg(languages)
                 .args(["--psm", "3"]),
             "Tesseract OCR",
         );
@@ -1803,10 +1833,6 @@ static ID_CARD_PATTERN: once_cell::sync::Lazy<Option<regex::Regex>> =
         )
         .ok()
     });
-static BANK_CARD_PATTERN: once_cell::sync::Lazy<Option<regex::Regex>> =
-    once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{0,3}").ok()
-    });
 static EMAIL_PATTERN: once_cell::sync::Lazy<Option<regex::Regex>> =
     once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").ok()
@@ -1861,9 +1887,7 @@ pub fn filter_sensitive_text(text: &str) -> String {
     }
 
     // 过滤银行卡号（16-19 位数字）——必须先于手机号执行，避免被 11 位手机号规则从中间截断
-    if let Some(re) = BANK_CARD_PATTERN.as_ref() {
-        result = replace_with_non_digit_boundary(&result, re, "[银行卡号]");
-    }
+    result = work_review_core::privacy::replace_bank_cards(&result, "[银行卡号]");
 
     // 过滤手机号（11 位独立数字，不误伤 13 位时间戳或长订单号）
     if let Some(re) = PHONE_PATTERN.as_ref() {
@@ -1988,10 +2012,38 @@ mod tests {
         assert_eq!(super::SECRET_TOKEN_PATTERNS.len(), 13);
         assert!(super::PHONE_PATTERN.is_some());
         assert!(super::ID_CARD_PATTERN.is_some());
-        assert!(super::BANK_CARD_PATTERN.is_some());
+        assert_eq!(
+            work_review_core::privacy::replace_bank_cards("0000 0000 0000 0000 2026", "*"),
+            "* 2026"
+        );
         assert!(super::EMAIL_PATTERN.is_some());
         assert!(super::IPV4_PATTERN.is_some());
         assert!(super::PASSWORD_PATTERN.is_some());
+    }
+
+    #[test]
+    fn tesseract_language_picker_prefers_installed_cjk_and_english_while_skipping_aux_models() {
+        assert_eq!(
+            super::tesseract_recognition_languages("eng").as_deref(),
+            Some("eng")
+        );
+        assert_eq!(
+            super::tesseract_recognition_languages(
+                "List of available languages (3):\nosd\neng\nchi_sim"
+            )
+            .as_deref(),
+            Some("chi_sim+eng")
+        );
+        assert_eq!(
+            super::tesseract_recognition_languages("chi_tra").as_deref(),
+            Some("chi_tra")
+        );
+        assert_eq!(
+            super::tesseract_recognition_languages("deu\nosd").as_deref(),
+            Some("deu")
+        );
+        assert_eq!(super::tesseract_recognition_languages("equ\nosd"), None);
+        assert_eq!(super::tesseract_recognition_languages(""), None);
     }
 
     #[test]

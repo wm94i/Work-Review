@@ -17,6 +17,7 @@
   import { showToast } from './lib/stores/toast.ts';
   import { openUpdateModal, setAvailableUpdate } from './lib/stores/updater.ts';
   import { runUpdateFlow } from './lib/utils/updater.ts';
+  import { createWindowDragController } from './lib/utils/windowDrag.ts';
   import { isTimelineActivity } from './routes/timeline/timelineData.ts';
 
   type Theme = 'system' | 'light' | 'dark';
@@ -62,6 +63,12 @@
     date?: string;
   }
 
+  interface TrayNavigatePayload {
+    route?: string;
+  }
+
+  const ALLOWED_TRAY_ROUTES = new Set(['/', '/timeline', '/report', '/ask', '/settings', '/about']);
+
   interface BackgroundChangeDetail {
     image?: string | null;
     opacity?: number;
@@ -86,6 +93,7 @@
     isMaximized: () => Promise<boolean>;
     unmaximize: () => Promise<void>;
     maximize: () => Promise<void>;
+    toggleMaximize?: () => Promise<void>;
     isVisible: () => Promise<boolean>;
     onResized: (handler: () => void) => Promise<() => void>;
   }
@@ -169,6 +177,10 @@
       && (value.date === undefined || typeof value.date === 'string');
   }
 
+  function isTrayNavigatePayload(value: unknown): value is TrayNavigatePayload {
+    return isRecord(value) && typeof value.route === 'string';
+  }
+
   async function getRuntimeConfig(): Promise<RuntimeConfig> {
     const payload = await invoke<unknown>('get_config');
     if (!isRuntimeConfig(payload)) {
@@ -192,6 +204,7 @@
       isMaximized: async () => false,
       unmaximize: async () => {},
       maximize: async () => {},
+      toggleMaximize: async () => {},
       isVisible: async () => true,
       onResized: async () => () => {},
     };
@@ -243,20 +256,22 @@
     });
   }
 
-  // 視窗拖拽（Linux WebKitGTK 不支援 -webkit-app-region: drag，改用 Tauri API）
-  let lastDragClick = 0;
+  // 视窗拖拽与双击最大化：macOS 在 mouseup 缩放避免 performWindowDragWithEvent 吞掉双击，
+  // Windows / Linux 沿用 mousedown 立即切换最大化并兼容 WebKitGTK。
   let windowMaximized = false;
-  async function startDrag(e: MouseEvent): Promise<void> {
-    const target = e.target;
-    if (e.button !== 0 || (target instanceof Element && target.closest('button'))) return;
-    const now = Date.now();
-    if (now - lastDragClick < 350) {
-      lastDragClick = 0;
-      await maximizeWindow();
-      return;
-    }
-    lastDragClick = now;
-    await appWindow.startDragging();
+  const windowDragController = createWindowDragController({
+    isMacOS: () => platform === 'macos',
+    onStartDragging: () => appWindow.startDragging(),
+    onToggleMaximize: () => maximizeWindow(),
+  });
+  async function handleDragBarMouseDown(e: MouseEvent): Promise<void> {
+    await windowDragController.handleMouseDown(e);
+  }
+  async function handleDragBarMouseUp(e: MouseEvent): Promise<void> {
+    await windowDragController.handleMouseUp(e);
+  }
+  async function handleDragBarDoubleClick(e: MouseEvent): Promise<void> {
+    await windowDragController.handleDoubleClick(e);
   }
 
   // 窗口控制函数
@@ -283,11 +298,15 @@
   }
 
   async function maximizeWindow(): Promise<void> {
-    const isMaximized = await appWindow.isMaximized();
-    if (isMaximized) {
-      await appWindow.unmaximize();
+    if (typeof appWindow.toggleMaximize === 'function') {
+      await appWindow.toggleMaximize();
     } else {
-      await appWindow.maximize();
+      const isMaximized = await appWindow.isMaximized();
+      if (isMaximized) {
+        await appWindow.unmaximize();
+      } else {
+        await appWindow.maximize();
+      }
     }
     await refreshMaximizedState();
   }
@@ -624,6 +643,39 @@
       if (disposed) { try { if (unlistenAvatarTimeline) unlistenAvatarTimeline(); } catch {} return; }
       pendingCleanup.push(unlistenAvatarTimeline);
 
+      const navigateFromTray = async (route: string) => {
+        const trimmed = route.trim();
+        if (!ALLOWED_TRAY_ROUTES.has(trimmed)) return;
+        try {
+          await push(trimmed);
+        } catch (e) {
+          console.error('托盘快捷跳转失败:', e);
+        }
+      };
+
+      const unlistenTrayNavigate = await safeListen(
+        'tray-navigate',
+        isTrayNavigatePayload,
+        async (payload) => {
+          if (payload.route) {
+            void invoke('consume_pending_tray_route').catch(() => {});
+            await navigateFromTray(payload.route);
+          }
+        },
+      );
+      if (disposed) { try { if (unlistenTrayNavigate) unlistenTrayNavigate(); } catch {} return; }
+      pendingCleanup.push(unlistenTrayNavigate);
+
+      // 消费轻量模式/静默自启冷创建主窗口时缓存的托盘跳转目标路由
+      try {
+        const pendingRoute = await invoke<string | null>('consume_pending_tray_route');
+        if (!disposed && typeof pendingRoute === 'string' && pendingRoute.trim()) {
+          await navigateFromTray(pendingRoute);
+        }
+      } catch {
+        // 浏览器预览或旧后端不支持该命令时忽略
+      }
+
       // 监听背景图更新事件（来自设置页，实时预览）
       const handleBgChange = (e: Event) => handleBackgroundChanged(e);
       window.addEventListener('background-changed', handleBgChange);
@@ -768,7 +820,13 @@
     3. 按钮区域排除拖动 (-webkit-app-region: no-drag)
   -->
   <!-- svelte-ignore a11y-no-static-element-interactions -->
-  <div class="app-shell-windowbar absolute top-0 left-0 w-full h-7 z-50" style="-webkit-app-region: drag;" on:mousedown={startDrag}>
+  <div
+    class="app-shell-windowbar absolute top-0 left-0 w-full h-7 z-50"
+    style="-webkit-app-region: drag;"
+    on:mousedown={handleDragBarMouseDown}
+    on:mouseup={handleDragBarMouseUp}
+    on:dblclick={handleDragBarDoubleClick}
+  >
     <!-- 仅 Windows/Linux 平台显示自定义窗口控制按钮，macOS 使用原生控件 -->
     {#if platform && platform !== 'macos'}
     <!-- Windows 风格窗口控制按钮 (右上角) -->

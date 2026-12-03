@@ -1147,6 +1147,7 @@ mod tests {
             data_dir,
             is_recording: false,
             is_paused: false,
+            pause_until: None,
             avatar_state: crate::avatar_engine::default_avatar_state(),
             avatar_generating_report: false,
             generating_report: false,

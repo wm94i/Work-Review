@@ -44,9 +44,10 @@ static DIRECT_SECRET_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
     .collect()
 });
 
-/// 银行卡/信用卡（16-19 位连续或 4 位分组；手动校验非数字边界以兼容中文紧邻场景）
+/// 第一组保留 16 位主体的字符边界，第二组区分卡号尾段和后续年份、金额。
+/// 仅匹配 ASCII 数字，与前后非数字边界判定保持一致；`\s` 保持 Unicode 模式以兼容全角空格 `\u{3000}`。
 static CREDIT_CARD_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{0,3}")
+    Regex::new(r"([0-9]{4}(?:[\s-]?[0-9]{4}){3})(?:([\s-]?)[0-9]{1,3})?")
         .expect("银行卡正则必须可编译")
 });
 /// 身份证号（18 位；先于银行卡与手机号执行，避免末位 X 被截成 17 位银行卡+X 或被手机号截断）
@@ -71,6 +72,54 @@ static KEY_VALUE_SECRET_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
     .map(|pattern| Regex::new(pattern).expect("键值敏感正则必须可编译"))
     .collect()
 });
+
+fn skip_digit_or_hyphen_token(text: &str, start: usize) -> usize {
+    let mut idx = start;
+    while let Some(ch) = text[idx..].chars().next() {
+        if ch.is_ascii_digit() || ch == '-' {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if idx == start {
+        start + text[start..].chars().next().map_or(0, char::len_utf8)
+    } else {
+        idx
+    }
+}
+
+/// 替换 16–19 位银行卡号（支持 4 位分组与连续数字；避免 `6222 0202 0011 2233 2026` 因后接年份/金额被跳过，
+/// 避免 `12345678 6222020200112233` 前段数字跨空格吞并真实卡号，同时保留 20 位以上连续编号或 5 组连字符序列号不被误杀）。
+pub fn replace_bank_cards(text: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = 0;
+    let mut cursor = 0;
+    while let Some(caps) = CREDIT_CARD_PATTERN.captures_at(text, cursor) {
+        let matched = caps.get(0).expect("完整匹配");
+        cursor = matched.end();
+        if text[..matched.start()].ends_with(|c: char| c.is_ascii_digit()) {
+            cursor = skip_digit_or_hyphen_token(text, matched.start());
+            continue;
+        }
+        if text[cursor..].starts_with(|c: char| c.is_ascii_digit()) {
+            if !caps
+                .get(2)
+                .is_some_and(|sep| sep.as_str().starts_with(char::is_whitespace))
+            {
+                cursor = skip_digit_or_hyphen_token(text, matched.start());
+                continue;
+            }
+            // 第五组有至少四位，是空格后的另一个数。留给下一次匹配（可能是第二张卡）。
+            cursor = caps.get(1).expect("16 位主体").end();
+        }
+        out.push_str(&text[last_end..matched.start()]);
+        out.push_str(replacement);
+        last_end = cursor;
+    }
+    out.push_str(&text[last_end..]);
+    out
+}
 
 fn replace_with_non_digit_boundary(text: &str, re: &Regex, replacement: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -300,7 +349,7 @@ impl PrivacyFilter {
 
         // 2. 检查窗口标题关键词（匹配时使用脱敏模式）
         if self.config.should_anonymize_by_keyword(window_title) {
-            log::debug!("窗口标题 {window_title} 匹配敏感关键词，使用脱敏模式");
+            log::debug!("窗口标题匹配敏感关键词，使用脱敏模式");
             return PrivacyAction::Anonymize;
         }
 
@@ -391,7 +440,7 @@ impl PrivacyFilter {
         }
         // 长数字优先：先 18 位身份证（含末位 X），再 16-19 位银行卡，最后 11 位手机号
         filtered = replace_with_non_digit_boundary(&filtered, &ID_CARD_PATTERN, "[已过滤]");
-        filtered = replace_with_non_digit_boundary(&filtered, &CREDIT_CARD_PATTERN, "[已过滤]");
+        filtered = replace_bank_cards(&filtered, "[已过滤]");
         filtered = replace_with_non_digit_boundary(&filtered, &PHONE_PATTERN, "[已过滤]");
         filtered = replace_emails_cjk_safe(&filtered, "[已过滤]");
         for pattern in KEY_VALUE_SECRET_PATTERNS.iter() {
@@ -401,10 +450,69 @@ impl PrivacyFilter {
         filtered
     }
 
+    /// 嵌入正文中的链接与结构化 URL 使用同一出站规则，也覆盖 OCR 与标题中的链接。
+    pub fn filter_embedding_text(&self, text: &str) -> String {
+        static URL_IN_TEXT: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r#"(?i)[a-z][a-z0-9+.\-]*://(?:(?:[^\s<>"'`()\[\]{}/?#，。、；：！？（）【】《》“”‘’\u{3400}-\u{4DBF}\u{4E00}-\u{9FFF}\u{F900}-\u{FAFF}]|\[[0-9a-fA-F:.]+\])+(?:[/?#](?:[^\s<>"'`()\[\]{}，。、；：！？（）【】《》“”‘’]|\([^\s<>"'`()，。、；：！？（）【】《》“”‘’]*\))*)?|/[^\s<>"'`()\[\]{}，。、；：！？（）【】《》“”‘’]+)"#,
+            )
+            .expect("嵌入文本 URL 正则")
+        });
+        let scrubbed = URL_IN_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
+            let (url_part, suffix) = split_trailing_url_punctuation(&caps[0]);
+            let replacement = sanitize_url_for_external(url_part)
+                .filter(|url| {
+                    reqwest::Url::parse(url)
+                        .ok()
+                        .and_then(|parsed| parsed.host_str().map(|host| !host.is_empty()))
+                        .unwrap_or(false)
+                        && self.check_url_privacy(Some(url)) == PrivacyAction::Record
+                })
+                .unwrap_or_else(|| "[链接已过滤]".to_owned());
+            format!("{replacement}{suffix}")
+        });
+        self.filter_text(&scrubbed)
+    }
+
     /// 更新配置
     pub fn update_config(&mut self, config: &PrivacyConfig) {
         self.config = config.clone();
     }
+}
+
+/// 拆出 URL 末尾紧邻的非 URL 标点（如句末句号、未配对的闭合括号），
+/// 避免 `(https://hidden.invalid)` 或 `https://hidden.invalid.` 破坏主机解析而绕过域名黑名单。
+/// 若候选已包含 `?` 或 `#`，仅剥离未配对的闭合括号，避免把查询参数/片段末尾字符误当正文保留。
+fn split_trailing_url_punctuation(raw: &str) -> (&str, &str) {
+    let mut end = raw.len();
+    let has_query_or_fragment = raw.contains(['?', '#']);
+    while let Some(ch) = raw[..end].chars().next_back() {
+        let should_strip = match ch {
+            ')' => {
+                let prefix = &raw[..end];
+                prefix.chars().filter(|&c| c == ')').count()
+                    > prefix.chars().filter(|&c| c == '(').count()
+            }
+            ']' => {
+                let prefix = &raw[..end];
+                prefix.chars().filter(|&c| c == ']').count()
+                    > prefix.chars().filter(|&c| c == '[').count()
+            }
+            '}' => {
+                let prefix = &raw[..end];
+                prefix.chars().filter(|&c| c == '}').count()
+                    > prefix.chars().filter(|&c| c == '{').count()
+            }
+            ',' | '.' | ';' | '!' if !has_query_or_fragment => true,
+            _ => false,
+        };
+        if should_strip {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (&raw[..end], &raw[end..])
 }
 
 /// 判断 app 是否命中忽略名单。匹配前先经过 `normalize_display_app_name` 归一化，
@@ -1011,5 +1119,76 @@ mod tests {
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbody\n-----END RSA PRIVATE KEY-----",
         );
         assert!(!pem.contains("MIIEowIBAAKCAQEAsecretbody"));
+    }
+
+    #[test]
+    fn replace_bank_cards_redacts_card_followed_by_year_while_preserving_serials() {
+        assert_eq!(
+            replace_bank_cards("卡号 6222 0202 0011 2233 2026", "[银行卡号]"),
+            "卡号 [银行卡号] 2026"
+        );
+        assert_eq!(
+            replace_bank_cards(
+                "卡号 6222\u{3000}0202\u{3000}0011\u{3000}2233 2026",
+                "[银行卡号]"
+            ),
+            "卡号 [银行卡号] 2026"
+        );
+        assert_eq!(
+            replace_bank_cards("6222020200112233 6222020200112244", "[银行卡号]"),
+            "[银行卡号] [银行卡号]"
+        );
+        assert_eq!(
+            replace_bank_cards("卡号 6222-0202-0011-2233-123", "[银行卡号]"),
+            "卡号 [银行卡号]"
+        );
+        assert_eq!(
+            replace_bank_cards("6222020200112233", "[银行卡号]"),
+            "[银行卡号]"
+        );
+        assert_eq!(
+            replace_bank_cards("订单 12345678901234567890", "[银行卡号]"),
+            "订单 12345678901234567890"
+        );
+        assert_eq!(
+            replace_bank_cards("序列号 1234-5678-9012-3456-7890", "[银行卡号]"),
+            "序列号 1234-5678-9012-3456-7890"
+        );
+        assert_eq!(
+            replace_bank_cards("订单 12345678 6222020200112233", "[银行卡号]"),
+            "订单 12345678 [银行卡号]"
+        );
+        assert_eq!(
+            replace_bank_cards("①6222020200112233", "[银行卡号]"),
+            "①[银行卡号]"
+        );
+    }
+
+    #[test]
+    fn filter_embedding_text_strips_query_and_blocks_excluded_domains_with_adjacent_punctuation() {
+        let config = PrivacyConfig {
+            excluded_domains: vec!["hidden.invalid".to_string()],
+            ..PrivacyConfig::default()
+        };
+        let filter = PrivacyFilter::from_config(&config);
+
+        assert_eq!(
+            filter.filter_embedding_text(
+                "参考(https://hidden.invalid)与https://hidden.invalid，尾点https://hidden.invalid./x，公开(https://user:pass@doc.example.invalid/notes?token=SECRET#frag)和https://en.wikipedia.org/wiki/Rust_(lang)。"
+            ),
+            "参考([链接已过滤])与[链接已过滤]，尾点[链接已过滤]，公开(https://doc.example.invalid/notes)和https://en.wikipedia.org/wiki/Rust_(lang)。"
+        );
+        assert_eq!(
+            filter.filter_embedding_text(
+                "带感叹号参数 https://doc.example.invalid/p?sig=TOP_SECRET!"
+            ),
+            "带感叹号参数 https://doc.example.invalid/p"
+        );
+        assert_eq!(
+            filter.filter_embedding_text(
+                "打开https://hidden.invalid查看，本地file:///C:/Users/alice/secret.txt，本地服务http://[::1]:8080/api?k=1"
+            ),
+            "打开[链接已过滤]查看，本地[链接已过滤]，本地服务http://[::1]:8080/api"
+        );
     }
 }

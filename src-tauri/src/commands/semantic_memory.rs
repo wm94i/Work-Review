@@ -17,7 +17,7 @@ use work_review_core::database::{
     SemanticMemoryIndexState, SemanticMemoryStats, SEMANTIC_MEMORY_CURSOR_CHUNK_KEY,
 };
 use work_review_core::error::AppError;
-use work_review_core::privacy::PrivacyAction;
+use work_review_core::privacy::{sanitize_url_for_external, PrivacyAction, PrivacyFilter};
 
 /// 单轮索引最多消费的活动行数（前端循环调用直至完成）。
 const INDEX_ACTIVITY_BATCH: usize = 1500;
@@ -28,7 +28,7 @@ const REINDEX_DATES_BATCH: usize = 2;
 /// 记忆块正文上限（字符）。
 const CHUNK_CONTENT_MAX_CHARS: usize = 1200;
 /// 分块规则变化时必须重建索引。
-pub(crate) const CHUNK_RULE_VERSION: &str = "semantic-chunk-v2";
+pub(crate) const CHUNK_RULE_VERSION: &str = "semantic-chunk-v3-sanitized";
 /// 向量归一化规则变化时必须重建索引。
 pub(crate) const NORMALIZATION_VERSION: &str = "l2-v1";
 
@@ -666,8 +666,32 @@ fn domain_of(url: &str) -> String {
         .to_string()
 }
 
+/// 建块和检索使用相同的准入条件。原始地址与移除用户信息后的地址都要通过域名检查。
+fn embedding_source_fields(
+    privacy: &PrivacyFilter,
+    app: &str,
+    title: &str,
+    raw_url: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    if title.trim() == work_review_core::privacy::ANONYMIZED_TITLE_PLACEHOLDER
+        || privacy.check_privacy_full(app, title, raw_url) != PrivacyAction::Record
+    {
+        return None;
+    }
+    let url = raw_url.and_then(sanitize_url_for_external);
+    if url.as_deref() != raw_url
+        && privacy.check_privacy_full(app, title, url.as_deref()) != PrivacyAction::Record
+    {
+        return None;
+    }
+    Some((
+        privacy.filter_embedding_text(title),
+        url.map(|u| privacy.filter_text(&u)),
+    ))
+}
+
 /// 把活动记录聚合成记忆块草稿。
-pub(crate) fn build_chunk_drafts(activities: &[Activity]) -> Vec<ChunkDraft> {
+fn build_chunk_drafts(activities: &[Activity], privacy: &PrivacyFilter) -> Vec<ChunkDraft> {
     struct Group {
         date: String,
         app_name: String,
@@ -681,18 +705,25 @@ pub(crate) fn build_chunk_drafts(activities: &[Activity]) -> Vec<ChunkDraft> {
     let mut groups: HashMap<String, Group> = HashMap::new();
     for activity in activities {
         let Some(id) = activity.id else { continue };
-        let title = activity.window_title.trim();
-        if title.is_empty() || title == "[内容已脱敏]" {
+        let raw_title = activity.window_title.trim();
+        if raw_title.is_empty() {
             continue;
         }
-        let ocr = activity.ocr_text.as_deref().unwrap_or("").trim();
-        if ocr.is_empty() && activity.browser_url.is_none() && title.chars().count() < 4 {
+        let Some((title, browser_url)) = embedding_source_fields(
+            privacy,
+            &activity.app_name,
+            raw_title,
+            activity.browser_url.as_deref(),
+        ) else {
+            continue;
+        };
+        let ocr = privacy.filter_embedding_text(activity.ocr_text.as_deref().unwrap_or("").trim());
+        if ocr.is_empty() && browser_url.is_none() && title.chars().count() < 4 {
             continue;
         }
 
         let date = local_date_of_timestamp(activity.timestamp);
-        let group_hint = activity
-            .browser_url
+        let group_hint = browser_url
             .as_deref()
             .map(domain_of)
             .filter(|domain| !domain.is_empty())
@@ -702,22 +733,21 @@ pub(crate) fn build_chunk_drafts(activities: &[Activity]) -> Vec<ChunkDraft> {
         let entry = groups.entry(chunk_key).or_insert_with(|| Group {
             date,
             app_name: activity.app_name.clone(),
-            title: title.to_string(),
-            browser_url: activity.browser_url.clone(),
+            title: title.clone(),
+            browser_url: browser_url.clone(),
             best_ocr: String::new(),
             titles: Vec::new(),
             last_activity_id: id,
         });
         entry.last_activity_id = entry.last_activity_id.max(id);
         if ocr.chars().count() > entry.best_ocr.chars().count() {
-            entry.best_ocr = ocr.to_string();
+            entry.best_ocr = ocr;
         }
         if entry.browser_url.is_none() {
-            entry.browser_url = activity.browser_url.clone();
+            entry.browser_url = browser_url;
         }
-        let title_owned = title.to_string();
-        if !entry.titles.contains(&title_owned) && entry.titles.len() < 5 {
-            entry.titles.push(title_owned);
+        if entry.titles.len() < 5 && !entry.titles.contains(&title) {
+            entry.titles.push(title);
         }
     }
 
@@ -1000,17 +1030,7 @@ async fn index_semantic_memory_unlocked(
             let day_activities = state
                 .database
                 .get_activities_for_date_for_semantic_index(&dirty_date)?;
-            let allowed: Vec<Activity> = day_activities
-                .into_iter()
-                .filter(|activity| {
-                    state.privacy_filter.check_privacy_full(
-                        &activity.app_name,
-                        &activity.window_title,
-                        activity.browser_url.as_deref(),
-                    ) == PrivacyAction::Record
-                })
-                .collect();
-            let drafts = build_chunk_drafts(&allowed);
+            let drafts = build_chunk_drafts(&day_activities, &state.privacy_filter);
             for draft in &drafts {
                 let written = database.upsert_memory_chunk_if_current_build(
                     &token.build_id,
@@ -1071,22 +1091,14 @@ async fn index_semantic_memory_unlocked(
                 .filter(|activity| activity.id.unwrap_or_default() <= max_id)
                 .collect();
             let processed = activities.len();
-            let allowed: Vec<Activity> = activities
-                .into_iter()
-                .filter(|activity| {
-                    state.privacy_filter.check_privacy_full(
-                        &activity.app_name,
-                        &activity.window_title,
-                        activity.browser_url.as_deref(),
-                    ) == PrivacyAction::Record
-                })
-                .collect();
-            let mut drafts = build_chunk_drafts(&allowed);
+            let mut drafts = build_chunk_drafts(&activities, &state.privacy_filter);
 
-            // 即使本批全部被隐私规则过滤，也要推进持久化游标。
-            if let Some(last) = drafts.last_mut() {
-                last.last_activity_id = last.last_activity_id.max(max_id);
-            } else if max_id > cursor {
+            // 被过滤的尾行只推进游标，不能成为其他分块的来源活动。
+            if max_id > cursor
+                && drafts
+                    .last()
+                    .is_none_or(|last| last.last_activity_id < max_id)
+            {
                 drafts.push(ChunkDraft {
                     chunk_key: SEMANTIC_MEMORY_CURSOR_CHUNK_KEY.to_string(),
                     date: "1970-01-01".to_string(),
@@ -1171,7 +1183,7 @@ async fn index_semantic_memory_unlocked(
                 }
                 pending
                     .iter()
-                    .map(|chunk| chunk.content.clone())
+                    .map(|chunk| state.privacy_filter.filter_embedding_text(&chunk.content))
                     .collect::<Vec<_>>()
             };
 
@@ -1415,13 +1427,34 @@ pub async fn test_embedding_model(
     }))
 }
 
+fn resolve_semantic_memory_status(state: &AppState) -> Result<SemanticMemoryIndexState, AppError> {
+    let mut index = state.database.get_semantic_memory_state()?;
+    // 升级分块规则不会触发配置保存。设置页也应显示查询和后台索引实际使用的重建门槛。
+    if !index.build_id.is_empty() {
+        let stored_config = index
+            .embedding_fingerprint
+            .split(':')
+            .next()
+            .unwrap_or_default();
+        if stored_config != embedding_config_fingerprint(&state.config)
+            || index.privacy_fingerprint != privacy_fingerprint(&state.config.privacy)
+        {
+            index.rebuild_required = true;
+            if index.status == "ready" {
+                index.status = "idle".into();
+            }
+        }
+    }
+    Ok(index)
+}
+
 /// 返回真实持久化索引状态，供设置页显示重建需求、进度和最后错误。
 #[tauri::command]
 pub async fn semantic_memory_status(
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<SemanticMemoryIndexState, AppError> {
     let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    state.database.get_semantic_memory_state()
+    resolve_semantic_memory_status(&state)
 }
 
 fn fts_activity_hits(items: Vec<MemorySearchItem>) -> Vec<SemanticMemoryHit> {
@@ -1447,12 +1480,17 @@ fn filter_hits_by_current_privacy(
 ) -> Vec<SemanticMemoryHit> {
     hits.into_iter()
         .filter(|hit| hit.app_name != "__cursor__")
-        .filter(|hit| {
-            state.privacy_filter.check_privacy_full(
+        .filter_map(|mut hit| {
+            let privacy = &state.privacy_filter;
+            (hit.title, hit.browser_url) = embedding_source_fields(
+                privacy,
                 &hit.app_name,
                 &hit.title,
                 hit.browser_url.as_deref(),
-            ) == PrivacyAction::Record
+            )?;
+            hit.app_name = privacy.filter_text(&hit.app_name);
+            hit.excerpt = privacy.filter_embedding_text(&hit.excerpt);
+            Some(hit)
         })
         .collect()
 }
@@ -1464,13 +1502,14 @@ pub(crate) async fn search_semantic_memory_inner(
     limit: usize,
 ) -> Result<Vec<SemanticMemoryHit>, AppError> {
     let embedding = load_embedding_config(state_arc)?;
-    let (database, current_privacy_fingerprint) = {
+    let (database, current_privacy_fingerprint, safe_query) = {
         let state = state_arc
             .lock()
             .map_err(|e| AppError::Unknown(e.to_string()))?;
         (
             state.database.clone(),
             privacy_fingerprint(&state.config.privacy),
+            state.privacy_filter.filter_embedding_text(query),
         )
     };
     let index_state = database.get_semantic_memory_state()?;
@@ -1487,7 +1526,7 @@ pub(crate) async fn search_semantic_memory_inner(
     );
 
     let semantic_hits = if vector_query_allowed {
-        match embed_texts(&embedding, &[query.to_string()]).await {
+        match embed_texts(&embedding, &[safe_query]).await {
             Ok(vectors) => match vectors.into_iter().next() {
                 Some(query_vector) => {
                     let current_embedding_fingerprint =
@@ -1614,7 +1653,10 @@ mod tests {
                 Some("fn main() {}"),
             ),
         ];
-        let drafts = build_chunk_drafts(&activities);
+        let drafts = build_chunk_drafts(
+            &activities,
+            &PrivacyFilter::from_config(&PrivacyConfig::default()),
+        );
         assert_eq!(drafts.len(), 2, "同域名网页应合并，Xcode 单独一块");
         let chrome = drafts
             .iter()
@@ -1632,7 +1674,11 @@ mod tests {
             activity(1, timestamp, "App", "[内容已脱敏]", None, Some("不应出现")),
             activity(2, timestamp, "App", "ab", None, None),
         ];
-        assert!(build_chunk_drafts(&activities).is_empty());
+        assert!(build_chunk_drafts(
+            &activities,
+            &PrivacyFilter::from_config(&PrivacyConfig::default())
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1901,6 +1947,7 @@ mod tests {
             config_path: dir.join("config.json"),
             is_recording: false,
             is_paused: false,
+            pause_until: None,
             avatar_state: crate::avatar_engine::default_avatar_state(),
             avatar_generating_report: false,
             generating_report: false,
@@ -2281,5 +2328,214 @@ mod tests {
             err.to_string().contains("302"),
             "重定向应直接失败而非跟随，实际: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn 语义索引与检索全链路必须清洗url参数并拦截排除域名且保留旧代际() {
+        let dir = std::env::temp_dir().join(format!(
+            "work-review-semantic-loopback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = work_review_core::database::Database::new(&dir.join("test.db")).unwrap();
+
+        // 依次服务：1) 重建维度探测 2) 全量分块嵌入 3) 脏日期 OCR 更新重算 4) 语义检索查询
+        let (endpoint, server_handle) = spawn_mock_http_server(vec![
+            ("200 OK", r#"{"data":[{"index":0,"embedding":[3.0,4.0]}]}"#),
+            ("200 OK", r#"{"data":[{"index":0,"embedding":[3.0,4.0]}]}"#),
+            ("200 OK", r#"{"data":[{"index":0,"embedding":[3.0,4.0]}]}"#),
+            ("200 OK", r#"{"data":[{"index":0,"embedding":[3.0,4.0]}]}"#),
+        ])
+        .await;
+
+        let mut cfg = work_review_core::config::AppConfig {
+            memory_semantic_enabled: true,
+            semantic_auto_index: true,
+            embedding_provider: "openai".to_string(),
+            embedding_model: "local-fixture".to_string(),
+            embedding_endpoint: endpoint,
+            embedding_api_key: None,
+            ..Default::default()
+        };
+        cfg.privacy.excluded_domains = vec!["hidden.invalid".to_string()];
+        let fp = privacy_fingerprint(&cfg.privacy);
+
+        let base = Activity {
+            id: None,
+            timestamp: 1_796_280_600,
+            app_name: "Editor".to_string(),
+            window_title: "Index fixture https://title.example.invalid/notes?c=MARK_TITLE"
+                .to_string(),
+            screenshot_path: String::new(),
+            ocr_text: Some(
+                "Visible OCR https://ocr.example.invalid/notes?c=MARK_OCR (https://hidden.invalid/HIDDEN_PATH)"
+                    .to_string(),
+            ),
+            category: "development".to_string(),
+            duration: 20,
+            browser_url: Some(
+                "https://MARK_USER:MARK_PASS@doc.example.invalid/notes?c=MARK_URL#MARK_FRAGMENT"
+                    .to_string(),
+            ),
+            executable_path: None,
+            semantic_category: None,
+            semantic_confidence: None,
+            screenshot_url: None,
+        };
+        let first = db.insert_activity(&base).unwrap();
+
+        let state = Arc::new(Mutex::new(crate::AppState {
+            privacy_filter: work_review_core::privacy::PrivacyFilter::from_config(&cfg.privacy),
+            screenshot_service: crate::screenshot::ScreenshotService::new(&dir, &cfg.storage),
+            storage_manager: crate::storage::StorageManager::new(&dir, cfg.storage.clone()),
+            config: cfg,
+            config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            database: db.clone(),
+            data_dir: dir.clone(),
+            config_path: dir.join("config.json"),
+            is_recording: false,
+            is_paused: false,
+            pause_until: None,
+            avatar_state: crate::avatar_engine::default_avatar_state(),
+            avatar_generating_report: false,
+            generating_report: false,
+            localhost_api_runtime: crate::localhost_api::LocalhostApiRuntime::default(),
+            telegram_bot_runtime: crate::telegram_bot::TelegramBotRuntime::default(),
+            wecom_bot_runtime: crate::wecom_aibot::WecomBotRuntime::default(),
+            cached_active_window: None,
+        }));
+
+        // 模拟旧分块规则版本的已就绪代际 + 一条被排除域名的尾行活动
+        db.begin_semantic_memory_build("older", "obsolete", &fp)
+            .unwrap();
+        assert!(db
+            .activate_semantic_memory_build("older", "obsolete", "obsolete:2", &fp)
+            .unwrap());
+        assert!(db
+            .upsert_memory_chunk_if_current_build(
+                "older",
+                "obsolete:2",
+                &fp,
+                "old-a",
+                "2026-12-03",
+                "Editor",
+                "Index fixture",
+                None,
+                "MARK_OLD_VECTOR",
+                first,
+            )
+            .unwrap());
+        let pending = db
+            .get_unembedded_memory_chunks_if_current_build("older", "obsolete:2", &fp, 10)
+            .unwrap();
+        assert!(db
+            .set_memory_chunk_embedding_if_current_build(
+                "older",
+                pending[0].id,
+                &pending[0].content,
+                &work_review_core::database::encode_embedding(&[0.6, 0.8]),
+                "obsolete:2",
+                &fp,
+            )
+            .unwrap());
+        let mut ready = db.get_semantic_memory_state().unwrap();
+        ready.status = "ready".to_string();
+        ready.rebuild_required = false;
+        ready.indexed_activities = 1;
+        assert!(db
+            .update_semantic_memory_state_if_current_build("older", "obsolete:2", &fp, &ready)
+            .unwrap());
+        let last = db
+            .insert_activity(&Activity {
+                timestamp: base.timestamp + 30,
+                app_name: "Chrome".to_string(),
+                window_title: "MARK_PRIVATE_TITLE".to_string(),
+                browser_url: Some("https://hidden.invalid/fixture".to_string()),
+                ocr_text: Some("MARK_PRIVATE_OCR".to_string()),
+                ..base
+            })
+            .unwrap();
+
+        // 1. 状态展示必须识别旧分块规则并要求重建，后台自动索引和检索均不得使用旧代际发起远端请求
+        {
+            let guard = state.lock().unwrap();
+            let ui_status = resolve_semantic_memory_status(&guard).unwrap();
+            assert!(ui_status.rebuild_required);
+            assert_eq!(ui_status.status, "idle");
+        }
+        run_background_semantic_auto_index(&state).await;
+        let _ = search_semantic_memory_inner(&state, "MARK_STALE_QUERY", 3)
+            .await
+            .unwrap();
+        assert_eq!(db.get_semantic_memory_state().unwrap().build_id, "older");
+
+        // 2. 手动全量重建：写入清洗后的分块并借助游标占位块越过被排除的尾行
+        let manual = index_semantic_memory_inner(&state, true).await.unwrap();
+        assert_eq!(manual.state.status, "ready");
+        assert_eq!(manual.stats.last_indexed_activity_id, last);
+
+        // 3. 追加 OCR 触发脏日期，后台增量索引重算并清洗新增 OCR 中的 URL 参数
+        db.append_activity_ocr(
+            first,
+            "Updated OCR https://dirty.example.invalid/path?c=MARK_DIRTY",
+            &[],
+        )
+        .unwrap();
+        run_background_semantic_auto_index(&state).await;
+        assert_eq!(
+            db.get_semantic_memory_state()
+                .unwrap()
+                .pending_reindex_dates,
+            0
+        );
+
+        // 4. 检索请求正文和返回命中均不得泄露任何敏感标记
+        let hits = search_semantic_memory_inner(
+            &state,
+            "Index fixture https://search.example.invalid/path?c=MARK_QUERY",
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(!hits.is_empty());
+        let hits_json = serde_json::to_string(&hits).unwrap();
+        assert!(
+            !hits_json.contains("MARK_"),
+            "返回命中泄露标记: {hits_json}"
+        );
+        assert!(
+            !hits_json.contains("HIDDEN_PATH"),
+            "返回命中泄露排除域名路径: {hits_json}"
+        );
+
+        let recorded = server_handle.await.unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert!(recorded.iter().all(|(path, _, _)| path == "/v1/embeddings"));
+        let all_bodies = recorded
+            .iter()
+            .map(|(_, _, body)| body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all_bodies.contains("MARK_") && !all_bodies.contains("HIDDEN_PATH"),
+            "出站嵌入请求泄露敏感标记: {all_bodies}"
+        );
+        for expected in [
+            "semantic memory index probe",
+            "https://title.example.invalid/notes",
+            "https://doc.example.invalid/notes",
+            "https://ocr.example.invalid/notes",
+            "https://dirty.example.invalid/path",
+            "https://search.example.invalid/path",
+        ] {
+            assert!(
+                all_bodies.contains(expected),
+                "出站嵌入请求缺少预期阶段内容 `{expected}`: {all_bodies}"
+            );
+        }
+
+        drop(state);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

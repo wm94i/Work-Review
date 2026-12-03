@@ -206,6 +206,84 @@ export function buildDomainPresentation(
   };
 }
 
+export interface ProportionalDomainSegment {
+  readonly key: string;
+  readonly browser_name: string;
+  readonly percentage: number;
+  readonly widthPct: number;
+  readonly color: string;
+}
+
+export function computeDomainBarRatio(duration: unknown, maxDuration: unknown): number {
+  const safeDuration = toNonNegativeNumber(duration);
+  const safeMax = toNonNegativeNumber(maxDuration);
+  if (safeDuration <= 0 || safeMax <= 0) return 0;
+  return Math.max(6, Math.min(100, (safeDuration / safeMax) * 100));
+}
+
+export function formatDomainCompactSourceLabel(
+  browserSources: readonly DomainBrowserSource[],
+  domainDuration: unknown,
+  totalBrowserDuration: unknown,
+  fallbackLabel: string,
+): string {
+  if (!Array.isArray(browserSources) || browserSources.length === 0) {
+    return fallbackLabel;
+  }
+  if (browserSources.length > 1) {
+    return browserSources
+      .map((source) => `${source.browser_name} ${Math.round(source.percentage)}%`)
+      .join(' · ');
+  }
+  const single = browserSources[0]!;
+  const safeDuration = toNonNegativeNumber(domainDuration);
+  const safeTotal = toNonNegativeNumber(totalBrowserDuration);
+  if (safeDuration > 0 && safeTotal > 0) {
+    const sharePct = Math.max(1, Math.min(100, Math.round((safeDuration / safeTotal) * 100)));
+    return `${sharePct}% · ${single.browser_name}`;
+  }
+  return single.browser_name;
+}
+
+export function buildProportionalDomainSegments(
+  sourceTrack: readonly DomainSourceTrackItem[],
+  barRatio: number,
+  semanticColor: string,
+): ProportionalDomainSegment[] {
+  const clampedBar = Math.max(0, Math.min(100, Number.isFinite(barRatio) ? barRatio : 0));
+  if (clampedBar <= 0) return [];
+  if (!Array.isArray(sourceTrack) || sourceTrack.length === 0) {
+    return [
+      {
+        key: '__domain__',
+        browser_name: '',
+        percentage: 100,
+        widthPct: clampedBar,
+        color: semanticColor,
+      },
+    ];
+  }
+  if (sourceTrack.length === 1) {
+    const only = sourceTrack[0]!;
+    return [
+      {
+        key: only.browser_name,
+        browser_name: only.browser_name,
+        percentage: only.percentage,
+        widthPct: clampedBar,
+        color: semanticColor,
+      },
+    ];
+  }
+  return sourceTrack.map((source, index) => ({
+    key: source.browser_name,
+    browser_name: source.browser_name,
+    percentage: source.percentage,
+    widthPct: (clampedBar * source.widthPct) / 100,
+    color: `hsl(${205 + index * 38} 62% 58%)`,
+  }));
+}
+
 export function getSemanticCategoryColor(categoryKey: unknown): string {
   const normalizedKey = String(categoryKey || '').trim();
   if (!normalizedKey) return '#94A3B8';

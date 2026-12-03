@@ -94,7 +94,7 @@ pub(crate) fn resolve_previous_activity_to_backfill(
     if let Some(previous_url) = previous_browser_url.filter(|url| !url.is_empty()) {
         state_guard
             .database
-            .get_latest_activity_by_url(previous_url)
+            .get_latest_activity_by_app_url(previous_app_name, previous_url)
             .ok()
             .flatten()
     } else if work_review_core::categorize::is_browser_app(previous_app_name) {

@@ -33,6 +33,9 @@
   } from '../lib/stores/categories.ts';
   import {
     buildDomainPresentation,
+    buildProportionalDomainSegments,
+    computeDomainBarRatio,
+    formatDomainCompactSourceLabel,
     getSemanticCategoryColor,
   } from './overviewDomainPresentation.ts';
   import { buildCategoryCompositionSummary } from './overviewCategoryPresentation.ts';
@@ -665,14 +668,56 @@
   }));
 
   // ── 常驻网站：首页只带前 6 条，展开时按需请求完整轻量摘要。 ──
+  let domainFilterQuery = '';
+  let domainOnlyUncategorized = false;
   $: domainUsageItems = stats?.domain_usage || [];
   $: topDomains = domainUsageExpanded && expandedDomainUsageItems.length > 0
     ? expandedDomainUsageItems
     : domainUsageItems.slice(0, 6);
-  $: topDomainPresentations = topDomains.map((domain) => ({
-    ...domain,
-    presentation: buildDomainPresentation(domain, stats?.browser_usage || []),
-  }));
+  $: topDomainTotalBrowserDuration = Math.max(
+    stats?.browser_duration || 0,
+    topDomains.reduce((sum, item) => sum + (item.duration || 0), 0),
+  );
+  $: topDomainMaxDuration = topDomains.length > 0
+    ? Math.max(1, ...topDomains.map((item) => item.duration || 0))
+    : 1;
+  $: hasUncategorizedExpandedDomains = domainUsageExpanded && topDomains.some((item) => {
+    const label = String(item.semantic_category || '').trim();
+    return !label || label === '未知活动';
+  });
+  $: topDomainPresentations = topDomains.map((domain) => {
+    const presentation = buildDomainPresentation(domain, stats?.browser_usage || []);
+    const semanticColor = getSemanticCategoryColor(domain.semantic_category);
+    const barRatio = computeDomainBarRatio(domain.duration, topDomainMaxDuration);
+    return {
+      ...domain,
+      presentation,
+      compactSourceLabel: formatDomainCompactSourceLabel(
+        presentation.browserSources,
+        domain.duration,
+        topDomainTotalBrowserDuration,
+        t('overview.domainSourcesUnknown'),
+      ),
+      proportionalSegments: buildProportionalDomainSegments(
+        presentation.sourceTrack,
+        barRatio,
+        semanticColor,
+      ),
+    };
+  });
+  $: visibleTopDomainPresentations = domainUsageExpanded
+    ? topDomainPresentations.filter((domain) => {
+        if (domainOnlyUncategorized) {
+          const cat = String(domain.semantic_category || '').trim();
+          if (cat && cat !== '未知活动') return false;
+        }
+        const query = domainFilterQuery.trim().toLowerCase();
+        if (!query) return true;
+        return domain.domain.toLowerCase().includes(query)
+          || getBrowserDomainDisplayLabel(domain).toLowerCase().includes(query)
+          || getDomainSemanticLabel(domain).toLowerCase().includes(query);
+      })
+    : topDomainPresentations;
   $: domainBrowsersLabel = (stats?.browser_usage || [])
     .map((browser) => browser.browser_name)
     .filter(Boolean)
@@ -1080,10 +1125,7 @@
 
   async function toggleDomainUsageExpanded() {
     if (domainUsageExpanded) {
-      domainUsageRequestId += 1;
-      domainUsageExpanded = false;
-      expandedDomainUsageItems = [];
-      domainUsageLoading = false;
+      resetDomainUsageExpansion();
       return;
     }
 
@@ -1115,6 +1157,8 @@
     domainUsageExpanded = false;
     expandedDomainUsageItems = [];
     domainUsageLoading = false;
+    domainFilterQuery = '';
+    domainOnlyUncategorized = false;
   }
 
   async function selectDomainFromCollection(domain: DomainItem) {
@@ -1947,11 +1991,35 @@
           {/each}
         </div>
       {:else if topDomainPresentations.length > 0}
+        {#if domainUsageExpanded && topDomainPresentations.length > 6}
+          <div class="mb-2.5 flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              bind:value={domainFilterQuery}
+              placeholder={t('overview.domainFilterPlaceholder')}
+              aria-label={t('overview.domainFilterPlaceholder')}
+              class="min-w-[9rem] flex-1 rounded-[var(--radius-md)] border border-slate-200/90 bg-white/80 px-2.5 py-1.5 text-xs text-slate-700 placeholder:text-slate-400 focus:border-primary-400 focus:outline-none dark:border-[#30363d] dark:bg-[#0d1117]/70 dark:text-[#e6edf3] dark:placeholder:text-[#636c76]"
+            />
+            {#if hasUncategorizedExpandedDomains}
+              <button
+                type="button"
+                aria-pressed={domainOnlyUncategorized}
+                on:click={() => { domainOnlyUncategorized = !domainOnlyUncategorized; }}
+                class="rounded-[var(--radius-md)] border px-2.5 py-1.5 text-[11px] font-medium transition-colors {domainOnlyUncategorized
+                  ? 'border-primary-300 bg-primary-50 text-primary-700 dark:border-primary-500/40 dark:bg-primary-500/15 dark:text-primary-300'
+                  : 'border-slate-200/90 bg-transparent text-slate-500 hover:bg-slate-100/70 dark:border-[#30363d] dark:text-[#8b949e] dark:hover:bg-[#21262d]/70'}"
+              >
+                {t('overview.domainFilterUncategorized')}
+              </button>
+            {/if}
+          </div>
+        {/if}
+        {#if visibleTopDomainPresentations.length > 0}
         <div class="overview-browser-gallery flex flex-col gap-1">
-          {#each topDomainPresentations as domain (domain.domain)}
+          {#each visibleTopDomainPresentations as domain (domain.domain)}
             <button
               type="button"
-              class="overview-domain-row grid w-full grid-cols-[minmax(0,11rem)_minmax(7rem,1fr)_auto] items-center gap-3 rounded-lg !bg-transparent px-2 py-2.5 text-start transition-colors hover:!bg-slate-100/70 focus:outline-none focus-visible:!bg-slate-100/70 dark:hover:!bg-[#21262d]/70 dark:focus-visible:!bg-[#21262d]/70"
+              class="group overview-domain-row grid w-full grid-cols-[minmax(0,11rem)_minmax(7rem,1fr)_auto] items-center gap-3 rounded-lg !bg-transparent px-2 py-2.5 text-start transition-colors hover:!bg-slate-100/70 focus:outline-none focus-visible:!bg-slate-100/70 dark:hover:!bg-[#21262d]/70 dark:focus-visible:!bg-[#21262d]/70"
               on:click={() => openDomainDetail(domain)}
             >
               <span class="overview-domain-heading min-w-0">
@@ -1967,24 +2035,30 @@
               </span>
               <span class="min-w-0">
                 <span class="overview-domain-source-list block truncate text-[11px] text-slate-500 dark:text-[#7d8590]">
-                  {domain.presentation.sourceLabel || t('overview.domainSourcesUnknown')}
+                  {domain.compactSourceLabel}
                 </span>
                 <span class="overview-domain-source-track mt-1.5 flex h-2 overflow-hidden rounded-full !bg-slate-100 dark:!bg-[#30363d]/50">
-                  {#each domain.presentation.sourceTrack as source, sourceIndex (source.browser_name)}
+                  {#each domain.proportionalSegments as segment (segment.key)}
                     <span
-                      class="overview-domain-source-segment block h-full"
-                      style={`width: ${source.widthPct}%; background: hsl(${205 + sourceIndex * 38} 62% 58%);`}
-                      title={`${source.browser_name} · ${Math.round(source.percentage)}%`}
+                      class="overview-domain-source-segment block h-full first:rounded-s-full last:rounded-e-full"
+                      style={`width: ${segment.widthPct}%; background: ${segment.color};`}
+                      title={segment.browser_name ? `${segment.browser_name} · ${Math.round(segment.percentage)}%` : getDomainSemanticLabel(domain)}
                     ></span>
                   {/each}
                 </span>
               </span>
-              <span class="overview-domain-duration min-w-[4.5rem] whitespace-nowrap text-end text-xs font-semibold tabular-nums text-slate-600 dark:text-[#adbac7]">
-                {formatDurationLocalized(domain.duration, { compact: true })}
+              <span class="overview-domain-duration inline-flex min-w-[4.5rem] items-center justify-end gap-1 whitespace-nowrap text-end text-xs font-semibold tabular-nums text-slate-600 dark:text-[#adbac7]">
+                <span>{formatDurationLocalized(domain.duration, { compact: true })}</span>
+                <svg class="h-3.5 w-3.5 shrink-0 text-slate-400 opacity-45 transition-opacity group-hover:opacity-95 group-focus-visible:opacity-95 dark:text-[#7d8590]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+                </svg>
               </span>
             </button>
           {/each}
         </div>
+        {:else}
+          <p class="py-6 text-center text-xs text-slate-400 dark:text-[#636c76]">{t('overview.domainFilterEmpty')}</p>
+        {/if}
         <p class="mt-3 text-center text-xs text-slate-500 dark:text-[#7d8590]">
           {t('overview.domainsFooter', { count: stats.domain_total_count || domainUsageItems.length, browsers: domainBrowsersLabel })}
           {#if (stats.domain_total_count || domainUsageItems.length) > 6}
@@ -2175,38 +2249,33 @@
       {:else if domainOverlayView === 'detail'}
       {#each (selectedDomainDetail ? [selectedDomainDetail] : []) as domain}
         {@const domainPresentation = buildDomainPresentation(domain)}
-        <div class="overview-domain-detail-source rounded-lg bg-slate-50/80 p-3 dark:bg-[#21262d]/45">
-          <div class="overview-domain-source-list flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#7d8590]">
-            <span>{domainPresentation.sourceLabel || t('overview.domainSourcesUnknown')}</span>
-            <span>{formatDurationLocalized(domain.duration, { compact: true })}</span>
-          </div>
-          <div class="overview-domain-source-track mt-2 flex h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-[#30363d]/70">
-            {#each domainPresentation.sourceTrack as source, sourceIndex (source.browser_name)}
-              <span
-                class="overview-domain-source-segment block h-full"
-                style={`width: ${source.widthPct}%; background: hsl(${205 + sourceIndex * 38} 62% 58%);`}
-                title={`${source.browser_name} · ${Math.round(source.percentage)}%`}
-              ></span>
-            {/each}
-          </div>
-        </div>
-        <div class="overview-domain-detail relative rounded-lg border border-slate-200 dark:border-[#30363d]">
-          <!-- 域名头部 -->
-          <div class="flex items-center justify-between rounded-t-lg p-3 bg-slate-50 dark:bg-[#21262d]/50">
-            <div class="flex items-center gap-2">
-              <span class="w-2 h-2 rounded-full bg-primary-500"></span>
-              <span class="font-medium text-slate-700 dark:text-[#c9d1d9]">{getBrowserDomainDisplayLabel(domain)}</span>
-              <span class="text-xs text-slate-400 bg-slate-200 dark:bg-[#30363d] px-1.5 py-0.5 rounded">
-                {t('overview.modalPages', { count: domain.urls.length })}
-              </span>
+        {#if domainPresentation.browserSources.length > 1}
+          <div class="overview-domain-detail-source rounded-lg bg-slate-50/80 p-3 dark:bg-[#21262d]/45">
+            <div class="overview-domain-source-list flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#7d8590]">
+              <span>{domainPresentation.sourceLabel || t('overview.domainSourcesUnknown')}</span>
+              <span>{formatDurationLocalized(domain.duration, { compact: true })}</span>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="overview-domain-source-track mt-2 flex h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-[#30363d]/70">
+              {#each domainPresentation.sourceTrack as source, sourceIndex (source.browser_name)}
+                <span
+                  class="overview-domain-source-segment block h-full"
+                  style={`width: ${source.widthPct}%; background: hsl(${205 + sourceIndex * 38} 62% 58%);`}
+                  title={`${source.browser_name} · ${Math.round(source.percentage)}%`}
+                ></span>
+              {/each}
+            </div>
+          </div>
+        {/if}
+        <div class="overview-domain-detail relative rounded-lg border border-slate-200 dark:border-[#30363d]">
+          <!-- 分类与来源精简操作栏（不再与弹窗标题栏重复域名和总时长） -->
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-t-lg bg-slate-50 p-3 dark:bg-[#21262d]/50">
+            <div class="flex flex-wrap items-center gap-2">
               {#if isUnresolvedBrowserDomain(domain)}
                 <span class="text-xs px-2 py-1 rounded-full bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
                   {t('overview.unresolvedPage')}
                 </span>
               {:else}
-                <span class="flex items-center gap-1.5 rounded-full bg-primary-50 px-2 py-1 text-xs text-primary-700 dark:bg-primary-900/20 dark:text-primary-300">
+                <span class="flex items-center gap-1.5 rounded-full bg-primary-50 px-2.5 py-1 text-xs text-primary-700 dark:bg-primary-900/20 dark:text-primary-300">
                   <span
                     class="overview-semantic-color-dot h-1.5 w-1.5 shrink-0 rounded-full"
                     style={`background-color: ${getSemanticCategoryColor(domain.semantic_category)};`}
@@ -2214,7 +2283,7 @@
                   {t('overview.currentCategory', { label: getDomainSemanticLabel(domain) })}
                 </span>
                 <button
-                  class="text-xs px-2 py-1 rounded-lg border border-slate-200 dark:border-[#484f58] text-slate-700 dark:text-[#adbac7] hover:border-primary-300 hover:text-primary-600 transition-colors"
+                  class="text-xs px-2.5 py-1 rounded-lg border border-slate-200 dark:border-[#484f58] text-slate-700 dark:text-[#adbac7] hover:border-primary-300 hover:text-primary-600 transition-colors"
                   aria-haspopup="dialog"
                   aria-expanded={editingDomainKey === domain.domain}
                   aria-controls={`semantic-category-popover-${domain.domain}`}
@@ -2230,8 +2299,12 @@
                   {t('overview.changeCategory')}
                 </button>
               {/if}
-              <span class="text-sm font-medium text-slate-700 dark:text-[#adbac7]">{formatDuration(domain.duration)}</span>
             </div>
+            {#if domainPresentation.browserSources.length === 1}
+              <span class="text-xs text-slate-500 dark:text-[#7d8590]">
+                {domainPresentation.browserSources[0].browser_name}
+              </span>
+            {/if}
           </div>
 
           {#if !isUnresolvedBrowserDomain(domain) && editingDomainKey === domain.domain}

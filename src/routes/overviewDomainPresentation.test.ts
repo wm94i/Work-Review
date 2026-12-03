@@ -4,7 +4,10 @@ import * as presentation from './overviewDomainPresentation.ts';
 import {
   buildDomainPresentation,
   buildDomainSourceTrack,
+  buildProportionalDomainSegments,
   collectDomainBrowserSources,
+  computeDomainBarRatio,
+  formatDomainCompactSourceLabel,
   getSemanticCategoryColor,
 } from './overviewDomainPresentation.ts';
 
@@ -121,4 +124,63 @@ test('来源缺少百分比时应保持按来源总时长补齐的既有语义',
     [{ browser_name: 'Chrome', duration: 25, percentage: 100, widthPct: 100 }],
   );
   assert.equal(buildDomainPresentation({ urls: [{ url: 'a' }, { url: 'b' }] }).pageCount, 2);
+});
+
+test('常驻网站应按相对时长缩放进度条，单浏览器去重 100% 并复用语义分类色', () => {
+  assert.equal(computeDomainBarRatio(1200, 1200), 100);
+  assert.equal(computeDomainBarRatio(600, 1200), 50);
+  assert.equal(computeDomainBarRatio(10, 1200), 6);
+  assert.equal(computeDomainBarRatio(0, 1200), 0);
+
+  assert.equal(
+    formatDomainCompactSourceLabel(
+      [{ browser_name: 'Google Chrome', duration: 1200, percentage: 100 }],
+      1200,
+      4200,
+      '来源未知',
+    ),
+    '29% · Google Chrome',
+  );
+  assert.equal(
+    formatDomainCompactSourceLabel(
+      [
+        { browser_name: 'Chrome', duration: 300, percentage: 60 },
+        { browser_name: 'Arc', duration: 200, percentage: 40 },
+      ],
+      500,
+      2000,
+      '来源未知',
+    ),
+    'Chrome 60% · Arc 40%',
+  );
+  assert.equal(formatDomainCompactSourceLabel([], 100, 1000, '来源未知'), '来源未知');
+
+  assert.deepEqual(
+    buildProportionalDomainSegments(
+      [{ browser_name: 'Google Chrome', duration: 600, percentage: 100, widthPct: 100 }],
+      50,
+      '#3B82F6',
+    ),
+    [
+      {
+        key: 'Google Chrome',
+        browser_name: 'Google Chrome',
+        percentage: 100,
+        widthPct: 50,
+        color: '#3B82F6',
+      },
+    ],
+  );
+
+  const multiSegments = buildProportionalDomainSegments(
+    [
+      { browser_name: 'Chrome', duration: 300, percentage: 60, widthPct: 60 },
+      { browser_name: 'Arc', duration: 200, percentage: 40, widthPct: 40 },
+    ],
+    50,
+    '#3B82F6',
+  );
+  assert.equal(multiSegments.length, 2);
+  assert.equal(multiSegments[0]!.widthPct, 30);
+  assert.equal(multiSegments[1]!.widthPct, 20);
 });

@@ -560,23 +560,19 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             && now_instant.saturating_duration_since(last_goal_check_at) >= GOAL_CHECK_INTERVAL
         {
             last_goal_check_at = now_instant;
-            let goal_query = {
+            let goal = {
                 let s = state.lock().unwrap_or_else(|e| e.into_inner());
-                if s.config.goal_notifications {
-                    s.config
-                        .daily_work_goal_minutes
-                        .map(|goal| (goal, s.database.clone(), s.config.effective_work_segments()))
-                } else {
-                    None
-                }
+                s.config
+                    .daily_work_goal_minutes
+                    .filter(|_| s.config.goal_notifications)
             };
-            if let Some((goal, database, segments)) = goal_query {
+            if let Some(goal) = goal {
                 let today = chrono::Local::now().format("%Y-%m-%d").to_string();
                 if today != goal_celebrated_date {
                     let today_for_db = today.clone();
+                    let state_for_db = state.clone();
                     let work_secs = tokio::task::spawn_blocking(move || {
-                        database
-                            .get_daily_stats_with_segments(&today_for_db, &segments)
+                        crate::commands::get_daily_stats_inner(&today_for_db, &state_for_db)
                             .map(|st| st.work_time_duration)
                             .unwrap_or(0)
                     })
@@ -864,20 +860,13 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 let today = now.format("%Y-%m-%d").to_string();
                 let hour = now.format("%H").to_string().parse::<u32>().unwrap_or(0);
                 let minute = now.format("%M").to_string().parse::<u32>().unwrap_or(0);
-                let (database, segments) = {
-                    let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        state_guard.database.clone(),
-                        state_guard.config.effective_work_segments(),
-                    )
-                };
+                let state_for_db = state.clone();
                 let app_name = active_window.app_name.clone();
                 let persona_clone = avatar_persona.clone();
                 let locale_clone = locale.clone();
                 proactive_handle = Some(tokio::spawn(async move {
                     let work_seconds_today = tokio::task::spawn_blocking(move || {
-                        database
-                            .get_daily_stats_with_segments(&today, &segments)
+                        crate::commands::get_daily_stats_inner(&today, &state_for_db)
                             .map(|st| st.work_time_duration.max(0) as u64)
                             .unwrap_or(0)
                     })

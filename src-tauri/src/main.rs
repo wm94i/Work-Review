@@ -60,8 +60,10 @@ use screenshot::{ScreenshotResult, ScreenshotService};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use storage::StorageManager;
-use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use work_review_core::config::{config_backup_path, AppConfig, ConfigLoadStatus};
 use work_review_core::database::Database;
@@ -93,6 +95,8 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub is_recording: bool,
     pub is_paused: bool,
+    /// 定时暂停的到期时间戳（Unix 秒，None 表示未启用定时自动恢复）
+    pub pause_until: Option<i64>,
     pub avatar_state: avatar_engine::AvatarStatePayload,
     pub avatar_generating_report: bool,
     pub generating_report: bool,
@@ -354,6 +358,7 @@ async fn main() {
         config_path,
         is_recording,
         is_paused,
+        pause_until: None,
         avatar_state: avatar_engine::apply_avatar_visual_settings(
             avatar_engine::default_avatar_state(),
             initial_avatar_opacity,
@@ -397,6 +402,7 @@ async fn main() {
     builder
         .manage(app_state.clone())
         .manage(app_lifecycle_state.clone())
+        .manage(PendingTrayRoute::default())
         // 系统托盘在 setup 中创建 (Tauri v2)
         .on_window_event(|window, event| {
             if window.label() != MAIN_WINDOW_LABEL {
@@ -547,26 +553,103 @@ async fn main() {
             }
 
             // 创建 Tauri v2 系统托盘
-            let tray_locale = state
-                .inner()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .config
-                .locale
-                .clone();
+            let (
+                tray_locale,
+                tray_screenshots_enabled,
+                tray_lightweight_mode,
+                tray_is_recording,
+                tray_is_paused,
+            ) = {
+                let guard = state.inner().lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.locale.clone(),
+                    guard.config.storage.screenshots_enabled,
+                    guard.config.lightweight_mode,
+                    guard.is_recording,
+                    guard.is_paused,
+                )
+            };
+            let now_unix = chrono::Utc::now().timestamp();
+            let initial_status_text = format_tray_status_line(
+                tray_is_recording,
+                tray_is_paused,
+                None,
+                now_unix,
+                0,
+                &tray_locale,
+            );
+            let initial_tooltip = format_tray_tooltip(
+                tray_is_recording,
+                tray_is_paused,
+                None,
+                now_unix,
+                0,
+                &tray_locale,
+            );
+
+            let status = MenuItemBuilder::with_id(TRAY_MENU_STATUS_ID, &initial_status_text)
+                .enabled(false)
+                .build(app)?;
             let show =
                 MenuItemBuilder::with_id(TRAY_MENU_SHOW_ID, tray_label("show", &tray_locale))
                     .build(app)?;
+            let open_timeline = MenuItemBuilder::with_id(
+                TRAY_MENU_TIMELINE_ID,
+                tray_label("open_timeline", &tray_locale),
+            )
+            .build(app)?;
+            let open_report = MenuItemBuilder::with_id(
+                TRAY_MENU_REPORT_ID,
+                tray_label("open_report", &tray_locale),
+            )
+            .build(app)?;
+            let open_settings = MenuItemBuilder::with_id(
+                TRAY_MENU_SETTINGS_ID,
+                tray_label("open_settings", &tray_locale),
+            )
+            .build(app)?;
             let recording_toggle = MenuItemBuilder::with_id(
                 TRAY_MENU_RECORDING_TOGGLE_ID,
-                tray_recording_toggle_label(true, false, &tray_locale),
+                tray_recording_toggle_label(tray_is_recording, tray_is_paused, &tray_locale),
             )
+            .build(app)?;
+            let pause_15m = MenuItemBuilder::with_id(
+                TRAY_MENU_PAUSE_15M_ID,
+                tray_label("pause_15m", &tray_locale),
+            )
+            .enabled(tray_is_recording)
+            .build(app)?;
+            let pause_30m = MenuItemBuilder::with_id(
+                TRAY_MENU_PAUSE_30M_ID,
+                tray_label("pause_30m", &tray_locale),
+            )
+            .enabled(tray_is_recording)
+            .build(app)?;
+            let pause_60m = MenuItemBuilder::with_id(
+                TRAY_MENU_PAUSE_60M_ID,
+                tray_label("pause_60m", &tray_locale),
+            )
+            .enabled(tray_is_recording)
+            .build(app)?;
+            let pause_submenu = SubmenuBuilder::with_id(
+                app,
+                TRAY_MENU_PAUSE_SUBMENU_ID,
+                tray_label("pause_timed", &tray_locale),
+            )
+            .enabled(tray_is_recording)
+            .items(&[&pause_15m, &pause_30m, &pause_60m])
+            .build()?;
+            let screenshots_toggle = CheckMenuItemBuilder::with_id(
+                TRAY_MENU_SCREENSHOTS_TOGGLE_ID,
+                tray_label("screenshots", &tray_locale),
+            )
+            .checked(tray_screenshots_enabled)
             .build(app)?;
             let lightweight_mode = CheckMenuItemBuilder::with_id(
                 TRAY_MENU_LIGHTWEIGHT_MODE_ID,
                 tray_label("lightweight", &tray_locale),
             )
-            .checked(false)
+            .checked(tray_lightweight_mode)
             .build(app)?;
             let avatar_toggle = CheckMenuItemBuilder::with_id(
                 TRAY_MENU_AVATAR_TOGGLE_ID,
@@ -579,9 +662,16 @@ async fn main() {
                     .build(app)?;
 
             let menu = MenuBuilder::new(app)
+                .item(&status)
+                .separator()
                 .item(&show)
+                .item(&open_timeline)
+                .item(&open_report)
+                .item(&open_settings)
                 .separator()
                 .item(&recording_toggle)
+                .item(&pause_submenu)
+                .item(&screenshots_toggle)
                 .item(&lightweight_mode)
                 .item(&avatar_toggle)
                 .separator()
@@ -589,19 +679,39 @@ async fn main() {
                 .build()?;
 
             app.manage(TrayMenuState {
+                status: status.clone(),
                 show: show.clone(),
+                open_timeline: open_timeline.clone(),
+                open_report: open_report.clone(),
+                open_settings: open_settings.clone(),
                 recording_toggle: recording_toggle.clone(),
+                pause_submenu: pause_submenu.clone(),
+                pause_15m: pause_15m.clone(),
+                pause_30m: pause_30m.clone(),
+                pause_60m: pause_60m.clone(),
+                screenshots_toggle: screenshots_toggle.clone(),
                 lightweight_mode: lightweight_mode.clone(),
                 avatar_toggle: avatar_toggle.clone(),
                 quit: quit.clone(),
+                cached_today_duration_secs: std::sync::atomic::AtomicI64::new(0),
+                last_icon_active: Mutex::new(Some(tray_is_recording && !tray_is_paused)),
+                last_status_text: Mutex::new(initial_status_text),
+                last_tooltip: Mutex::new(initial_tooltip.clone()),
             });
-            refresh_tray_menu(app.handle());
 
             let tray_icon = build_tray_icon(app);
-            let tray_builder = TrayIconBuilder::new().icon(tray_icon).menu(&menu);
+            let tray_builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
+                .icon(tray_icon)
+                .tooltip(&initial_tooltip)
+                .menu(&menu);
 
             #[cfg(target_os = "macos")]
-            let tray_builder = tray_builder.icon_as_template(true);
+            let tray_builder = tray_builder
+                .icon_as_template(true)
+                .show_menu_on_left_click(true);
+
+            #[cfg(not(target_os = "macos"))]
+            let tray_builder = tray_builder.show_menu_on_left_click(false);
 
             let _tray = tray_builder
                 .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -620,6 +730,15 @@ async fn main() {
                             log::warn!("从托盘恢复主窗口失败: {e}");
                         }
                     }
+                    TRAY_MENU_TIMELINE_ID => {
+                        open_main_window_at_route(app, "/timeline");
+                    }
+                    TRAY_MENU_REPORT_ID => {
+                        open_main_window_at_route(app, "/report");
+                    }
+                    TRAY_MENU_SETTINGS_ID => {
+                        open_main_window_at_route(app, "/settings");
+                    }
                     TRAY_MENU_RECORDING_TOGGLE_ID => {
                         {
                             let mut state =
@@ -630,19 +749,52 @@ async fn main() {
                                 RecordingToggleAction::Start => {
                                     state.is_recording = true;
                                     state.is_paused = false;
+                                    state.pause_until = None;
                                     log::info!("托盘操作：开始录制");
                                 }
                                 RecordingToggleAction::Pause => {
                                     state.is_paused = true;
+                                    state.pause_until = None;
                                     log::info!("托盘操作：暂停录制");
                                 }
                                 RecordingToggleAction::Resume => {
                                     state.is_paused = false;
+                                    state.pause_until = None;
                                     log::info!("托盘操作：恢复录制");
                                 }
                             }
                         }
                         emit_recording_state_changed(app);
+                    }
+                    TRAY_MENU_PAUSE_15M_ID | TRAY_MENU_PAUSE_30M_ID | TRAY_MENU_PAUSE_60M_ID => {
+                        let minutes = match event.id().as_ref() {
+                            TRAY_MENU_PAUSE_15M_ID => 15,
+                            TRAY_MENU_PAUSE_30M_ID => 30,
+                            _ => 60,
+                        };
+                        if apply_timed_pause(
+                            &state_for_tray,
+                            minutes,
+                            chrono::Utc::now().timestamp(),
+                        ) {
+                            log::info!("托盘操作：定时暂停 {minutes} 分钟");
+                            emit_recording_state_changed(app);
+                        } else {
+                            refresh_tray_menu(app);
+                        }
+                    }
+                    TRAY_MENU_SCREENSHOTS_TOGGLE_ID => {
+                        if let Err(e) =
+                            commands::update_app_config(app.clone(), &state_for_tray, |current| {
+                                let mut next = current.clone();
+                                next.storage.screenshots_enabled =
+                                    !next.storage.screenshots_enabled;
+                                Ok(next)
+                            })
+                        {
+                            log::warn!("从托盘切换截屏开关失败: {e}");
+                            refresh_tray_menu(app);
+                        }
                     }
                     TRAY_MENU_LIGHTWEIGHT_MODE_ID => {
                         if let Err(e) =
@@ -671,7 +823,9 @@ async fn main() {
                     _ => {}
                 })
                 .on_tray_icon_event(move |_tray, event| {
-                    // 处理托盘图标点击
+                    // macOS 左键仅弹出菜单栏菜单，避免拉起主窗口与菜单打架；
+                    // Windows 保持左键唤起主窗口、右键弹出菜单（Linux 下具体行为视桌面环境 AppIndicator/GTK 实现而定）。
+                    #[cfg(not(target_os = "macos"))]
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -683,8 +837,13 @@ async fn main() {
                             log::warn!("点击托盘恢复主窗口失败: {e}");
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    let _ = event;
                 })
                 .build(app)?;
+
+            refresh_tray_menu(app.handle());
+            spawn_refresh_tray_today_duration(app.handle().clone(), state.inner().clone());
 
             // 先发布句柄，再注册后台电源通知，避免恢复事件找不到应用。
             let _ = APP_HANDLE.set(app.handle().clone());

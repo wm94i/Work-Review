@@ -6,7 +6,7 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position};
 #[cfg(target_os = "windows")]
 pub(crate) fn build_windows_window_icon() -> Option<tauri::image::Image<'static>> {
     match image::load_from_memory_with_format(
-        include_bytes!("../icons/windows-icon.png"),
+        include_bytes!("../icons/windows-window-icon.png"),
         image::ImageFormat::Png,
     ) {
         Ok(decoded) => {
@@ -15,7 +15,6 @@ pub(crate) fn build_windows_window_icon() -> Option<tauri::image::Image<'static>
             } else {
                 decoded
             };
-
             let rgba = decoded.to_rgba8();
             let (width, height) = rgba.dimensions();
             Some(tauri::image::Image::new_owned(
@@ -125,10 +124,6 @@ pub(crate) fn configure_main_window(_window: &tauri::WebviewWindow) {
 
     #[cfg(target_os = "macos")]
     {
-        use tauri::TitleBarStyle;
-
-        let _ = _window.set_decorations(true);
-        let _ = _window.set_title_bar_style(TitleBarStyle::Transparent);
         configure_main_window_collection_behavior(_window);
     }
 }
@@ -195,11 +190,20 @@ pub(crate) fn ensure_main_window(
             work_review_core::error::AppError::Unknown("未找到主窗口配置".to_string())
         })?;
 
-    let window = tauri::WebviewWindowBuilder::from_config(app, window_config)
+    let builder = tauri::WebviewWindowBuilder::from_config(app, window_config)
         .map_err(|e| {
             work_review_core::error::AppError::Unknown(format!("创建主窗口构建器失败: {e}"))
         })?
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+
+    // macOS 在创建阶段即启用原生透明标题栏（decorations + TitleBarStyle::Transparent），
+    // 避免先以 Borderless 构建后再异步切换 styleMask 导致标题栏双击缩放异常。
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .decorations(true)
+        .title_bar_style(tauri::TitleBarStyle::Transparent);
+
+    let window = builder
         .build()
         .map_err(|e| work_review_core::error::AppError::Unknown(format!("重建主窗口失败: {e}")))?;
 
@@ -370,5 +374,15 @@ mod tests {
     fn 静默启动时应延迟创建主窗口webview而常规启动应立即创建() {
         assert!(!should_create_main_window_on_setup(true));
         assert!(should_create_main_window_on_setup(false));
+    }
+
+    #[test]
+    fn embedded_windows_window_icon_decodes_at_256x256() {
+        let decoded = image::load_from_memory_with_format(
+            include_bytes!("../icons/windows-window-icon.png"),
+            image::ImageFormat::Png,
+        )
+        .expect("windows-window-icon.png should decode");
+        assert_eq!((decoded.width(), decoded.height()), (256, 256));
     }
 }

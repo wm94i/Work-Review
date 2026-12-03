@@ -617,15 +617,36 @@ pub fn resolve_browser_page_hint(
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn browser_page_domain_label(page_hint: &str) -> String {
     if let Some(url) = normalize_browser_url_candidate(page_hint) {
+        let lower = url.to_lowercase();
+        if lower.starts_with("file:")
+            || lower.starts_with("about:")
+            || lower.starts_with("chrome:")
+            || lower.starts_with("edge:")
+            || lower.starts_with("arc:")
+            || lower.starts_with("brave:")
+            || lower.starts_with("vivaldi:")
+            || lower.starts_with("opera:")
+            || lower.starts_with("chrome-extension:")
+            || lower.starts_with("moz-extension:")
+        {
+            return String::new();
+        }
         let without_scheme = url
             .split_once("://")
             .map(|(_, rest)| rest)
             .unwrap_or(url.as_str());
         let (host, _) = split_host_and_rest(without_scheme);
-        return split_host_port(host).0.to_string();
+        return split_host_port(host).0.to_lowercase();
     }
 
-    page_hint.trim().to_string()
+    page_hint.trim().to_lowercase()
+}
+
+fn strip_www_prefix(domain: &str) -> &str {
+    domain
+        .strip_prefix("www.")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(domain)
 }
 
 pub fn normalize_domain_rule(value: &str) -> Option<String> {
@@ -643,9 +664,21 @@ pub fn find_website_semantic_override(
 ) -> Option<String> {
     let target_domain = browser_url.and_then(normalize_domain_rule)?;
 
-    rules.iter().find_map(|rule| {
+    if let Some(exact) = rules.iter().find_map(|rule| {
         let rule_domain = normalize_domain_rule(&rule.domain)?;
         if rule_domain == target_domain {
+            Some(rule.semantic_category.trim().to_string())
+        } else {
+            None
+        }
+    }) {
+        return Some(exact);
+    }
+
+    let target_bare = strip_www_prefix(&target_domain);
+    rules.iter().find_map(|rule| {
+        let rule_domain = normalize_domain_rule(&rule.domain)?;
+        if strip_www_prefix(&rule_domain) == target_bare {
             Some(rule.semantic_category.trim().to_string())
         } else {
             None
@@ -1389,5 +1422,36 @@ mod tests {
         );
         assert_eq!(normalize_browser_url_candidate("search foo.com bar"), None);
         assert_eq!(normalize_browser_url_candidate("example.com/foo bar"), None);
+    }
+
+    #[test]
+    fn browser_page_domain_label_lowercases_hosts_and_filters_internal_schemes() {
+        assert_eq!(
+            browser_page_domain_label("https://GitHub.COM/wm94i/Work-Review"),
+            "github.com"
+        );
+        assert_eq!(
+            browser_page_domain_label("file:///C:/Users/demo/report.pdf"),
+            ""
+        );
+        assert_eq!(browser_page_domain_label("chrome://settings"), "");
+        assert_eq!(browser_page_domain_label("edge://extensions"), "");
+        assert_eq!(browser_page_domain_label("about:blank"), "");
+    }
+
+    #[test]
+    fn find_website_semantic_override_matches_www_and_bare_domains() {
+        let rules = vec![crate::config::WebsiteSemanticRule {
+            domain: "github.com".to_string(),
+            semantic_category: "编码开发".to_string(),
+        }];
+        assert_eq!(
+            find_website_semantic_override(&rules, Some("https://www.github.com/wm94i")),
+            Some("编码开发".to_string())
+        );
+        assert_eq!(
+            find_website_semantic_override(&rules, Some("https://GitHub.com/wm94i")),
+            Some("编码开发".to_string())
+        );
     }
 }

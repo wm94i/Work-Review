@@ -187,6 +187,7 @@ pub(crate) fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         synthesize_insights,
         clear_old_activities,
         crate::tray::set_app_locale,
+        crate::tray::consume_pending_tray_route,
         delete_activity,
         delete_activities_by_date,
         delete_activities_by_range,

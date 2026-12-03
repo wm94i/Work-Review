@@ -2212,6 +2212,7 @@ async fn execute_assistant_action(
             {
                 let mut s = state_arc.lock().map_err(|e| e.to_string())?;
                 s.is_paused = true;
+                s.pause_until = None;
             }
             crate::emit_recording_state_changed(&app);
             Ok("已暂停屏幕活动记录".to_string())
@@ -2222,6 +2223,7 @@ async fn execute_assistant_action(
                 let mut s = state_arc.lock().map_err(|e| e.to_string())?;
                 s.is_recording = true;
                 s.is_paused = false;
+                s.pause_until = None;
             }
             crate::emit_recording_state_changed(&app);
             Ok("已恢复屏幕活动记录".to_string())

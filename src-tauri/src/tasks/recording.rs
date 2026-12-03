@@ -131,8 +131,15 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
         .checked_sub(Duration::from_millis(screen_lock_check_interval_ms()))
         .unwrap_or_else(std::time::Instant::now);
     let mut cached_screen_locked = false;
+    let mut last_tray_status_refresh = std::time::Instant::now();
+    let mut last_tray_countdown_refresh = std::time::Instant::now();
 
     loop {
+        if crate::tray::check_timed_pause_expiry(&state, chrono::Utc::now().timestamp()) {
+            log::info!("定时暂停已到期，自动恢复录制");
+            crate::emit_recording_state_changed(&app);
+        }
+
         // 首先检查录制状态并热同步配置（包含截图间隔与空闲阈值）
         let (decision, configured_idle_minutes) = {
             let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,8 +182,17 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
 
         if !decision.should_continue {
             ocr::reap_idle_ocr_workers();
+            if last_tray_countdown_refresh.elapsed() >= Duration::from_secs(30) {
+                last_tray_countdown_refresh = std::time::Instant::now();
+                crate::tray::refresh_tray_menu(&app);
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
+        }
+
+        if last_tray_status_refresh.elapsed() >= Duration::from_secs(60) {
+            last_tray_status_refresh = std::time::Instant::now();
+            crate::tray::spawn_refresh_tray_today_duration(app.clone(), state.clone());
         }
 
         if last_screen_lock_check.elapsed()
@@ -735,7 +751,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                     {
                         state_guard
                             .database
-                            .get_latest_activity_by_url(url)
+                            .get_latest_activity_by_app_url(&active_window.app_name, url)
                             .ok()
                             .flatten()
                     } else if work_review_core::categorize::is_browser_app(&active_window.app_name)
@@ -936,9 +952,9 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                                                     &state_guard.privacy_filter,
                                                 );
                                                 if let Err(error) =
-                                                    state_guard.database.update_activity_ocr(
+                                                    state_guard.database.append_activity_ocr(
                                                         latest_id,
-                                                        Some(filtered_text),
+                                                        &filtered_text,
                                                         &state_guard.config.website_semantic_rules,
                                                     )
                                                 {
@@ -1159,9 +1175,9 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                                                                 );
                                                             if let Err(error) = state_guard
                                                                 .database
-                                                                .update_activity_ocr(
+                                                                .append_activity_ocr(
                                                                     activity_id,
-                                                                    Some(filtered_text),
+                                                                    &filtered_text,
                                                                     &state_guard
                                                                         .config
                                                                         .website_semantic_rules,

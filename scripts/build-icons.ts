@@ -19,29 +19,31 @@ const windowsMasterIcon = path.join(
 );
 const tauriIconsDir = path.join(projectRoot, 'src-tauri', 'icons');
 const publicIconsDir = path.join(projectRoot, 'public', 'icons');
-const tauriCliPath = path.join(
+const tauriCliScriptPath = path.join(
   projectRoot,
   'node_modules',
-  '.bin',
-  process.platform === 'win32' ? 'tauri.cmd' : 'tauri'
+  '@tauri-apps',
+  'cli',
+  'tauri.js'
 );
 const hasFfmpeg = commandExists('ffmpeg');
 const hasSips = commandExists('sips');
 const hasIconutil = commandExists('iconutil', ['-h']);
-const hasTauriCli = existsSync(tauriCliPath);
+const hasTauriCli = existsSync(tauriCliScriptPath);
 const hasDedicatedWindowsIcon = existsSync(windowsMasterIcon);
 
 const persistentTargets = [
-  { size: 16, output: path.join(tauriIconsDir, '16x16.png') },
-  { size: 32, output: path.join(tauriIconsDir, '32x32.png') },
-  { size: 48, output: path.join(tauriIconsDir, '48x48.png') },
-  { size: 64, output: path.join(tauriIconsDir, '64x64.png') },
-  { size: 128, output: path.join(tauriIconsDir, '128x128.png') },
-  { size: 256, output: path.join(tauriIconsDir, '128x128@2x.png') },
-  { size: 256, output: path.join(tauriIconsDir, '256x256.png') },
-  { size: 512, output: path.join(tauriIconsDir, '512x512.png') },
-  { size: 128, output: path.join(publicIconsDir, '128x128.png') },
-  { size: 256, output: path.join(publicIconsDir, '256x256.png') },
+  { size: 16, output: path.join(tauriIconsDir, '16x16.png'), useWindowsMaster: true },
+  { size: 32, output: path.join(tauriIconsDir, '32x32.png'), useWindowsMaster: true },
+  { size: 48, output: path.join(tauriIconsDir, '48x48.png'), useWindowsMaster: true },
+  { size: 64, output: path.join(tauriIconsDir, '64x64.png'), useWindowsMaster: true },
+  { size: 128, output: path.join(tauriIconsDir, '128x128.png'), useWindowsMaster: true },
+  { size: 256, output: path.join(tauriIconsDir, '128x128@2x.png'), useWindowsMaster: true },
+  { size: 256, output: path.join(tauriIconsDir, '256x256.png'), useWindowsMaster: true },
+  { size: 256, output: path.join(tauriIconsDir, 'windows-window-icon.png'), useWindowsMaster: true },
+  { size: 512, output: path.join(tauriIconsDir, '512x512.png'), useWindowsMaster: true },
+  { size: 128, output: path.join(publicIconsDir, '128x128.png'), useWindowsMaster: false },
+  { size: 256, output: path.join(publicIconsDir, '256x256.png'), useWindowsMaster: false },
 ];
 
 const windowsIcoSizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
@@ -176,7 +178,7 @@ async function buildNativeIconsWithTauri(tempDir: string): Promise<boolean> {
   const tauriTempDir = path.join(tempDir, 'tauri-icons');
   await mkdir(tauriTempDir, { recursive: true });
 
-  run(tauriCliPath, ['icon', masterIcon, '-o', tauriTempDir]);
+  run(process.execPath, [tauriCliScriptPath, 'icon', masterIcon, '-o', tauriTempDir]);
   if (!hasDedicatedWindowsIcon) {
     await copyFile(
       path.join(tauriTempDir, 'icon.ico'),
@@ -194,8 +196,18 @@ async function buildNativeIconsWithTauri(tempDir: string): Promise<boolean> {
 async function buildIco(tempDir: string): Promise<void> {
   const icoPngs: string[] = [];
   const source = hasDedicatedWindowsIcon ? windowsMasterIcon : masterIcon;
+  const small16 = path.join(tauriIconsDir, '16x16.png');
+  const small32 = path.join(tauriIconsDir, '32x32.png');
 
   for (const size of windowsIcoSizes) {
+    if (size === 16 && existsSync(small16)) {
+      icoPngs.push(small16);
+      continue;
+    }
+    if (size === 32 && existsSync(small32)) {
+      icoPngs.push(small32);
+      continue;
+    }
     const output = path.join(tempDir, `${size}.png`);
     await buildPng(size, output, source);
     icoPngs.push(output);
@@ -215,8 +227,14 @@ async function main(): Promise<void> {
   const tempDir = await mkdtemp(path.join(tmpdir(), 'work-review-icons-'));
 
   try {
-    for (const target of persistentTargets) {
-      await buildPng(target.size, target.output);
+    const skipRebuildPngs = process.argv.includes('--native-only');
+    if (!skipRebuildPngs) {
+      for (const target of persistentTargets) {
+        const source = target.useWindowsMaster && hasDedicatedWindowsIcon
+          ? windowsMasterIcon
+          : masterIcon;
+        await buildPng(target.size, target.output, source);
+      }
     }
 
     const builtNativeIcons = await buildNativeIconsWithTauri(tempDir);

@@ -495,23 +495,24 @@ impl SessionAccumulator {
     // duration，起止时间显示错位，跨午夜时 date 归属也会错日。
     fn from_activity(activity: Activity) -> Self {
         let end_timestamp = activity.timestamp;
-        let start_timestamp = activity.timestamp - activity.duration.max(1);
+        let duration = activity.duration.max(0);
+        let start_timestamp = activity.timestamp.saturating_sub(duration);
         Self {
             activities: vec![activity],
             start_timestamp,
             end_timestamp,
-            total_duration: end_timestamp - start_timestamp,
+            total_duration: duration,
         }
     }
 
     fn can_merge(&self, next: &Activity) -> bool {
         // next 的区间起点与当前会话终点的间隔;区间重叠时为负值,同样合并
-        next.timestamp - next.duration.max(1) - self.end_timestamp <= SESSION_GAP_SECONDS
+        next.timestamp - next.duration.max(0) - self.end_timestamp <= SESSION_GAP_SECONDS
     }
 
     fn push(&mut self, activity: Activity) {
         self.end_timestamp = self.end_timestamp.max(activity.timestamp);
-        self.total_duration += activity.duration.max(1);
+        self.total_duration += activity.duration.max(0);
         self.activities.push(activity);
     }
 
@@ -524,11 +525,11 @@ impl SessionAccumulator {
         let mut combined_lines = Vec::new();
 
         for activity in &self.activities {
-            *app_durations.entry(activity.app_name.clone()).or_insert(0) +=
-                activity.duration.max(1);
+            let dur = activity.duration.max(0);
+            *app_durations.entry(activity.app_name.clone()).or_insert(0) += dur;
             *category_durations
                 .entry(activity.category.clone())
-                .or_insert(0) += activity.duration.max(1);
+                .or_insert(0) += dur;
 
             if !activity.window_title.trim().is_empty() {
                 *title_counts
@@ -539,7 +540,7 @@ impl SessionAccumulator {
             if let Some(url) = &activity.browser_url {
                 let domain = extract_domain(url);
                 if !domain.is_empty() {
-                    *domain_durations.entry(domain).or_insert(0) += activity.duration.max(1);
+                    *domain_durations.entry(domain).or_insert(0) += dur;
                 }
             }
 

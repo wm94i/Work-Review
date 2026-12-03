@@ -596,6 +596,21 @@ fn calculate_overlap_duration(
     (overlap_end - overlap_start).max(0)
 }
 
+/// 按 (观测时间, 行 ID) 倒序，在隐私过滤后分配活动区间。所有更新的活动都
+/// 结束于本次观测之后，因此只可能占用当前区间的尾部。零时长记录不占用时间。
+fn claim_observed_interval(
+    timestamp: i64,
+    duration: i64,
+    earliest_later_start: &mut i64,
+) -> (i64, i64) {
+    let start = timestamp.saturating_sub(duration.max(0));
+    let end = timestamp.min(*earliest_later_start).max(start);
+    if duration > 0 {
+        *earliest_later_start = (*earliest_later_start).min(start);
+    }
+    (start, end)
+}
+
 /// 多段工作时间重叠计算。同一时间即使落入多个配置段，也只能计一次。
 fn calculate_work_time_segments_overlap(
     interval_end: i64,
@@ -1523,6 +1538,40 @@ impl Database {
         }
     }
 
+    /// 按应用 + URL 获取今天的活动记录（避免跨浏览器同 URL 错并入另一浏览器行）
+    pub fn get_latest_activity_by_app_url(
+        &self,
+        app_name: &str,
+        browser_url: &str,
+    ) -> Result<Option<Activity>> {
+        let conn = self.conn.lock().map_err(|e| {
+            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
+        })?;
+
+        let today_start = {
+            let now = chrono::Local::now();
+            let ndt = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
+            safe_local_timestamp(ndt)
+        };
+
+        let normalized_url = normalize_url(browser_url);
+        let sql = format!(
+            "SELECT {ACTIVITY_SELECT_COLUMNS}
+             FROM activities
+             WHERE app_name = ?1 AND RTRIM(browser_url, '/') = ?2 AND timestamp >= ?3
+             ORDER BY id DESC
+             LIMIT 1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+
+        let mut rows = stmt.query(params![app_name, normalized_url, today_start])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(activity_from_row(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// 按 URL 获取今天的活动记录（用于浏览器 URL 合并）
     /// 使用规范化 URL 进行匹配，解决末尾斜杠差异问题
     pub fn get_latest_activity_by_url(&self, browser_url: &str) -> Result<Option<Activity>> {
@@ -1694,6 +1743,44 @@ impl Database {
         Ok(())
     }
 
+    /// 合并 OCR 文本（按行去重，控制单条 OCR 上限避免 4K 终端等场景无限膨胀）。
+    pub fn merge_ocr_text_dedup(
+        existing: Option<&str>,
+        incoming: &str,
+        max_chars: usize,
+    ) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut total_chars = 0usize;
+
+        for source in existing.into_iter().chain(std::iter::once(incoming)) {
+            for raw_line in source.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = trimmed.to_lowercase();
+                if !seen.insert(key) {
+                    continue;
+                }
+                let sep_len = usize::from(!lines.is_empty());
+                let line_chars = trimmed.chars().count();
+                if total_chars + sep_len + line_chars > max_chars {
+                    let remaining = max_chars.saturating_sub(total_chars + sep_len);
+                    if remaining >= 16 {
+                        let truncated: String = trimmed.chars().take(remaining).collect();
+                        lines.push(truncated);
+                    }
+                    return lines.join("\n");
+                }
+                total_chars += sep_len + line_chars;
+                lines.push(trimmed.to_string());
+            }
+        }
+
+        lines.join("\n")
+    }
+
     /// 更新活动的 OCR 文本，并让异步识别出的浏览器页面应用最新网站分类规则。
     pub fn update_activity_ocr(
         &self,
@@ -1701,14 +1788,74 @@ impl Database {
         ocr_text: Option<String>,
         website_rules: &[crate::config::WebsiteSemanticRule],
     ) -> Result<()> {
+        self.save_activity_ocr_inner(id, ocr_text, website_rules, false)
+    }
+
+    /// 在合并路径上追加去重后的 OCR 文本（保留历史 OCR，不覆盖清空），并刷新网站分类规则。
+    pub fn append_activity_ocr(
+        &self,
+        id: i64,
+        incoming_ocr: &str,
+        website_rules: &[crate::config::WebsiteSemanticRule],
+    ) -> Result<()> {
+        if incoming_ocr.trim().is_empty() {
+            return Ok(());
+        }
+        self.save_activity_ocr_inner(id, Some(incoming_ocr.to_string()), website_rules, true)
+    }
+
+    fn save_activity_ocr_inner(
+        &self,
+        id: i64,
+        ocr_text: Option<String>,
+        website_rules: &[crate::config::WebsiteSemanticRule],
+        append_dedup: bool,
+    ) -> Result<()> {
+        const MAX_STORED_OCR_CHARS: usize = 16_000;
+        let normalized_incoming = ocr_text
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        if append_dedup && normalized_incoming.is_none() {
+            return Ok(());
+        }
+
         let mut conn = self.conn.lock().map_err(|e| {
             AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
         })?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
+        let final_ocr = if append_dedup {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT ocr_text FROM activities WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let merged = Self::merge_ocr_text_dedup(
+                existing.as_deref(),
+                normalized_incoming.as_deref().unwrap_or(""),
+                MAX_STORED_OCR_CHARS,
+            );
+            if merged.is_empty() || existing.as_deref() == Some(merged.as_str()) {
+                tx.commit()?;
+                return Ok(());
+            }
+            Some(merged)
+        } else {
+            normalized_incoming.map(|text| {
+                if text.chars().count() > MAX_STORED_OCR_CHARS {
+                    text.chars().take(MAX_STORED_OCR_CHARS).collect()
+                } else {
+                    text
+                }
+            })
+        };
+
         tx.execute(
             "UPDATE activities SET ocr_text = ?1 WHERE id = ?2",
-            params![ocr_text, id],
+            params![final_ocr, id],
         )?;
 
         if let Some(ts) = tx
@@ -1743,7 +1890,7 @@ impl Database {
                     let page_hint = crate::categorize::resolve_browser_page_hint(
                         browser_url.as_deref(),
                         &window_title,
-                        ocr_text.as_deref(),
+                        final_ocr.as_deref(),
                     );
                     if let Some(semantic_category) =
                         crate::categorize::find_website_semantic_override(
@@ -2326,6 +2473,30 @@ impl Database {
         Ok((deleted, paths))
     }
 
+    /// 查出所有规范化展示名称与目标一致的原始 `app_name` 列表（解决 VS Code / Code、Edge / msedge.exe 等别名漏匹配）。
+    fn resolve_raw_app_names_for_normalized(
+        conn: &Connection,
+        app_name: &str,
+    ) -> Result<Vec<String>> {
+        let target_norm = crate::categorize::normalize_display_app_name(app_name).to_lowercase();
+        let target_raw = app_name.trim().to_lowercase();
+        if target_raw.is_empty() && target_norm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare("SELECT DISTINCT app_name FROM activities")?;
+        let raw_names: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|candidate| {
+                candidate.trim().to_lowercase() == target_raw
+                    || crate::categorize::normalize_display_app_name(candidate).to_lowercase()
+                        == target_norm
+            })
+            .collect();
+        Ok(raw_names)
+    }
+
     /// 删除指定应用的所有活动记录；date_range 为 Some 时限定时间段，返回删除数量和截图路径
     pub fn delete_activities_by_app(
         &self,
@@ -2336,31 +2507,50 @@ impl Database {
             AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
         })?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let rows = match date_range {
-            Some((start_ts, end_ts)) => {
-                let mut stmt = tx.prepare(
-                    "SELECT screenshot_path, timestamp FROM activities
-                     WHERE app_name = ?1 AND timestamp >= ?2 AND timestamp < ?3",
-                )?;
-                let rows = stmt
-                    .query_map(params![app_name, start_ts, end_ts], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                rows
+        let matched_raw_names = Self::resolve_raw_app_names_for_normalized(&tx, app_name)?;
+        if matched_raw_names.is_empty() {
+            tx.commit()?;
+            return Ok((0, Vec::new()));
+        }
+
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        let mut deleted = 0usize;
+        for raw_name in &matched_raw_names {
+            match date_range {
+                Some((start_ts, end_ts)) => {
+                    let mut stmt = tx.prepare(
+                        "SELECT screenshot_path, timestamp FROM activities
+                         WHERE app_name = ?1 AND timestamp >= ?2 AND timestamp < ?3",
+                    )?;
+                    let chunk = stmt
+                        .query_map(params![raw_name, start_ts, end_ts], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows.extend(chunk);
+                    deleted += tx.execute(
+                        "DELETE FROM activities
+                         WHERE app_name = ?1 AND timestamp >= ?2 AND timestamp < ?3",
+                        params![raw_name, start_ts, end_ts],
+                    )?;
+                }
+                None => {
+                    let mut stmt = tx.prepare(
+                        "SELECT screenshot_path, timestamp FROM activities WHERE app_name = ?1",
+                    )?;
+                    let chunk = stmt
+                        .query_map(params![raw_name], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows.extend(chunk);
+                    deleted += tx.execute(
+                        "DELETE FROM activities WHERE app_name = ?1",
+                        params![raw_name],
+                    )?;
+                }
             }
-            None => {
-                let mut stmt = tx.prepare(
-                    "SELECT screenshot_path, timestamp FROM activities WHERE app_name = ?1",
-                )?;
-                let rows = stmt
-                    .query_map(params![app_name], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                rows
-            }
-        };
+        }
         let paths = rows
             .iter()
             .filter(|(path, _)| !path.is_empty())
@@ -2371,17 +2561,6 @@ impl Database {
             .map(|(_, timestamp)| Self::ts_to_local_date(*timestamp))
             .filter(|date| !date.is_empty())
             .collect::<std::collections::HashSet<_>>();
-        let deleted = match date_range {
-            Some((start_ts, end_ts)) => tx.execute(
-                "DELETE FROM activities
-                 WHERE app_name = ?1 AND timestamp >= ?2 AND timestamp < ?3",
-                params![app_name, start_ts, end_ts],
-            )?,
-            None => tx.execute(
-                "DELETE FROM activities WHERE app_name = ?1",
-                params![app_name],
-            )?,
-        };
         Self::invalidate_daily_cache(&tx, &dates)?;
         Self::invalidate_semantic_memory_for_dates_on(&tx, &dates)?;
         tx.commit()?;
@@ -2495,7 +2674,8 @@ impl Database {
             app_name: String,
             window_title: String,
             category: String,
-            duration: i64,
+            credited_start: i64,
+            credited_end: i64,
             browser_url: Option<String>,
             executable_path: Option<String>,
             semantic_category: Option<String>,
@@ -2521,10 +2701,10 @@ impl Database {
                         screenshot_path,
                         screenshot_url
                  FROM activities
-                 WHERE timestamp > ?1
+                 WHERE timestamp >= ?1
                    AND timestamp < ?3
                    AND (timestamp - duration) < ?2
-                 ORDER BY timestamp ASC",
+                 ORDER BY timestamp DESC, id DESC",
             )?;
             let mut ocr_stmt = conn.prepare("SELECT ocr_text FROM activities WHERE id = ?1")?;
 
@@ -2548,6 +2728,7 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
             let mut resolved = Vec::with_capacity(raw_rows.len());
+            let mut earliest_later_start = i64::MAX;
             for (
                 id,
                 timestamp,
@@ -2594,10 +2775,15 @@ impl Database {
                     };
 
                     let (domain, page_hint) = match page_hint {
-                        Some(page_hint) => (
-                            crate::categorize::browser_page_domain_label(&page_hint),
-                            page_hint,
-                        ),
+                        Some(page_hint) => {
+                            let label = crate::categorize::browser_page_domain_label(&page_hint);
+                            let domain = if label.is_empty() {
+                                UNRESOLVED_BROWSER_DOMAIN_LABEL.to_string()
+                            } else {
+                                label
+                            };
+                            (domain, page_hint)
+                        }
                         None => (
                             UNRESOLVED_BROWSER_DOMAIN_LABEL.to_string(),
                             normalized_browser_url
@@ -2620,12 +2806,15 @@ impl Database {
                     None
                 };
 
+                let (credited_start, credited_end) =
+                    claim_observed_interval(timestamp, duration, &mut earliest_later_start);
                 resolved.push(StatsActivityRow {
                     timestamp,
                     app_name,
                     window_title,
                     category,
-                    duration,
+                    credited_start,
+                    credited_end,
                     browser_url,
                     executable_path,
                     semantic_category,
@@ -2634,6 +2823,7 @@ impl Database {
                     browser_page,
                 });
             }
+            resolved.reverse(); // 按观测时间升序，供逐日二分定位。
             resolved
         };
 
@@ -2670,7 +2860,7 @@ impl Database {
             let mut category_usage_map: std::collections::HashMap<String, i64> =
                 std::collections::HashMap::new();
             let mut browser_duration: i64 = 0;
-            let mut hourly_ranges: [Vec<(i64, i64)>; 24] = std::array::from_fn(|_| Vec::new());
+            let mut hourly_durations = [0_i64; 24];
 
             let mut browser_map: std::collections::HashMap<
                 String,
@@ -2682,6 +2872,12 @@ impl Database {
                 std::collections::HashMap::new();
             let mut url_duration_map: std::collections::HashMap<String, i64> =
                 std::collections::HashMap::new();
+            let mut url_domain_map: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut domain_page_map: std::collections::HashMap<
+                String,
+                std::collections::HashMap<String, i64>,
+            > = std::collections::HashMap::new();
             let mut domain_semantic_map: std::collections::HashMap<
                 String,
                 std::collections::HashMap<String, i64>,
@@ -2692,23 +2888,13 @@ impl Database {
             > = std::collections::HashMap::new();
 
             // 利用行按 timestamp 升序特性跳过不可能与当天重叠的前后行
-            let first_idx = rows.partition_point(|row| row.timestamp <= start_ts);
+            let first_idx = rows.partition_point(|row| row.timestamp < start_ts);
             for row in &rows[first_idx..] {
                 if row.timestamp >= end_ts.saturating_add(OVERLAP_QUERY_UPPER_SLACK_SECS) {
                     break;
                 }
-                if row.timestamp.saturating_sub(row.duration) >= end_ts {
-                    continue;
-                }
-
-                let day_duration =
-                    calculate_overlap_duration(row.timestamp, row.duration, start_ts, end_ts);
-                if day_duration <= 0 {
-                    continue;
-                }
-
-                if row.timestamp >= start_ts
-                    && row.timestamp < end_ts
+                // 截图归拍摄日，包括零时长和恰在午夜结束的活动。
+                if row.timestamp < end_ts
                     && (!row.screenshot_path.trim().is_empty()
                         || row
                             .screenshot_url
@@ -2718,46 +2904,34 @@ impl Database {
                     screenshot_count += 1;
                 }
 
+                let overlap_start = row.credited_start.max(start_ts);
+                let overlap_end = row.credited_end.min(end_ts);
+                if overlap_end <= overlap_start {
+                    continue;
+                }
+                let day_duration = overlap_end - overlap_start;
                 total_duration += day_duration;
 
                 if category_counts_toward_work_time(&row.category) {
                     work_time_duration += calculate_work_time_segments_overlap(
-                        row.timestamp,
-                        row.duration,
+                        overlap_end,
+                        day_duration,
                         start_ts,
                         end_ts,
                         &segment_ts,
                     );
-
-                    // 加班也是工作时长，娱乐活动不能进入“含加班”口径。
-                    if row.timestamp > last_segment_end_ts {
-                        after_hours_duration += calculate_overlap_duration(
-                            row.timestamp,
-                            row.duration,
-                            last_segment_end_ts,
-                            end_ts,
-                        );
-                    }
+                    after_hours_duration +=
+                        (overlap_end - overlap_start.max(last_segment_end_ts)).max(0);
                 }
 
-                let interval_start = row.timestamp.saturating_sub(row.duration);
-                let overlap_start = interval_start.max(start_ts);
-                let overlap_end = row.timestamp.min(end_ts);
-                if overlap_end > overlap_start {
-                    let mut t = overlap_start;
-                    while t < overlap_end {
-                        let hour = chrono::DateTime::from_timestamp(t, 0)
-                            .map(|dt| dt.with_timezone(&chrono::Local).format("%H").to_string())
-                            .unwrap_or_default();
-                        let bucket_end = next_local_hour_boundary(t);
-                        let range_end = overlap_end.min(bucket_end);
-                        if let Ok(h) = hour.parse::<usize>() {
-                            if h < 24 {
-                                hourly_ranges[h].push((t, range_end));
-                            }
-                        }
-                        t = bucket_end;
+                let mut t = overlap_start;
+                while t < overlap_end {
+                    let range_end = overlap_end.min(next_local_hour_boundary(t));
+                    if let Some(dt) = chrono::DateTime::from_timestamp(t, 0) {
+                        let hour = chrono::Timelike::hour(&dt.with_timezone(&chrono::Local));
+                        hourly_durations[hour as usize] += range_end - t;
                     }
+                    t = range_end;
                 }
 
                 let display_name = crate::categorize::normalize_display_app_name(&row.app_name);
@@ -2867,7 +3041,15 @@ impl Database {
                         .or_default();
                     let page_map = domain_map.entry(domain.clone()).or_default();
                     *page_map.entry(page_hint.clone()).or_insert(0) += day_duration;
+                    *domain_page_map
+                        .entry(domain.clone())
+                        .or_default()
+                        .entry(page_hint.clone())
+                        .or_insert(0) += day_duration;
                     *url_duration_map.entry(page_hint.clone()).or_insert(0) += day_duration;
+                    url_domain_map
+                        .entry(page_hint.clone())
+                        .or_insert_with(|| domain.clone());
 
                     if let Some(semantic_cat) = row
                         .semantic_category
@@ -2902,12 +3084,12 @@ impl Database {
                 .collect();
             category_usage.sort_by_key(|b| Reverse(b.duration));
 
-            let hourly_activity_distribution: Vec<HourlyActivityBucket> = hourly_ranges
-                .iter()
+            let hourly_activity_distribution: Vec<HourlyActivityBucket> = hourly_durations
+                .into_iter()
                 .enumerate()
-                .map(|(hour, ranges)| HourlyActivityBucket {
+                .map(|(hour, duration)| HourlyActivityBucket {
                     hour: hour as i32,
-                    duration: calculate_covered_duration(ranges.clone()),
+                    duration,
                 })
                 .collect();
 
@@ -2977,43 +3159,42 @@ impl Database {
             let mut url_usage_rows: Vec<(String, i64)> = url_duration_map.into_iter().collect();
             url_usage_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-            let mut domain_total_map: std::collections::HashMap<String, i64> =
-                std::collections::HashMap::new();
-            for (url, duration) in &url_usage_rows {
-                let domain = crate::categorize::browser_page_domain_label(url);
-                *domain_total_map.entry(domain).or_insert(0) += duration;
-            }
-
-            let mut domain_url_detail_map: std::collections::HashMap<String, Vec<UrlDetail>> =
-                std::collections::HashMap::new();
-            for (url, duration) in &url_usage_rows {
-                domain_url_detail_map
-                    .entry(crate::categorize::browser_page_domain_label(url))
-                    .or_default()
-                    .push(UrlDetail {
-                        url: url.clone(),
-                        duration: *duration,
-                    });
-            }
-
             url_usage_rows.truncate(10);
             let url_usage: Vec<UrlUsage> = url_usage_rows
                 .into_iter()
-                .map(|(url, duration)| UrlUsage {
-                    domain: crate::categorize::browser_page_domain_label(&url),
-                    url,
-                    duration,
+                .map(|(url, duration)| {
+                    let domain = url_domain_map.get(&url).cloned().unwrap_or_else(|| {
+                        let label = crate::categorize::browser_page_domain_label(&url);
+                        if label.is_empty() {
+                            UNRESOLVED_BROWSER_DOMAIN_LABEL.to_string()
+                        } else {
+                            label
+                        }
+                    });
+                    UrlUsage {
+                        domain,
+                        url,
+                        duration,
+                    }
                 })
                 .collect();
-            let mut domain_usage: Vec<DomainUsage> = domain_total_map
+            let mut domain_usage: Vec<DomainUsage> = domain_page_map
                 .into_iter()
-                .map(|(domain, duration)| {
+                .map(|(domain, urls)| {
+                    let mut url_details: Vec<UrlDetail> = urls
+                        .into_iter()
+                        .map(|(url, duration)| UrlDetail { url, duration })
+                        .collect();
+                    url_details.sort_by(|a, b| {
+                        b.duration.cmp(&a.duration).then_with(|| a.url.cmp(&b.url))
+                    });
+                    let duration: i64 = url_details.iter().map(|u| u.duration).sum();
                     let semantic_category = pick_semantic(&domain_semantic_map, &domain);
                     DomainUsage {
-                        domain: domain.clone(),
+                        domain,
                         duration,
                         semantic_category,
-                        urls: domain_url_detail_map.remove(&domain).unwrap_or_default(),
+                        urls: url_details,
                     }
                 })
                 .collect();
@@ -4154,28 +4335,26 @@ impl Database {
     /// 按规范化应用名读取历史活动用于规则重算；为避免大文本峰值，`ocr_text` 固定为 `None`。
     pub fn get_activities_by_normalized_app_name(&self, app_name: &str) -> Result<Vec<Activity>> {
         let conn = self.read_lock()?;
+        let matched_raw_names = Self::resolve_raw_app_names_for_normalized(&conn, app_name)?;
+        if matched_raw_names.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let target = crate::categorize::normalize_display_app_name(app_name).to_lowercase();
-        // 用 LIKE 做初步过滤，减少加载量；精确匹配仍在 Rust 侧完成；跳过 ocr_text 避免分类重算产生百 MB 峰值
-        let like_pattern = format!("%{app_name}%");
         let sql = format!(
             "SELECT {ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR}
              FROM activities
-             WHERE app_name LIKE ?1
+             WHERE app_name = ?1
              ORDER BY timestamp ASC, id ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
-
-        let activities = stmt
-            .query_map([&like_pattern], activity_from_row)?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|activity| {
-                crate::categorize::normalize_display_app_name(&activity.app_name).to_lowercase()
-                    == target
-            })
-            .collect();
-
+        let mut activities = Vec::new();
+        for raw_name in &matched_raw_names {
+            let chunk = stmt
+                .query_map([raw_name], activity_from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            activities.extend(chunk);
+        }
+        activities.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
         Ok(activities)
     }
 
@@ -4293,9 +4472,8 @@ impl Database {
         Ok(())
     }
 
-    /// FTS5 全文检索：将用户查询转为 FTS5 兼容的 OR 查询
-    /// 处理中文分词：按空格/标点拆分，每个 token 用 OR 连接
-    fn build_fts_query(query: &str) -> String {
+    /// 构造转义过的 FTS 词组。旧 WinRT 把汉字拆成单字词，仅在允许匹配 OCR 时追加对应的相邻词组。
+    fn build_fts_query(query: &str, include_legacy_ocr: bool) -> String {
         let is_punct = |c: char| -> bool {
             c.is_ascii_punctuation()
                 || "，。、？！：；（）【】《》".contains(c)
@@ -4303,12 +4481,18 @@ impl Database {
                 || c == '\u{2018}' || c == '\u{2019}' // ''
         };
 
-        let tokens: Vec<String> = query
+        let mut tokens = Vec::new();
+        for term in query
             .split_whitespace()
-            .map(|t| t.trim().trim_matches(is_punct))
-            .filter(|t| !t.is_empty() && !t.is_empty())
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect();
+            .map(|t| t.trim_matches(is_punct))
+            .filter(|t| !t.is_empty())
+        {
+            tokens.push(format!("\"{}\"", term.replace('"', "\"\"")));
+            if include_legacy_ocr && term.chars().count() > 1 && term.chars().all(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')) {
+                let spaced = term.chars().map(String::from).collect::<Vec<_>>().join(" ");
+                tokens.push(format!("ocr_text : \"{spaced}\""));
+            }
+        }
 
         if tokens.is_empty() {
             return format!("\"{}\"", query.trim().replace('"', "\"\""));
@@ -4324,6 +4508,7 @@ impl Database {
         start_ts: Option<i64>,
         end_ts: Option<i64>,
         limit: i64,
+        include_ocr: bool,
     ) -> Result<
         Vec<(
             i64,
@@ -4333,7 +4518,7 @@ impl Database {
             Option<String>,
             Option<String>,
             i64,
-            i64,
+            f64,
         )>,
     > {
         let conn = self.read_lock()?;
@@ -4341,7 +4526,7 @@ impl Database {
         let end_bound = end_ts.unwrap_or(i64::MAX);
 
         let mut stmt = conn.prepare(
-            "SELECT a.id, a.timestamp, a.app_name, a.window_title, a.ocr_text, a.browser_url, a.duration, fts.rank
+            "SELECT a.id, a.timestamp, a.app_name, a.window_title, CASE WHEN ?5 THEN a.ocr_text END, a.browser_url, a.duration, fts.rank
              FROM activities_fts fts
              JOIN activities a ON a.id = fts.rowid
              WHERE activities_fts MATCH ?1
@@ -4352,18 +4537,21 @@ impl Database {
         )?;
 
         let rows = stmt
-            .query_map(params![fts_query, start_bound, end_bound, limit], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
-                ))
-            })?
+            .query_map(
+                params![fts_query, start_bound, end_bound, limit, include_ocr],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, f64>(7)?,
+                    ))
+                },
+            )?
             .filter_map(|row| row.ok())
             .collect();
 
@@ -4377,7 +4565,7 @@ impl Database {
         date_from: Option<&str>,
         date_to: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<(i64, String, i32, String, String, i64, i64, i64)>> {
+    ) -> Result<Vec<(i64, String, i32, String, String, i64, i64, f64)>> {
         let conn = self.read_lock()?;
 
         let mut stmt = conn.prepare(
@@ -4401,7 +4589,7 @@ impl Database {
                     row.get::<_, String>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
+                    row.get::<_, f64>(7)?,
                 ))
             })?
             .filter_map(|row| row.ok())
@@ -4417,7 +4605,7 @@ impl Database {
         date_from: Option<&str>,
         date_to: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<(String, String, String, Option<String>, i64, i64)>> {
+    ) -> Result<Vec<(String, String, String, Option<String>, i64, f64)>> {
         let conn = self.read_lock()?;
 
         let mut stmt = conn.prepare(
@@ -4440,7 +4628,7 @@ impl Database {
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
+                    row.get::<_, f64>(5)?,
                 ))
             })?
             .filter_map(|row| row.ok())
@@ -4486,9 +4674,9 @@ impl Database {
         let (start_ts, end_ts) = parse_date_bounds(date_from, date_to)?;
         let report_date_from = date_from.map(|s| s.to_string());
         let report_date_to = date_to.map(|s| s.to_string());
-        let fts_query = Self::build_fts_query(trimmed_query);
+        let fts_query = Self::build_fts_query(trimmed_query, false);
         let activity_fts_query = if include_ocr {
-            fts_query.clone()
+            Self::build_fts_query(trimmed_query, true)
         } else {
             format!("{{app_name window_title browser_url}} : ({fts_query})")
         };
@@ -4496,9 +4684,13 @@ impl Database {
         let mut items = Vec::new();
 
         // === FTS5 检索活动记录 ===
-        if let Ok(fts_rows) =
-            self.search_activities_fts(&activity_fts_query, start_ts, end_ts, fetch_limit)
-        {
+        if let Ok(fts_rows) = self.search_activities_fts(
+            &activity_fts_query,
+            start_ts,
+            end_ts,
+            fetch_limit,
+            include_ocr,
+        ) {
             for (id, timestamp, app_name, window_title, ocr_text, browser_url, duration, _rank) in
                 fts_rows
             {
@@ -6576,9 +6768,9 @@ impl Database {
         let fetch_limit = (limit as i64) * 12;
         let mut items = Vec::new();
 
-        // 回退：activities
+        // 回退路径同样只在获准时读取 OCR 列。
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp, app_name, window_title, ocr_text, browser_url, duration
+            "SELECT id, timestamp, app_name, window_title, CASE WHEN ?4 THEN ocr_text END, browser_url, duration
              FROM activities
              WHERE timestamp >= ?1
                AND timestamp < ?2
@@ -6595,17 +6787,20 @@ impl Database {
             Option<String>,
             i64,
         )> = stmt
-            .query_map(params![start_bound, end_bound, fetch_limit], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })?
+            .query_map(
+                params![start_bound, end_bound, fetch_limit, include_ocr],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )?
             .filter_map(|row| row.ok())
             .collect();
 
@@ -7196,13 +7391,13 @@ mod tests {
     fn 今日统计应合并应用别名避免重复显示() {
         let db_path = temp_db_path("daily-stats-merge");
         let db = Database::new(&db_path).expect("创建测试数据库失败");
-        let now = chrono::Local::now().timestamp();
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        // 10:00–10:09 和 10:09–10:18 是两个别名，随后切换到编辑器。
+        let date = "2026-03-27".to_string();
 
         let records = vec![
             Activity {
                 id: None,
-                timestamp: now - 60,
+                timestamp: local_ts(&date, 10, 9),
                 app_name: "work-review".to_string(),
                 window_title: "主窗口".to_string(),
                 screenshot_path: "wr-a.jpg".to_string(),
@@ -7217,7 +7412,7 @@ mod tests {
             },
             Activity {
                 id: None,
-                timestamp: now - 30,
+                timestamp: local_ts(&date, 10, 18),
                 app_name: "Work Review".to_string(),
                 window_title: "设置".to_string(),
                 screenshot_path: "wr-b.jpg".to_string(),
@@ -7232,7 +7427,7 @@ mod tests {
             },
             Activity {
                 id: None,
-                timestamp: now - 10,
+                timestamp: local_ts(&date, 10, 23),
                 app_name: "Code".to_string(),
                 window_title: "main.rs".to_string(),
                 screenshot_path: "code.jpg".to_string(),
@@ -10820,6 +11015,356 @@ mod tests {
 
         db.shrink_memory_and_checkpoint()
             .expect("WAL checkpoint 与 shrink_memory 应成功");
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn fts5_search_decodes_float_rank_and_finds_historical_ocr_beyond_fallback_window() {
+        let db_path = std::env::temp_dir().join(format!(
+            "work_review_fts5_rank_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::new(&db_path).expect("创建临时数据库失败");
+        let base_ts = chrono::Local
+            .with_ymd_and_hms(2026, 8, 10, 9, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+
+        let target_id = db
+            .insert_activity(&Activity {
+                id: None,
+                timestamp: base_ts,
+                app_name: "Code".to_string(),
+                window_title: "Cargo.toml".to_string(),
+                screenshot_path: String::new(),
+                ocr_text: Some("quantum_fts_needle_alpha telemetry".to_string()),
+                category: "development".to_string(),
+                duration: 60,
+                browser_url: None,
+                executable_path: None,
+                semantic_category: None,
+                semantic_confidence: None,
+                screenshot_url: None,
+            })
+            .expect("插入目标记录失败");
+
+        // 插入超过 fallback 窗口（limit=2 -> 24 条）的新记录，确保必须由 FTS5 命中而非 fallback 扫描
+        for i in 1..=40 {
+            db.insert_activity(&Activity {
+                id: None,
+                timestamp: base_ts + i * 60,
+                app_name: "Code".to_string(),
+                window_title: format!("file_{i}.rs"),
+                screenshot_path: String::new(),
+                ocr_text: Some(format!("ordinary filler line {i}")),
+                category: "development".to_string(),
+                duration: 30,
+                browser_url: None,
+                executable_path: None,
+                semantic_category: None,
+                semantic_confidence: None,
+                screenshot_url: None,
+            })
+            .expect("插入填充记录失败");
+        }
+
+        let results = db
+            .search_memory("quantum_fts_needle_alpha", None, None, 2)
+            .expect("FTS5 搜索失败");
+        assert!(
+            results.iter().any(|item| item.source_id == Some(target_id)),
+            "FTS5 应直接命中超出 fallback 窗口的历史 OCR 记录: {results:?}"
+        );
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn append_activity_ocr_preserves_prior_lines_and_ignores_empty_updates() {
+        let db_path = std::env::temp_dir().join(format!(
+            "work_review_append_ocr_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::new(&db_path).expect("创建临时数据库失败");
+        let ts = chrono::Local
+            .with_ymd_and_hms(2026, 8, 10, 10, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let id = db
+            .insert_activity(&Activity {
+                id: None,
+                timestamp: ts,
+                app_name: "Code".to_string(),
+                window_title: "main.rs".to_string(),
+                screenshot_path: String::new(),
+                ocr_text: Some("第一段内容\n公共标题".to_string()),
+                category: "development".to_string(),
+                duration: 60,
+                browser_url: None,
+                executable_path: None,
+                semantic_category: None,
+                semantic_confidence: None,
+                screenshot_url: None,
+            })
+            .unwrap();
+
+        db.append_activity_ocr(id, "   \n  ", &[]).unwrap();
+        assert_eq!(
+            db.get_activity_by_id(id)
+                .unwrap()
+                .unwrap()
+                .ocr_text
+                .as_deref(),
+            Some("第一段内容\n公共标题")
+        );
+
+        db.append_activity_ocr(id, "公共标题\n第二段内容", &[])
+            .unwrap();
+        assert_eq!(
+            db.get_activity_by_id(id)
+                .unwrap()
+                .unwrap()
+                .ocr_text
+                .as_deref(),
+            Some("第一段内容\n公共标题\n第二段内容")
+        );
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn domain_usage_keeps_unresolved_domain_label_and_normalized_app_lookup_matches_aliases() {
+        let db_path = std::env::temp_dir().join(format!(
+            "work_review_domain_alias_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::new(&db_path).expect("创建临时数据库失败");
+        let ts = chrono::Local
+            .with_ymd_and_hms(2026, 8, 10, 11, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+
+        db.insert_activity(&Activity {
+            id: None,
+            timestamp: ts,
+            app_name: "Google Chrome".to_string(),
+            window_title: "New Tab".to_string(),
+            screenshot_path: String::new(),
+            ocr_text: None,
+            category: "browser".to_string(),
+            duration: 120,
+            browser_url: None,
+            executable_path: None,
+            semantic_category: None,
+            semantic_confidence: None,
+            screenshot_url: None,
+        })
+        .unwrap();
+        db.insert_activity(&Activity {
+            id: None,
+            timestamp: ts + 60,
+            app_name: "Code".to_string(),
+            window_title: "lib.rs".to_string(),
+            screenshot_path: String::new(),
+            ocr_text: None,
+            category: "development".to_string(),
+            duration: 90,
+            browser_url: None,
+            executable_path: None,
+            semantic_category: None,
+            semantic_confidence: None,
+            screenshot_url: None,
+        })
+        .unwrap();
+
+        let stats = db
+            .get_daily_stats_with_projects_filtered("2026-08-10", &[], &[], &[], &[], None)
+            .unwrap();
+        // 10:58–11:00 的最后 30 秒归于 10:59:30–11:01 的编辑器活动。
+        assert_eq!(stats.total_duration, 180);
+        assert!(
+            stats
+                .domain_usage
+                .iter()
+                .any(|d| d.domain == super::UNRESOLVED_BROWSER_DOMAIN_LABEL && d.duration == 90),
+            "未识别浏览器页面在 domain_usage 中应使用与 browser_usage 一致的未识别页面标签: {:?}",
+            stats.domain_usage
+        );
+
+        let matched = db.get_activities_by_normalized_app_name("VS Code").unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].app_name, "Code");
+
+        let (deleted, _) = db.delete_activities_by_app("VS Code", None).unwrap();
+        assert_eq!(deleted, 1);
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn overlapping_daily_stats_align_with_hourly_breakdown_screenshots_midnight_and_legacy_cjk_ocr()
+    {
+        let db_path = temp_db_path("overlap-stats-midnight-legacy-ocr");
+        let db = Database::new(&db_path).expect("创建临时数据库失败");
+        let today = chrono::Local::now().date_naive();
+        let tomorrow = today.succ_opt().unwrap();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let tomorrow_str = tomorrow.format("%Y-%m-%d").to_string();
+        let t = local_ts(&today_str, 10, 40);
+        let midnight = local_ts(&tomorrow_str, 0, 0);
+        let url = "https://example.invalid/local-fixture";
+
+        let base = Activity {
+            id: None,
+            timestamp: t,
+            app_name: "Chrome".to_string(),
+            window_title: "Fixture A".to_string(),
+            screenshot_path: "a.png".to_string(),
+            ocr_text: Some("项 目 进 度 报 告".to_string()),
+            category: "browser".to_string(),
+            duration: 2400,
+            browser_url: Some(url.to_string()),
+            executable_path: None,
+            semantic_category: None,
+            semantic_confidence: None,
+            screenshot_url: None,
+        };
+        let chrome_id = db.insert_activity(&base).unwrap();
+        let edge_id = db
+            .insert_activity(&Activity {
+                timestamp: t + 900,
+                app_name: "Edge".to_string(),
+                window_title: "Fixture B".to_string(),
+                duration: 2100,
+                ocr_text: None,
+                ..base.clone()
+            })
+            .unwrap();
+        let point = Activity {
+            timestamp: t + 1200,
+            app_name: "Editor".to_string(),
+            window_title: "Neutral".to_string(),
+            duration: 0,
+            ocr_text: None,
+            browser_url: None,
+            ..base.clone()
+        };
+        db.insert_activity(&point).unwrap();
+
+        let day = db
+            .get_daily_stats_with_work_time(&today_str, 9, 18, 0, 0)
+            .unwrap();
+        let hourly_app_sum: i64 = db
+            .get_hourly_app_breakdown(&today_str)
+            .unwrap()
+            .iter()
+            .map(|h| h.total_duration)
+            .sum();
+        let hourly_bars_sum: i64 = day
+            .hourly_activity_distribution
+            .iter()
+            .map(|h| h.duration)
+            .sum();
+        assert_eq!(
+            (
+                day.total_duration,
+                day.work_time_duration,
+                hourly_app_sum,
+                hourly_bars_sum,
+                day.screenshot_count
+            ),
+            (3300, 3300, 3300, 3300, 3)
+        );
+        assert_eq!(
+            day.app_usage
+                .iter()
+                .map(|x| (x.app_name.as_str(), x.duration))
+                .collect::<Vec<_>>(),
+            vec![("Microsoft Edge", 2100), ("Google Chrome", 1200)]
+        );
+
+        // 跨浏览器同 URL 必须按应用名独立回补，不能串到另一个浏览器
+        assert_eq!(
+            db.get_latest_activity_by_app_url("Chrome", url)
+                .unwrap()
+                .unwrap()
+                .id,
+            Some(chrome_id)
+        );
+        assert_eq!(
+            db.get_latest_activity_by_app_url("Edge", url)
+                .unwrap()
+                .unwrap()
+                .id,
+            Some(edge_id)
+        );
+
+        // 超出 fallback 窗口后，历史 WinRT 字间空格 OCR 仍能被连写中文命中，关闭 include_ocr 时隐藏
+        for i in 1..=45 {
+            db.insert_activity(&Activity {
+                timestamp: t + 1300 + i,
+                screenshot_path: String::new(),
+                ..point.clone()
+            })
+            .unwrap();
+        }
+        let found = |q: &str, allow_ocr: bool| {
+            db.search_memory_with_options(q, None, None, 2, allow_ocr)
+                .unwrap()
+                .iter()
+                .any(|h| h.source_type == "activity" && h.source_id == Some(chrome_id))
+        };
+        assert!(found("项目进度报告", true));
+        assert!(!found("项目进度报告", false));
+
+        // 午夜结束（duration=60）与午夜零时长截图均归次日计数，60 秒归前一日时长
+        db.insert_activity(&Activity {
+            timestamp: midnight,
+            duration: 60,
+            ..point.clone()
+        })
+        .unwrap();
+        db.insert_activity(&Activity {
+            timestamp: midnight,
+            duration: 0,
+            ..point.clone()
+        })
+        .unwrap();
+        let prev = db
+            .get_daily_stats_with_work_time(&today_str, 9, 18, 0, 0)
+            .unwrap();
+        let next = db
+            .get_daily_stats_with_work_time(&tomorrow_str, 9, 18, 0, 0)
+            .unwrap();
+        assert_eq!(
+            (
+                prev.total_duration,
+                prev.screenshot_count,
+                next.total_duration,
+                next.screenshot_count
+            ),
+            (3360, 3, 0, 2)
+        );
+
+        // 同时间戳冲突由后插入的大 ID 胜出
+        for app in ["Earlier ID", "Later ID"] {
+            db.insert_activity(&Activity {
+                timestamp: midnight + 10 * 3600,
+                duration: 300,
+                app_name: app.to_string(),
+                ..point.clone()
+            })
+            .unwrap();
+        }
+        let tied = db
+            .get_daily_stats_with_work_time(&tomorrow_str, 9, 18, 0, 0)
+            .unwrap();
+        assert_eq!(tied.total_duration, 300);
+        assert_eq!(tied.app_usage[0].app_name, "Later ID");
+
         let _ = std::fs::remove_file(db_path);
     }
 }

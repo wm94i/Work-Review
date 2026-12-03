@@ -13,6 +13,7 @@ pub async fn pause_recording(
 ) -> Result<(), AppError> {
     let mut state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
     state.is_paused = true;
+    state.pause_until = None;
     log::info!("暂停录制");
     drop(state);
     crate::emit_recording_state_changed(&app);
@@ -28,6 +29,7 @@ pub async fn resume_recording(
     let mut state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
     state.is_recording = true;
     state.is_paused = false;
+    state.pause_until = None;
     log::info!("恢复录制");
     drop(state);
     crate::emit_recording_state_changed(&app);
