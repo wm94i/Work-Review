@@ -758,7 +758,11 @@
       && detail !== null
       && 'autosaved' in detail
       && detail.autosaved === true;
-    if (!autosaved) {
+    if (autosaved) {
+      if (config && !dirty) {
+        cache.setConfig({ ...config });
+      }
+    } else {
       dirty = true;
     }
   }
@@ -877,7 +881,7 @@
         on:click={saveConfig}
         disabled={loading || saving || restoringBackup}
         title={`${t('settings.save')} (${saveShortcutLabel})`}
-        class="settings-action-primary px-4 rounded-xl"
+        class="settings-action-primary px-4 rounded-[var(--radius-md)]"
       >
         {#if saving}
           <div class="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent"></div>

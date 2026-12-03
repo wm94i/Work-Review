@@ -910,9 +910,11 @@ pub(crate) fn get_focus_metrics_inner(
         date_from.as_deref(),
         date_to.as_deref(),
     )?;
-    let raw_activities =
-        ctx.database
-            .get_activities_in_range(Some(&start_date), Some(&end_date), 10_000)?;
+    let raw_activities = ctx.database.get_activities_in_range_without_ocr(
+        Some(&start_date),
+        Some(&end_date),
+        10_000,
+    )?;
     let activities = super::shared::filter_activities_by_privacy(
         raw_activities,
         &ctx.ignored_apps,
@@ -1218,7 +1220,7 @@ pub(crate) fn get_hourly_summaries_inner(
 
     if stale_hours.len() > 1 {
         // 需要补齐多个小时时用 1 次整日查询替代多次独立 SQL
-        if let Ok(mut all_buckets) = database.get_all_hourly_activities_for_date(date) {
+        if let Ok(mut all_buckets) = database.get_all_hourly_activities_for_date_without_ocr(date) {
             for hour in stale_hours {
                 if let Some(slot) = all_buckets.get_mut(hour as usize) {
                     let activities = std::mem::take(slot);

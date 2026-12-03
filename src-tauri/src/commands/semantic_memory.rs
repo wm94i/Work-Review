@@ -1045,13 +1045,9 @@ async fn index_semantic_memory_unlocked(
         }
 
         // 步骤 2：沿 id 游标增量追加新活动（不覆盖已有日期的已嵌入向量）。
+        // 仅查询批边界 max_id，避免拉取两份 1500 条含 OCR 活动并横跨后续 embedding await 滞留内存。
         let cursor = database.semantic_memory_stats()?.last_indexed_activity_id;
-        let initial_activities = database.get_activities_after_id(cursor, INDEX_ACTIVITY_BATCH)?;
-        let max_id = initial_activities
-            .iter()
-            .filter_map(|activity| activity.id)
-            .max()
-            .unwrap_or(cursor);
+        let max_id = database.get_activities_after_id_max_id(cursor, INDEX_ACTIVITY_BATCH)?;
 
         // 入库前重新读取活动并应用当前隐私过滤；持有 AppState 锁期间，配置保存和
         // 删除活动无法穿过该校验，数据库条件写入再校验 build_id、指纹和来源活动。

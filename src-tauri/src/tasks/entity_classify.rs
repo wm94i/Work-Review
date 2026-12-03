@@ -2,7 +2,25 @@
 
 use crate::AppState;
 use once_cell::sync::OnceCell;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// 进程内实体分类缓存容量上限，防止长期运行后无界增长。
+const MAX_ENTITY_CATEGORY_CACHE_ENTRIES: usize = 4096;
+
+static ENTITY_CLASSIFY_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn entity_classify_http_client() -> Option<&'static reqwest::Client> {
+    if let Some(client) = ENTITY_CLASSIFY_HTTP_CLIENT.get() {
+        return Some(client);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    Some(ENTITY_CLASSIFY_HTTP_CLIENT.get_or_init(|| built))
+}
+
 /// AI 实体分类缓存的进程内查询表（entity_key → (基础分类, 语义分类)）。
 /// 启动时从数据库载入,entity_classify_task 学习到新实体后同步更新,
 /// 采集循环里的 resolve_activity_classification 只读查询。
@@ -11,6 +29,23 @@ pub(crate) fn entity_category_cache(
     static CACHE: OnceCell<std::sync::RwLock<std::collections::HashMap<String, (String, String)>>> =
         OnceCell::new();
     CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn insert_entity_category_cache_bounded(
+    map: &mut std::collections::HashMap<String, (String, String)>,
+    key: String,
+    base: String,
+    semantic: String,
+) {
+    if map.len() >= MAX_ENTITY_CATEGORY_CACHE_ENTRIES && !map.contains_key(&key) {
+        // 达到上限时移除四分之一条目（HashMap 迭代顺序，数据库仍为真值源），保证缓存有界且避免整表清空抖动。
+        let drop_count = MAX_ENTITY_CATEGORY_CACHE_ENTRIES / 4;
+        let victims: Vec<String> = map.keys().take(drop_count).cloned().collect();
+        for victim in victims {
+            map.remove(&victim);
+        }
+    }
+    map.insert(key, (base, semantic));
 }
 
 fn build_entity_classify_request_body(
@@ -61,11 +96,7 @@ pub(crate) async fn classify_entities_with_model(
     } else {
         format!("{endpoint}/chat/completions")
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .ok()?;
+    let client = entity_classify_http_client()?;
     let body = build_entity_classify_request_body(model, &prompt);
     let mut request = client.post(&url).json(&body);
     if let Some(key) = model.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
@@ -302,7 +333,12 @@ pub(crate) async fn entity_classify_task(state: Arc<Mutex<AppState>>) {
                 continue;
             }
             if let Ok(mut map) = entity_category_cache().write() {
-                map.insert(key.clone(), (base.clone(), semantic.clone()));
+                insert_entity_category_cache_bounded(
+                    &mut map,
+                    key.clone(),
+                    base.clone(),
+                    semantic.clone(),
+                );
             }
 
             // 回溯修正近 14 天历史记录,让统计"自己变准"
@@ -324,9 +360,13 @@ pub(crate) async fn entity_classify_task(state: Arc<Mutex<AppState>>) {
                     })
                     .map(|(id, _)| *id)
                     .collect();
-                database
-                    .reclassify_activities_by_ids(&ids, &base, &semantic)
-                    .unwrap_or(0)
+                let mut total_updated = 0usize;
+                for chunk in ids.chunks(500) {
+                    total_updated += database
+                        .reclassify_activities_by_ids(chunk, &base, &semantic)
+                        .unwrap_or(0);
+                }
+                total_updated
             } else {
                 0
             };
@@ -361,5 +401,26 @@ mod tests {
         let compat = build_entity_classify_request_body(&cfg, "classify");
         assert_eq!(compat["temperature"], 0);
         assert!(compat.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn 实体分类内存缓存应受最大条目数硬上限约束() {
+        use super::{insert_entity_category_cache_bounded, MAX_ENTITY_CATEGORY_CACHE_ENTRIES};
+        use std::collections::HashMap;
+
+        let mut cache = HashMap::new();
+        for i in 0..(MAX_ENTITY_CATEGORY_CACHE_ENTRIES + 50) {
+            insert_entity_category_cache_bounded(
+                &mut cache,
+                format!("domain:example-{i}.com"),
+                "browser".to_string(),
+                "reading".to_string(),
+            );
+        }
+        assert!(cache.len() <= MAX_ENTITY_CATEGORY_CACHE_ENTRIES);
+        assert!(cache.contains_key(&format!(
+            "domain:example-{}.com",
+            MAX_ENTITY_CATEGORY_CACHE_ENTRIES + 49
+        )));
     }
 }

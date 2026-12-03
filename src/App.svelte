@@ -425,7 +425,10 @@
     }
   }
 
+  let mainWindowVisible = true;
+
   function syncMainWindowVisibility(visible: boolean): void {
+    mainWindowVisible = visible !== false;
     document.body.classList.toggle('app-window-hidden', visible === false);
   }
 
@@ -554,8 +557,11 @@
       mediaQuery.addEventListener('change', handleSystemThemeChange);
       pendingCleanup.push(() => mediaQuery.removeEventListener('change', handleSystemThemeChange));
 
+      let lastSyncedConfigVersion = -1;
       const unsubscribeCache = cache.subscribe((state) => {
-        if (!isRuntimeConfig(state.config)) return;
+        const currentConfigVersion = cache.getConfigVersion();
+        if (!isRuntimeConfig(state.config) || currentConfigVersion === lastSyncedConfigVersion) return;
+        lastSyncedConfigVersion = currentConfigVersion;
         runtimeConfig = state.config;
 
         if (state.config.theme && state.config.theme !== theme) {
@@ -689,6 +695,13 @@
         isTimelineActivity,
         (payload) => {
           devLog('截屏完成:', payload);
+
+          // 窗口隐藏（后台静默驻留托盘）时仅失效缓存，避免持续累积今日活动对象和图标缓存
+          if (!mainWindowVisible || document.hidden) {
+            cache.invalidate('overview');
+            cache.invalidate('timeline', getLocalDate());
+            return;
+          }
 
           // 1. 增量更新时间线缓存
           cache.addActivity(payload);

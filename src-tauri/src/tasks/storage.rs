@@ -316,7 +316,15 @@ pub(crate) async fn storage_cleanup_task(state: Arc<Mutex<AppState>>) {
         if allowed {
             // 用独立实例在阻塞线程执行,避免清理期间占用 AppState 锁阻塞采集循环
             let manager = StorageManager::new(&data_dir, storage_config);
-            match tokio::task::spawn_blocking(move || manager.cleanup(&database)).await {
+            match tokio::task::spawn_blocking(move || {
+                let res = manager.cleanup(&database);
+                if let Err(err) = database.shrink_memory_and_checkpoint() {
+                    log::debug!("存储清理后 SQLite 内存收缩/WAL checkpoint 未完成: {err}");
+                }
+                res
+            })
+            .await
+            {
                 Ok(Ok(_)) => log::debug!("周期存储清理完成"),
                 Ok(Err(e)) => log::warn!("周期存储清理失败: {e}"),
                 Err(e) => log::warn!("周期存储清理任务异常: {e}"),

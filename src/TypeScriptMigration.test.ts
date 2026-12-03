@@ -575,7 +575,7 @@ test('第十一批图标缓存公共类型与函数应由独立结构契约约�
 
   for (const valueContract of [
     'AppIconStoreValueContract',
-    'GetIconCacheKeyContract',
+    'GetCachedAppIconContract',
     'LoadAppIconContract',
     'PreloadAppIconsContract',
   ]) {

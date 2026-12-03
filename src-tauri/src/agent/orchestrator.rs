@@ -440,9 +440,9 @@ pub fn fast_answer(
         date_to = Some(today);
     }
 
-    // 策略：先按时间范围加载活动，再按分类聚合
+    // 策略：先按时间范围加载轻量活动（不读取 OCR），再按分类聚合
     let activities = database
-        .get_activities_in_range(date_from.as_deref(), date_to.as_deref(), 10000)
+        .get_activities_in_range_without_ocr(date_from.as_deref(), date_to.as_deref(), 10000)
         .map_err(|e| AppError::Analysis(format!("查询失败: {e}")))?;
     // 应用隐私过滤：fast_answer 结果会直接展示给用户，不应出现被"忽略应用"/
     // "排除域名"的窗口标题（与其它统计命令保持一致）。

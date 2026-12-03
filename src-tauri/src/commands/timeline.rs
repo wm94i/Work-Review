@@ -20,7 +20,8 @@ pub(crate) fn get_timeline_inner(
         let (ignored_apps, excluded_domains) = collect_privacy_filters(&guard);
         (guard.database.clone(), ignored_apps, excluded_domains)
     };
-    let activities = database.get_timeline(&date, limit, offset)?;
+    let clamped_limit = limit.map(|l| l.clamp(1, 50_000));
+    let activities = database.get_timeline(&date, clamped_limit, offset)?;
     let filtered = filter_activities_by_privacy(activities, &ignored_apps, &excluded_domains);
 
     if !ignored_apps.is_empty() || !excluded_domains.is_empty() {
@@ -108,17 +109,56 @@ pub(crate) fn export_timeline_json_inner(
         )
     };
 
-    let payload = serde_json::json!({
-        "version": 1,
-        "date": date,
-        "exported_at": chrono::Local::now().to_rfc3339(),
-        "include_ocr": include_ocr,
-        "count": activities.len(),
-        "activities": activities,
-    });
-    let serialized = serde_json::to_string_pretty(&payload)
-        .map_err(|e| AppError::Unknown(format!("序列化时间线失败: {e}")))?;
-    std::fs::write(&target_path_buf, serialized)?;
+    #[derive(serde::Serialize)]
+    struct ExportTimelinePayload<'a> {
+        version: u8,
+        date: &'a str,
+        exported_at: String,
+        include_ocr: bool,
+        count: usize,
+        activities: &'a [Activity],
+    }
+
+    let payload = ExportTimelinePayload {
+        version: 1,
+        date: &date,
+        exported_at: chrono::Local::now().to_rfc3339(),
+        include_ocr,
+        count: activities.len(),
+        activities: &activities,
+    };
+    // 流式写入同目录临时文件后原子替换目标路径，既避免整份 JSON 字符串驻留内存，
+    // 又保证序列化或写盘中途失败时不会在目标路径留下半截损坏文件。
+    let unique_suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_name = format!(
+        ".{}.export-{}-{}.tmp",
+        target_path_buf
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("timeline"),
+        std::process::id(),
+        unique_suffix
+    );
+    let temp_path = target_path_buf.with_file_name(temp_name);
+    let write_res = (|| -> Result<(), AppError> {
+        let file = std::fs::File::create(&temp_path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &payload)
+            .map_err(|e| AppError::Unknown(format!("序列化时间线失败: {e}")))?;
+        std::io::Write::flush(&mut writer)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp_path, &target_path_buf) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
     Ok(super::config::path_for_display(&target_path_buf))
 }
 
@@ -129,12 +169,13 @@ pub async fn export_timeline_json(
     include_ocr: Option<bool>,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<String, AppError> {
-    export_timeline_json_inner(
-        date,
-        target_path,
-        include_ocr.unwrap_or(false),
-        state.inner(),
-    )
+    let state_arc = state.inner().clone();
+    let include_ocr = include_ocr.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        export_timeline_json_inner(date, target_path, include_ocr, &state_arc)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("时间线导出任务异常: {e}")))?
 }
 
 /// 获取截图缩略图（释放全局锁并在阻塞线程池执行，命中磁盘 400px 缩略图缓存时免重解码）

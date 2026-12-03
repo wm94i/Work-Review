@@ -86,40 +86,48 @@ pub(crate) fn upsert_app_category_rule(config: &mut AppConfig, app_name: &str, c
     });
 }
 
+pub(crate) fn reclassify_app_history_with_db(
+    database: &work_review_core::database::Database,
+    custom_categories: &[work_review_core::config::CustomCategory],
+    app_name: &str,
+    category: &str,
+) -> Result<usize, AppError> {
+    let custom_keys: Vec<String> = custom_categories.iter().map(|c| c.key.clone()).collect();
+    let target_category =
+        work_review_core::config::normalize_category_key_private(category, &custom_keys);
+    let activities = database.get_activities_by_normalized_app_name(app_name)?;
+    let updates: Vec<(i64, String, Option<String>, Option<i32>)> = activities
+        .iter()
+        .map(|activity| {
+            let classification =
+                work_review_core::activity_classifier::classify_activity_with_base_category(
+                    &activity.app_name,
+                    &activity.window_title,
+                    activity.browser_url.as_deref(),
+                    &target_category,
+                );
+            (
+                activity.id.expect("活动记录应包含主键"),
+                classification.base_category,
+                Some(classification.semantic_category),
+                Some(i32::from(classification.confidence)),
+            )
+        })
+        .collect();
+    database.batch_update_activity_classifications(&updates)
+}
+
 pub(crate) fn reclassify_app_history_in_state(
     state: &AppState,
     app_name: &str,
     category: &str,
 ) -> Result<usize, AppError> {
-    let custom_keys: Vec<String> = state
-        .config
-        .custom_categories
-        .iter()
-        .map(|c| c.key.clone())
-        .collect();
-    let target_category =
-        work_review_core::config::normalize_category_key_private(category, &custom_keys);
-    let activities = state
-        .database
-        .get_activities_by_normalized_app_name(app_name)?;
-
-    for activity in &activities {
-        let classification =
-            work_review_core::activity_classifier::classify_activity_with_base_category(
-                &activity.app_name,
-                &activity.window_title,
-                activity.browser_url.as_deref(),
-                &target_category,
-            );
-        state.database.update_activity_classification(
-            activity.id.expect("活动记录应包含主键"),
-            &classification.base_category,
-            Some(&classification.semantic_category),
-            Some(i32::from(classification.confidence)),
-        )?;
-    }
-
-    Ok(activities.len())
+    reclassify_app_history_with_db(
+        &state.database,
+        &state.config.custom_categories,
+        app_name,
+        category,
+    )
 }
 
 fn upsert_domain_semantic_rule(config: &mut AppConfig, domain: &str, semantic_category: &str) {
@@ -144,28 +152,30 @@ fn upsert_domain_semantic_rule(config: &mut AppConfig, domain: &str, semantic_ca
     });
 }
 
-fn reclassify_domain_history_in_state(
-    state: &AppState,
+fn reclassify_domain_history_with_db(
+    database: &work_review_core::database::Database,
     domain: &str,
     semantic_category: &str,
 ) -> Result<usize, AppError> {
-    let activities = state.database.get_activities_by_domain(domain)?;
+    let activities = database.get_activities_by_domain(domain)?;
     let semantic_category = semantic_category.trim();
-
-    for activity in &activities {
-        let next_base_category = work_review_core::categorize::semantic_category_to_base_category(
-            semantic_category,
-            &activity.category,
-        );
-        state.database.update_activity_classification(
-            activity.id.expect("活动记录应包含主键"),
-            &next_base_category,
-            Some(semantic_category),
-            Some(100),
-        )?;
-    }
-
-    Ok(activities.len())
+    let updates: Vec<(i64, String, Option<String>, Option<i32>)> = activities
+        .iter()
+        .map(|activity| {
+            let next_base_category =
+                work_review_core::categorize::semantic_category_to_base_category(
+                    semantic_category,
+                    &activity.category,
+                );
+            (
+                activity.id.expect("活动记录应包含主键"),
+                next_base_category,
+                Some(semantic_category.to_string()),
+                Some(100),
+            )
+        })
+        .collect();
+    database.batch_update_activity_classifications(&updates)
 }
 
 #[tauri::command]
@@ -176,16 +186,17 @@ pub async fn set_app_category_rule(
     app: AppHandle,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<usize, AppError> {
-    let trimmed_app_name = app_name.trim();
+    let trimmed_app_name = app_name.trim().to_string();
     if trimmed_app_name.is_empty() {
         return Err(AppError::Unknown("应用名称不能为空".to_string()));
     }
 
-    let next_config = {
+    let (next_config, database, custom_categories) = {
         let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
         let mut next_config = state.config.clone();
-        upsert_app_category_rule(&mut next_config, trimmed_app_name, &category);
-        next_config
+        upsert_app_category_rule(&mut next_config, &trimmed_app_name, &category);
+        let custom_categories = next_config.custom_categories.clone();
+        (next_config, state.database.clone(), custom_categories)
     };
 
     persist_app_config(next_config, app, state.inner())?;
@@ -194,8 +205,11 @@ pub async fn set_app_category_rule(
         return Ok(0);
     }
 
-    let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    reclassify_app_history_in_state(&state, trimmed_app_name, &category)
+    tokio::task::spawn_blocking(move || {
+        reclassify_app_history_with_db(&database, &custom_categories, &trimmed_app_name, &category)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("历史分类重算任务异常: {e}")))?
 }
 
 /// 分类信息（前端展示用）
@@ -510,7 +524,7 @@ pub async fn set_domain_semantic_rule(
         return Err(AppError::Unknown("语义分类不能为空".to_string()));
     }
 
-    let next_config = {
+    let (next_config, database) = {
         let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
         let mut next_config = state.config.clone();
         upsert_domain_semantic_rule(
@@ -518,7 +532,7 @@ pub async fn set_domain_semantic_rule(
             &normalized_domain,
             trimmed_semantic_category,
         );
-        next_config
+        (next_config, state.database.clone())
     };
 
     persist_app_config(next_config, app, state.inner())?;
@@ -527,6 +541,10 @@ pub async fn set_domain_semantic_rule(
         return Ok(0);
     }
 
-    let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    reclassify_domain_history_in_state(&state, &normalized_domain, trimmed_semantic_category)
+    let semantic_owned = trimmed_semantic_category.to_string();
+    tokio::task::spawn_blocking(move || {
+        reclassify_domain_history_with_db(&database, &normalized_domain, &semantic_owned)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("域名历史分类重算任务异常: {e}")))?
 }

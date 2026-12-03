@@ -312,8 +312,8 @@
       <div class="flex flex-wrap items-center gap-1 border-b border-slate-200/80 px-3 py-2 dark:border-[#30363d]">
         <button
           type="button"
-          class="rounded-lg px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'runs'
-            ? 'bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300'
+          class="rounded-[var(--radius-md)] px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'runs'
+            ? 'bg-[var(--ui-accent-soft)] text-[var(--ui-accent)]'
             : 'text-slate-500 hover:bg-slate-100 dark:text-[#8b949e] dark:hover:bg-[#21262d]'}"
           on:click={() => {
             activeTab = 'runs';
@@ -324,8 +324,8 @@
         </button>
         <button
           type="button"
-          class="rounded-lg px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'skills'
-            ? 'bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300'
+          class="rounded-[var(--radius-md)] px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'skills'
+            ? 'bg-[var(--ui-accent-soft)] text-[var(--ui-accent)]'
             : 'text-slate-500 hover:bg-slate-100 dark:text-[#8b949e] dark:hover:bg-[#21262d]'}"
           on:click={() => {
             activeTab = 'skills';
@@ -334,13 +334,13 @@
         >
           {t('ask.harness.tabSkills')}
           {#if skills.length > 0}
-            <span class="ms-1 rounded-full bg-indigo-500/15 px-1.5 py-0.5 text-[10px]">{skills.length}</span>
+            <span class="ms-1 rounded-full bg-[var(--ui-accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--ui-accent)]">{skills.length}</span>
           {/if}
         </button>
         <button
           type="button"
-          class="rounded-lg px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'routines'
-            ? 'bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300'
+          class="rounded-[var(--radius-md)] px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'routines'
+            ? 'bg-[var(--ui-accent-soft)] text-[var(--ui-accent)]'
             : 'text-slate-500 hover:bg-slate-100 dark:text-[#8b949e] dark:hover:bg-[#21262d]'}"
           on:click={() => {
             activeTab = 'routines';
@@ -350,8 +350,8 @@
         </button>
         <button
           type="button"
-          class="rounded-lg px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'mcp'
-            ? 'bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300'
+          class="rounded-[var(--radius-md)] px-2.5 py-1.5 text-xs font-medium transition {activeTab === 'mcp'
+            ? 'bg-[var(--ui-accent-soft)] text-[var(--ui-accent)]'
             : 'text-slate-500 hover:bg-slate-100 dark:text-[#8b949e] dark:hover:bg-[#21262d]'}"
           on:click={() => {
             activeTab = 'mcp';
@@ -379,7 +379,7 @@
                 ← {t('ask.harness.backToRuns')}
               </button>
 
-              <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-[#30363d] dark:bg-[#161b22]">
+              <div class="rounded-[var(--radius-md)] border border-slate-200/80 bg-slate-50/70 p-3 dark:border-[#30363d] dark:bg-[#161b22]">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="rounded-full px-2 py-0.5 text-[11px] font-medium {statusBadgeClass(selectedTrace.run.status)}">
                     {t(runStatusI18nKey(selectedTrace.run.status))}
@@ -509,7 +509,7 @@
                 {#each runs as run (run.id)}
                   <button
                     type="button"
-                    class="w-full rounded-xl border border-slate-200/80 bg-white/70 p-3 text-start transition hover:border-indigo-400/60 hover:bg-indigo-50/30 dark:border-[#30363d] dark:bg-[#161b22]/80 dark:hover:border-indigo-500/50"
+                    class="w-full rounded-[var(--radius-md)] border border-slate-200/80 bg-white/70 p-3 text-start transition hover:border-[var(--surface-border-emphasis)] hover:bg-[var(--ui-accent-soft)] dark:border-[#30363d] dark:bg-[#161b22]/80"
                     on:click={() => openRunTrace(run.id)}
                   >
                     <div class="flex items-center justify-between gap-2">
@@ -536,7 +536,7 @@
             {/if}
           {/if}
         {:else if activeTab === 'skills'}
-          <p class="mb-3 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px] leading-relaxed text-slate-500 dark:border-[#30363d] dark:bg-[#161b22] dark:text-[#8b949e]">
+          <p class="mb-3 rounded-[var(--radius-md)] border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px] leading-relaxed text-slate-500 dark:border-[#30363d] dark:bg-[#161b22] dark:text-[#8b949e]">
             {t('ask.harness.skillsHint')}
           </p>
 
@@ -653,7 +653,7 @@
             {:else}
               <div class="space-y-2">
                 {#each skills as skill (skill.name)}
-                  <div class="rounded-xl border border-slate-200/80 bg-white/70 p-3 dark:border-[#30363d] dark:bg-[#161b22]/80">
+                  <div class="rounded-[var(--radius-md)] border border-slate-200/80 bg-white/70 p-3 dark:border-[#30363d] dark:bg-[#161b22]/80">
                     <div class="flex items-start justify-between gap-2">
                       <div class="min-w-0">
                         <h4 class="truncate font-mono text-xs font-semibold text-slate-800 dark:text-[#e6edf3]">

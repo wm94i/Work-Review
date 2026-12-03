@@ -54,8 +54,8 @@ const MAX_PERSISTED_ICON_CACHE = 36;
 const MAX_PERSISTED_ICON_CACHE_CHARS = 1_500_000;
 const MAX_CONCURRENT_ICON_REQUESTS = 3;
 const FAILED_ICON_RETRY_MS = 30 * 1_000;
-// v4 对应后端 256px 高 DPI 图标，旧低分辨率缓存不能继续复用。
-const STORAGE_KEY = 'work-review-app-icon-cache-v4';
+// 图标提取规则变化后重新请求原生图标。
+const STORAGE_KEY = 'work-review-app-icon-cache-v5';
 
 const iconCache: AppIconCacheState = {};
 const pendingRequests: Partial<Record<string, true>> = {};
@@ -89,9 +89,49 @@ function normalizeIconRequest(entry: AppIconRequest): NormalizedAppIconRequest {
   };
 }
 
-export function getIconCacheKey(entry: AppIconRequest): string {
-  const { appName, executablePath } = normalizeIconRequest(entry);
+function getIconCacheKey(appName: string, executablePath: string): string {
   return executablePath ? `${appName}::${executablePath}` : appName;
+}
+
+function isUsableIconBase64(value: AppIconCacheValue | undefined): value is string {
+  return typeof value === 'string' && value.length > 100;
+}
+
+/**
+ * 读取已缓存的应用图标：优先命中精确 key（appName::executablePath），
+ * 当历史记录缺失 executablePath 或软件更新后路径变化导致精确 key 未命中/失败时，
+ * 自动回退复用同 appName 已加载成功的原生图标。
+ */
+export function getCachedAppIcon(
+  state: AppIconCacheState,
+  entry: AppIconRequest,
+  failedBase64?: ReadonlySet<string>,
+): string | undefined {
+  const { appName, executablePath } = normalizeIconRequest(entry);
+  if (!appName) {
+    return undefined;
+  }
+
+  if (executablePath) {
+    const exactValue = state[getIconCacheKey(appName, executablePath)];
+    if (isUsableIconBase64(exactValue) && !failedBase64?.has(exactValue)) {
+      return exactValue;
+    }
+  }
+
+  const plainValue = state[appName];
+  if (isUsableIconBase64(plainValue) && !failedBase64?.has(plainValue)) {
+    return plainValue;
+  }
+
+  const prefix = `${appName}::`;
+  for (const key of Object.keys(state)) {
+    if (!key.startsWith(prefix)) continue;
+    const value = state[key];
+    if (isUsableIconBase64(value) && !failedBase64?.has(value)) {
+      return value;
+    }
+  }
 }
 
 function loadPersistentIconCache(): void {
@@ -100,6 +140,7 @@ function loadPersistentIconCache(): void {
   }
 
   try {
+    window.localStorage.removeItem('work-review-app-icon-cache-v4');
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) {
       return;
@@ -119,7 +160,7 @@ function loadPersistentIconCache(): void {
         continue;
       }
 
-      if (item.value.length <= 100 || iconCache[item.key] !== undefined) {
+      if (!isUsableIconBase64(item.value) || iconCache[item.key] !== undefined) {
         continue;
       }
 
@@ -175,7 +216,7 @@ function persistIconCache(): void {
 
       const key = cacheKeys[index];
       const value = iconCache[key];
-      if (typeof value !== 'string' || value.length <= 100) {
+      if (!isUsableIconBase64(value)) {
         continue;
       }
 
@@ -202,12 +243,11 @@ pruneCache();
 export const appIconStore: AppIconStore = writable({ ...iconCache });
 
 function updateIconStore(): void {
-  if (storeFlushTimer) {
-    return;
-  }
+  if (storeFlushTimer) return;
 
   storeFlushTimer = setTimeout(() => {
     storeFlushTimer = null;
+    persistIconCache();
     appIconStore.set({ ...iconCache });
   }, 100);
 }
@@ -238,24 +278,17 @@ function runNextIconRequest(): void {
           executablePath: executablePath || null,
         });
 
-        if (base64 && base64.length > 100) {
-          iconCache[cacheKey] = base64;
-          delete failedAt[cacheKey];
-        } else {
-          iconCache[cacheKey] = null;
-          failedAt[cacheKey] = Date.now();
-        }
-
-        touchCacheKey(cacheKey);
-        pruneCache();
-        persistIconCache();
+        iconCache[cacheKey] = isUsableIconBase64(base64) ? base64 : null;
       } catch {
         iconCache[cacheKey] = null;
-        failedAt[cacheKey] = Date.now();
+      } finally {
+        if (iconCache[cacheKey] === null) {
+          failedAt[cacheKey] = Date.now();
+        } else {
+          delete failedAt[cacheKey];
+        }
         touchCacheKey(cacheKey);
         pruneCache();
-        persistIconCache();
-      } finally {
         delete pendingRequests[cacheKey];
         activeRequestCount -= 1;
         updateIconStore();
@@ -275,7 +308,7 @@ export function loadAppIcon(
     return;
   }
 
-  const cacheKey = getIconCacheKey({ appName, executablePath });
+  const cacheKey = getIconCacheKey(appName, executablePath);
   if (iconCache[cacheKey] !== undefined) {
     if (iconCache[cacheKey] !== null) {
       touchCacheKey(cacheKey);
@@ -313,14 +346,9 @@ export function preloadAppIcons(
   invoke: AppIconInvoke,
   options: AppIconLoadOptions = {},
 ): void {
-  const normalizedEntries = Array.isArray(entries)
-    ? entries.filter(
-        (entry): entry is string | AppIconRequestEntry => Boolean(entry),
-      )
-    : [];
-  const queueEntries = options.priority
-    ? normalizedEntries.slice().reverse()
-    : normalizedEntries;
-
-  queueEntries.forEach((entry) => loadAppIcon(entry, invoke, options));
+  if (!Array.isArray(entries)) return;
+  const queueEntries = options.priority ? entries.slice().reverse() : entries;
+  for (const entry of queueEntries) {
+    loadAppIcon(entry, invoke, options);
+  }
 }

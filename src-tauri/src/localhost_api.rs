@@ -546,8 +546,20 @@ async fn handle_connection(
             Err(_) => HttpResponse::error(408, "本地 API 请求读取超时"),
         };
 
-    stream.write_all(&response.to_bytes()).await?;
-    stream.shutdown().await?;
+    const API_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+    let bytes = response.to_bytes();
+    match tokio::time::timeout(API_RESPONSE_WRITE_TIMEOUT, stream.write_all(&bytes)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            log::debug!("本地 API 响应写入失败: {err}");
+            return Ok(());
+        }
+        Err(_) => {
+            log::debug!("本地 API 响应写入超时，主动断开慢客户端连接");
+            return Ok(());
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.shutdown()).await;
     Ok(())
 }
 

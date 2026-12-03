@@ -1307,9 +1307,14 @@
 }
 
 .settings-style-preview--a {
-  gap: 0.28rem;
+  --radius-xs: 2px;
+  --radius-sm: 3px;
+  --radius-md: 5px;
+  gap: 0.24rem;
+  padding: 0.5rem;
   border-radius: var(--radius-md);
-  background: #f3f5f7;
+  background: #eef1f5;
+  border-color: rgba(148, 163, 184, 0.55);
 }
 
 .settings-style-preview--a .settings-style-preview__sidebar,
@@ -1317,43 +1322,60 @@
 .settings-style-preview--a .settings-style-preview__metric,
 .settings-style-preview--a .settings-style-preview__chart {
   border-radius: var(--radius-sm);
+  background: #ffffff;
+  border-color: rgba(148, 163, 184, 0.45);
+  box-shadow: none;
 }
 
 .settings-style-preview--a .settings-style-preview__sidebar {
-  background: rgba(15, 23, 42, 0.18);
+  background: #f6f8fa;
 }
 
 .settings-style-preview--a .settings-style-preview__chart span {
-  background: rgba(15, 23, 42, 0.32);
+  background: rgba(51, 65, 85, 0.42);
 }
 
 .settings-style-preview--b {
+  --radius-xs: 4px;
+  --radius-sm: 7px;
+  --radius-md: 11px;
+  gap: 0.42rem;
+  padding: 0.65rem;
   background:
-    radial-gradient(circle at top left, rgba(224, 231, 255, 0.8), transparent 58%),
-    #f8fafc;
+    radial-gradient(circle at 12% 10%, rgba(165, 180, 252, 0.65), transparent 56%),
+    radial-gradient(circle at 90% 90%, rgba(186, 230, 253, 0.62), transparent 56%),
+    linear-gradient(150deg, #eef2ff 0%, #f5f3ff 100%);
+  border-color: rgba(165, 180, 252, 0.58);
 }
 
 .settings-style-preview--b .settings-style-preview__sidebar,
 .settings-style-preview--b .settings-style-preview__topbar,
 .settings-style-preview--b .settings-style-preview__metric,
 .settings-style-preview--b .settings-style-preview__chart {
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(199, 210, 254, 0.68);
+  box-shadow: 0 4px 10px rgba(79, 70, 229, 0.12);
 }
 
 .settings-style-preview--b .settings-style-preview__sidebar {
-  background: rgba(129, 140, 248, 0.24);
+  background: linear-gradient(180deg, rgba(129, 140, 248, 0.34), rgba(165, 180, 252, 0.22));
 }
 
 .settings-style-preview--b .settings-style-preview__chart span {
-  background: rgba(129, 140, 248, 0.42);
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.72), rgba(129, 140, 248, 0.42));
 }
 
 .settings-style-preview--c {
-  grid-template-columns: 1.35rem minmax(0, 1fr);
-  grid-template-rows: 0.5rem 0.86rem minmax(0, 1fr);
-  gap: 0.22rem;
-  padding: 0.48rem;
-  background: #f8fafc;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  grid-template-columns: 1.2rem minmax(0, 1fr);
+  grid-template-rows: 0.44rem 0.78rem minmax(0, 1fr);
+  gap: 0.18rem;
+  padding: 0.4rem;
+  background: #ebeef3;
+  border-color: rgba(148, 163, 184, 0.55);
 }
 
 .settings-style-preview--c .settings-style-preview__sidebar,
@@ -1361,19 +1383,21 @@
 .settings-style-preview--c .settings-style-preview__metric,
 .settings-style-preview--c .settings-style-preview__chart {
   border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.9);
+  border-color: rgba(148, 163, 184, 0.42);
 }
 
 .settings-style-preview--c .settings-style-preview__sidebar {
-  background: rgba(15, 23, 42, 0.24);
+  background: rgba(79, 70, 229, 0.16);
 }
 
 .settings-style-preview--c .settings-style-preview__chart {
-  gap: 0.16rem;
-  padding: 0.2rem;
+  gap: 0.14rem;
+  padding: 0.16rem;
 }
 
 .settings-style-preview--c .settings-style-preview__chart span {
-  background: rgba(15, 23, 42, 0.34);
+  background: rgba(79, 70, 229, 0.55);
   border-radius: var(--radius-xs) var(--radius-xs) 0 0;
 }
 
@@ -1389,15 +1413,49 @@
   border-color: rgba(48, 54, 61, 0.6);
 }
 .dark .settings-style-preview--a {
+  background: #0b0e14;
+  border-color: rgba(48, 54, 61, 0.9);
+}
+.dark .settings-style-preview--a .settings-style-preview__sidebar {
+  background: #11161f;
+  border-color: rgba(48, 54, 61, 0.82);
+}
+.dark .settings-style-preview--a .settings-style-preview__topbar,
+.dark .settings-style-preview--a .settings-style-preview__metric,
+.dark .settings-style-preview--a .settings-style-preview__chart {
   background: #161b22;
+  border-color: rgba(48, 54, 61, 0.82);
+}
+.dark .settings-style-preview--a .settings-style-preview__chart span {
+  background: rgba(148, 163, 184, 0.45);
 }
 .dark .settings-style-preview--b {
   background:
-    radial-gradient(circle at top left, rgba(56, 139, 253, 0.12), transparent 58%),
-    #0d1117;
+    radial-gradient(circle at 12% 10%, rgba(99, 102, 241, 0.34), transparent 58%),
+    radial-gradient(circle at 88% 88%, rgba(56, 189, 248, 0.22), transparent 58%),
+    #0b1120;
+  border-color: rgba(129, 140, 248, 0.35);
+}
+.dark .settings-style-preview--b .settings-style-preview__sidebar {
+  background: rgba(129, 140, 248, 0.28);
+  border-color: rgba(165, 180, 252, 0.26);
+}
+.dark .settings-style-preview--b .settings-style-preview__topbar,
+.dark .settings-style-preview--b .settings-style-preview__metric,
+.dark .settings-style-preview--b .settings-style-preview__chart {
+  background: rgba(24, 32, 48, 0.86);
+  border-color: rgba(129, 140, 248, 0.24);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.32);
 }
 .dark .settings-style-preview--c {
-  background: #0d1117;
+  background: #0a0e14;
+  border-color: rgba(48, 54, 61, 0.85);
+}
+.dark .settings-style-preview--c .settings-style-preview__sidebar {
+  background: rgba(129, 140, 248, 0.24);
+}
+.dark .settings-style-preview--c .settings-style-preview__chart span {
+  background: rgba(129, 140, 248, 0.62);
 }
 .dark .settings-style-current-mark {
   background: rgba(129, 140, 248, 0.16);
@@ -5234,29 +5292,230 @@
 
 
 
-/* ===== 界面风格切换：C 为当前默认，A/B/C 只通过根 class 覆盖视觉变量 ===== */
+/* ===== 界面风格切换：C 为当前默认，A/B/C 通过根 class 形成清晰可辨的视觉层次 ===== */
 
+/* --- B 风格：柔和层次（大圆角、氛围光晕、悬浮玻璃壳与柔和阴影） --- */
 .app-shell.ui-style-b {
   --ui-visual-style: "b";
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --editorial-shell-bg:
+    radial-gradient(circle at 12% 10%, rgba(165, 180, 252, 0.44), transparent 44%),
+    radial-gradient(circle at 88% 86%, rgba(186, 230, 253, 0.42), transparent 46%),
+    linear-gradient(155deg, #e9eeff 0%, #f3efff 44%, #f4f8ff 100%);
+  --editorial-surface-featured: rgba(255, 255, 255, 0.94);
+  --editorial-surface-subtle: rgba(244, 247, 255, 0.86);
+  --shadow-sm: 0 4px 12px rgba(79, 70, 229, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 12px 30px rgba(79, 70, 229, 0.08), 0 3px 10px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 22px 48px rgba(79, 70, 229, 0.11), 0 6px 18px rgba(15, 23, 42, 0.06);
 }
 
+.app-shell.ui-style-b .app-shell-ambient {
+  opacity: 1;
+}
+
+.app-shell.ui-style-b .app-shell-stage {
+  grid-template-columns: 14rem minmax(0, 1fr);
+  gap: 0.95rem;
+  margin: 0.65rem;
+}
+
+.app-shell.ui-style-b .app-shell-stage--windowbar {
+  padding-top: 1.75rem;
+}
+
+.app-shell.ui-style-b .app-shell-stage--macos {
+  padding-top: 0.65rem;
+}
+
+.app-shell.ui-style-b .app-shell-sidebar-frame,
+.app-shell.ui-style-b .app-shell-main-frame {
+  padding: 0.3rem;
+  background: rgba(255, 255, 255, 0.56);
+  border-color: rgba(199, 210, 254, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 16px 38px rgba(79, 70, 229, 0.09);
+}
+
+.app-shell.ui-style-b .page-shell {
+  padding: 1.5rem 1.65rem 1.65rem;
+}
+
+.app-shell.ui-style-b .page-card,
+.app-shell.ui-style-b .page-card-soft,
+.app-shell.ui-style-b .settings-card {
+  padding: 1.25rem;
+  background: var(--editorial-surface-featured);
+  border-color: rgba(165, 180, 252, 0.34);
+  box-shadow: var(--shadow-md);
+}
+
+.app-shell.ui-style-b .about-minimal-shell > .page-card {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.app-shell.ui-style-b .about-minimal-shell > .page-card.about-brand-card {
+  padding: 0 0 var(--about-hero-pb);
+}
+
+.app-shell.ui-style-b .about-minimal-shell > .page-card.about-principles-card {
+  padding: var(--about-principles-pt) 0 var(--about-principles-pb);
+  border-top-color: var(--surface-border-subtle);
+}
+
+.app-shell.ui-style-b .about-minimal-shell > .page-card.about-tech-stack {
+  padding: 1.1rem 0 0;
+}
+
+.app-shell.ui-style-b .settings-section > .settings-block {
+  padding-block: 1rem;
+}
+
+.app-shell.ui-style-b .settings-tab-rail {
+  padding: 0.55rem;
+  background: var(--editorial-surface-featured);
+  border-color: rgba(199, 210, 254, 0.56);
+  box-shadow: var(--shadow-sm);
+}
+
+.app-shell.ui-style-b .settings-tab-rail-item-active {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.14), rgba(129, 140, 248, 0.08));
+  color: var(--ui-accent);
+  border-color: rgba(99, 102, 241, 0.22);
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.09);
+}
+
+.app-shell.ui-style-b .sidebar-nav-item-active {
+  color: var(--ui-accent);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.16), rgba(129, 140, 248, 0.08));
+  border: 1px solid rgba(99, 102, 241, 0.22);
+  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.10);
+}
+
+.dark .app-shell.ui-style-b {
+  --editorial-shell-bg:
+    radial-gradient(circle at 12% 10%, rgba(99, 102, 241, 0.24), transparent 46%),
+    radial-gradient(circle at 88% 88%, rgba(56, 189, 248, 0.16), transparent 48%),
+    linear-gradient(155deg, #070b14 0%, #0d1424 46%, #0b1120 100%);
+  --editorial-surface-featured: rgba(24, 32, 48, 0.88);
+  --editorial-surface-subtle: rgba(17, 24, 39, 0.74);
+  --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.22);
+  --shadow-md: 0 14px 32px rgba(0, 0, 0, 0.36), 0 2px 10px rgba(79, 70, 229, 0.12);
+}
+
+.dark .app-shell.ui-style-b .app-shell-sidebar-frame,
+.dark .app-shell.ui-style-b .app-shell-main-frame {
+  background: rgba(19, 26, 40, 0.62);
+  border-color: rgba(129, 140, 248, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(165, 180, 252, 0.09),
+    0 18px 42px rgba(0, 0, 0, 0.38);
+}
+
+.dark .app-shell.ui-style-b .page-card,
+.dark .app-shell.ui-style-b .page-card-soft,
+.dark .app-shell.ui-style-b .settings-card {
+  background: var(--editorial-surface-featured);
+  border-color: rgba(129, 140, 248, 0.2);
+  box-shadow:
+    0 12px 28px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(165, 180, 252, 0.06);
+}
+
+.dark .app-shell.ui-style-b .about-minimal-shell > .page-card {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.dark .app-shell.ui-style-b .about-minimal-shell > .page-card.about-principles-card {
+  border-top-color: var(--surface-border-subtle);
+}
+
+.dark .app-shell.ui-style-b .settings-tab-rail {
+  background: var(--editorial-surface-featured);
+  border-color: rgba(129, 140, 248, 0.2);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
+}
+
+.dark .app-shell.ui-style-b .settings-tab-rail-item-active {
+  background: linear-gradient(135deg, rgba(129, 140, 248, 0.22), rgba(99, 102, 241, 0.12));
+  color: #e0e7ff;
+  border-color: rgba(165, 180, 252, 0.26);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.26);
+}
+
+.dark .app-shell.ui-style-b .sidebar-nav-item-active {
+  color: #e0e7ff;
+  background: linear-gradient(135deg, rgba(129, 140, 248, 0.24), rgba(99, 102, 241, 0.12));
+  border-color: rgba(165, 180, 252, 0.28);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+}
+
+/* Linux WebKitGTK 降级：B 风格外框保持高不透明度实底，避免 backdrop-filter 渲染异常 */
+.app-shell.platform-linux.ui-style-b .app-shell-sidebar-frame,
+.app-shell.platform-linux.ui-style-b .app-shell-main-frame {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(248, 250, 255, 0.94);
+}
+
+.dark .app-shell.platform-linux.ui-style-b .app-shell-sidebar-frame,
+.dark .app-shell.platform-linux.ui-style-b .app-shell-main-frame {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(19, 26, 40, 0.94);
+}
+
+/* --- A 风格：专业清爽（平直利落、小圆角、零阴影、左右冷灰/纯白分区） --- */
 .app-shell.ui-style-a {
   --ui-visual-style: "a";
-  --editorial-shell-bg: #f6f7f9;
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: none;
+  --editorial-shell-bg: #eef1f5;
   --editorial-surface-featured: #ffffff;
-  --editorial-surface-subtle: #f8fafc;
+  --editorial-surface-subtle: #f6f8fa;
 }
 
 .app-shell.ui-style-a .app-shell-ambient {
   display: none;
 }
 
+.app-shell.ui-style-a .app-shell-stage {
+  gap: 0.45rem;
+  margin: 0.35rem;
+}
+
+.app-shell.ui-style-a .app-shell-stage--windowbar {
+  padding-top: 1.75rem;
+}
+
+.app-shell.ui-style-a .app-shell-stage--macos {
+  padding-top: 0.5rem;
+}
+
 .app-shell.ui-style-a .app-shell-sidebar-frame,
 .app-shell.ui-style-a .app-shell-main-frame {
   padding: 0;
   background: #ffffff;
-  border-color: rgba(203, 213, 225, 0.9);
+  border-color: rgba(203, 213, 225, 0.92);
   box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.app-shell.ui-style-a .app-shell-sidebar-frame {
+  background: #f6f8fa;
 }
 
 .app-shell.ui-style-a .app-shell-main-scroll {
@@ -5275,11 +5534,31 @@
   background: transparent;
 }
 
-/* a 风格定位为实底清爽：设置卡片保持实底，不参与玻璃化 */
+/* a 风格定位为实底清爽：设置卡片保持实底、零阴影，不参与玻璃化 */
 .app-shell.ui-style-a .settings-card {
   background: #ffffff;
+  border-color: rgba(203, 213, 225, 0.88);
+  box-shadow: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+
+.app-shell.ui-style-a .settings-tab-rail {
+  background: #f6f8fa;
+  border-color: rgba(203, 213, 225, 0.88);
+  box-shadow: none;
+}
+
+.app-shell.ui-style-a .settings-tab-rail-item-active {
+  background: #ffffff;
+  border-color: rgba(203, 213, 225, 0.92);
+  color: #0f172a;
+  box-shadow: none;
+}
+
+.app-shell.ui-style-a .report-article-card,
+.app-shell.ui-style-a .timeline-editorial-board {
+  box-shadow: none;
 }
 
 .app-shell.ui-style-a .overview-lead-card {
@@ -5302,15 +5581,15 @@
 .app-shell.ui-style-a .sidebar-nav-item-active {
   color: #0f172a;
   background: #ffffff;
-  border: 1px solid rgba(203, 213, 225, 0.9);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  border: 1px solid rgba(203, 213, 225, 0.92);
+  box-shadow: none;
 }
 
 
 .dark .app-shell.ui-style-a {
-  --editorial-shell-bg: #0d1117;
+  --editorial-shell-bg: #0b0e14;
   --editorial-surface-featured: #161b22;
-  --editorial-surface-subtle: #0f141b;
+  --editorial-surface-subtle: #10151d;
   --surface-border-subtle: rgba(48, 54, 61, 0.58);
   --surface-border-default: rgba(48, 54, 61, 0.82);
 }
@@ -5320,6 +5599,10 @@
   background: #161b22;
   border-color: rgba(48, 54, 61, 0.82);
   box-shadow: none;
+}
+
+.dark .app-shell.ui-style-a .app-shell-sidebar-frame {
+  background: #11161f;
 }
 
 .dark .app-shell.ui-style-a .page-card,
@@ -5333,6 +5616,19 @@
 
 .dark .app-shell.ui-style-a .settings-card {
   background: var(--editorial-surface-featured);
+  border-color: var(--surface-border-default);
+}
+
+.dark .app-shell.ui-style-a .settings-tab-rail {
+  background: #11161f;
+  border-color: var(--surface-border-default);
+}
+
+.dark .app-shell.ui-style-a .settings-tab-rail-item-active {
+  background: #21262d;
+  border-color: var(--surface-border-default);
+  color: #e6edf3;
+  box-shadow: none;
 }
 
 .dark .app-shell.ui-style-a .sidebar-nav-item-active {
@@ -5342,11 +5638,16 @@
   box-shadow: none;
 }
 
+/* --- C 风格：紧凑数据（窄侧栏、高信息密度、全页面紧凑排版） --- */
 .app-shell.ui-style-c {
   --ui-visual-style: "c";
-  --editorial-shell-bg: #f3f5f7;
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --editorial-shell-bg: #ebeef3;
   --editorial-surface-featured: #ffffff;
-  --editorial-surface-subtle: #f8fafc;
+  --editorial-surface-subtle: #f5f7fa;
 }
 
 .app-shell.ui-style-c .app-shell-ambient {
@@ -5355,8 +5656,8 @@
 
 .app-shell.ui-style-c .app-shell-stage {
   grid-template-columns: 12rem minmax(0, 1fr);
-  gap: 0.65rem;
-  margin: 0.45rem;
+  gap: 0.55rem;
+  margin: 0.4rem;
   padding-right: 0.25rem;
   padding-bottom: 0.25rem;
   padding-left: 0.25rem;
@@ -5373,24 +5674,24 @@
 .app-shell.ui-style-c .app-shell-sidebar-frame,
 .app-shell.ui-style-c .app-shell-main-frame {
   padding: 0.14rem;
-  background: rgba(255, 255, 255, 0.84);
-  border-color: rgba(203, 213, 225, 0.82);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.045);
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(203, 213, 225, 0.84);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
 }
 
 .app-shell.ui-style-c .page-shell {
-  padding: 0.75rem 0.85rem 0.85rem;
+  padding: 0.7rem 0.85rem 0.85rem;
 }
 
 .app-shell.ui-style-c .page-header {
-  margin-bottom: 0.7rem;
-  gap: 0.75rem;
+  margin-bottom: 0.65rem;
+  gap: 0.7rem;
 }
 
 .app-shell.ui-style-c .page-card,
 .app-shell.ui-style-c .page-card-soft,
 .app-shell.ui-style-c .settings-card {
-  padding: 0.85rem;
+  padding: 0.75rem 0.88rem;
   box-shadow: none;
 }
 
@@ -5407,28 +5708,157 @@
 }
 
 .app-shell.ui-style-c .overview-command-deck {
-  margin-bottom: 0.55rem;
-  padding-bottom: 0.55rem;
+  margin-bottom: 0.5rem;
+  padding-bottom: 0.5rem;
 }
 
 .app-shell.ui-style-c .overview-summary-grid {
   gap: 0.5rem;
-  margin-bottom: 0.6rem;
+  margin-bottom: 0.55rem;
 }
 
 .app-shell.ui-style-c .overview-section-grid,
 .app-shell.ui-style-c .settings-editorial-board,
 .app-shell.ui-style-c .settings-stage-layout {
-  gap: 0.6rem;
+  gap: 0.55rem;
+}
+
+.app-shell.ui-style-c .app-usage-chart__row,
+.app-shell.ui-style-c .overview-domain-row {
+  min-height: 2.75rem;
+  padding: 0.38rem 0.45rem;
+}
+
+.app-shell.ui-style-c .sidebar-top {
+  padding: 0 0.5rem 0.45rem;
 }
 
 .app-shell.ui-style-c .sidebar-brand {
-  min-height: 50px;
+  min-height: 46px;
+}
+
+.app-shell.ui-style-c .sidebar-status {
+  padding: 0.45rem 0.6rem;
+}
+
+.app-shell.ui-style-c .sidebar-main {
+  padding: 0 0.5rem 0.5rem;
 }
 
 .app-shell.ui-style-c .sidebar-nav-item {
-  padding: 0.5rem 0.65rem;
+  padding: 0.42rem 0.6rem;
+  font-size: 0.84rem;
+}
+
+.app-shell.ui-style-c .sidebar-nav-label {
   font-size: 0.86rem;
+}
+
+.app-shell.ui-style-c .sidebar-nav-item-active {
+  background: var(--ui-accent-soft);
+  color: var(--ui-accent);
+  border: 1px solid rgba(79, 70, 229, 0.26);
+  border-color: color-mix(in srgb, var(--ui-accent) 26%, transparent);
+  box-shadow: none;
+}
+
+.app-shell.ui-style-c .sidebar-footer {
+  min-height: 36px;
+}
+
+.app-shell.ui-style-c .settings-card-title {
+  margin-bottom: 0.4rem;
+}
+
+.app-shell.ui-style-c .settings-card-desc {
+  margin-bottom: 0.5rem;
+}
+
+.app-shell.ui-style-c .settings-section > .settings-block {
+  padding-block: 0.55rem;
+}
+
+.app-shell.ui-style-c .settings-scroll-section + .settings-scroll-section {
+  margin-top: 0.85rem;
+}
+
+.app-shell.ui-style-c .settings-tab-rail {
+  padding: 0.35rem;
+  gap: 0.15rem;
+}
+
+.app-shell.ui-style-c .settings-tab-rail-item {
+  padding: 0.42rem 0.6rem;
+  font-size: 0.84rem;
+}
+
+.app-shell.ui-style-c .settings-tab-rail-item-active {
+  background: var(--ui-accent-soft);
+  color: var(--ui-accent);
+  border-color: rgba(79, 70, 229, 0.26);
+  border-color: color-mix(in srgb, var(--ui-accent) 26%, transparent);
+  box-shadow: none;
+}
+
+.app-shell.ui-style-c .timeline-editorial-shell {
+  padding: 0.85rem 0.9rem 1rem;
+}
+
+.app-shell.ui-style-c .timeline-entry {
+  gap: 0.7rem;
+  padding: 0.1rem 0;
+}
+
+.app-shell.ui-style-c .timeline-entry + .timeline-entry {
+  margin-top: 0.25rem;
+}
+
+.app-shell.ui-style-c .timeline-entry-card-compact {
+  padding: 0.6rem 0.75rem;
+  gap: 0.5rem 0.75rem;
+}
+
+.app-shell.ui-style-c .timeline-entry-card-featured {
+  padding: 0.65rem;
+  gap: 0.75rem;
+}
+
+.app-shell.ui-style-c .report-hero {
+  margin-bottom: 0.8rem;
+}
+
+.app-shell.ui-style-c .report-stat-card {
+  padding: 0.65rem 0.75rem 0.6rem;
+}
+
+.app-shell.ui-style-c .report-stat-value {
+  font-size: 1.32rem;
+}
+
+.app-shell.ui-style-c .report-article-card {
+  padding: 0.95rem 1.1rem;
+}
+
+.app-shell.ui-style-c .ask-thread-shell {
+  padding: 1.1rem 0.5rem 8.5rem;
+}
+
+.app-shell.ui-style-c .ask-message-row + .ask-message-row-user {
+  margin-top: 1.5rem;
+}
+
+.app-shell.ui-style-c .ask-message-row-assistant {
+  margin-top: 0.8rem;
+}
+
+.app-shell.ui-style-c .ask-message-card-user {
+  padding: 0.52rem 0.75rem;
+  font-size: 0.82rem;
+}
+
+.app-shell.ui-style-c .ask-starter-card {
+  padding: 0.62rem 0.75rem;
+  font-size: 0.78rem;
 }
 
 .app-shell.ui-style-c .page-title-badge {
@@ -5484,17 +5914,32 @@
 }
 
 .dark .app-shell.ui-style-c {
-  --editorial-shell-bg: #0d1117;
+  --editorial-shell-bg: #0a0e14;
   --editorial-surface-featured: #161b22;
-  --editorial-surface-subtle: #101820;
+  --editorial-surface-subtle: #10161f;
 }
 
 /* ui-style-c 深色模式：外框边框/阴影/背景需覆盖，否则浅色 border + 半透明白底会形成"白边"（#129） */
 .dark .app-shell.ui-style-c .app-shell-sidebar-frame,
 .dark .app-shell.ui-style-c .app-shell-main-frame {
-  background: rgba(22, 27, 34, 0.86);
-  border-color: rgba(48, 54, 61, 0.82);
+  background: rgba(22, 27, 34, 0.88);
+  border-color: rgba(48, 54, 61, 0.84);
   box-shadow: none;
+}
+
+.dark .app-shell.ui-style-c .sidebar-nav-item-active,
+.dark .app-shell.ui-style-c .settings-tab-rail-item-active {
+  background: var(--ui-accent-soft);
+  color: #c7d2fe;
+  border-color: rgba(129, 140, 248, 0.3);
+}
+
+@media (min-width: 1920px) {
+  .app-shell.ui-style-a .app-shell-stage,
+  .app-shell.ui-style-b .app-shell-stage,
+  .app-shell.ui-style-c .app-shell-stage {
+    margin-inline: auto;
+  }
 }
 
 @media (max-width: 920px) {
@@ -5656,7 +6101,7 @@
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: 0s !important;
     scroll-behavior: auto !important;
   }
 }

@@ -1064,11 +1064,20 @@ impl OpenAiStreamAssembler {
             self.finish_reason = Some(reason.to_string());
         }
         let delta = &choice["delta"];
+        const MAX_STREAM_TOOL_CALLS: usize = 64;
         if let Some(tcs) = delta["tool_calls"].as_array() {
             for tc in tcs {
-                let idx = tc["index"]
+                let Some(idx) = tc["index"]
                     .as_u64()
-                    .unwrap_or(self.partial_calls.len() as u64) as usize;
+                    .map(|raw| usize::try_from(raw).unwrap_or(usize::MAX))
+                    .or(Some(self.partial_calls.len()))
+                    .filter(|&i| i < MAX_STREAM_TOOL_CALLS)
+                else {
+                    log::warn!(
+                        "流式 tool_calls index 越界（上限 {MAX_STREAM_TOOL_CALLS}），已忽略"
+                    );
+                    continue;
+                };
                 while self.partial_calls.len() <= idx {
                     self.partial_calls
                         .push((String::new(), String::new(), String::new()));
@@ -2352,5 +2361,34 @@ mod tests {
         let mut asm2 = OllamaStreamAssembler::default();
         asm2.ingest(&json!({"message":{"content":"太长"},"done":true,"done_reason":"length"}));
         assert_eq!(asm2.finish().stop_reason, StopReason::MaxTokens);
+    }
+
+    #[test]
+    fn openai流式工具调用索引超出上限时应安全忽略避免内存放大() {
+        let mut asm = OpenAiStreamAssembler::default();
+        asm.ingest(&json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_valid",
+                            "function": { "name": "aggregate_stats", "arguments": "{}" }
+                        },
+                        {
+                            "index": 999_999,
+                            "id": "call_huge",
+                            "function": { "name": "evil", "arguments": "{}" }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }));
+        let resp = asm.finish();
+        let calls = resp.tool_calls.expect("合法索引工具应保留");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_valid");
+        assert_eq!(calls[0].name, "aggregate_stats");
     }
 }

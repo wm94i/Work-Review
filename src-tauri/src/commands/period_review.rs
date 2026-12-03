@@ -162,7 +162,7 @@ fn load_sanitized_activities_for_range(
     let mut after_id: i64 = 0;
 
     loop {
-        let page = database.get_activities_in_date_range_after_id(
+        let page = database.get_activities_in_date_range_after_id_without_ocr(
             &from_str,
             &to_str,
             after_id,

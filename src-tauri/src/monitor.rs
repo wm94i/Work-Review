@@ -7,34 +7,31 @@ use crate::linux_session::{
 use once_cell::sync::Lazy;
 #[cfg(any(target_os = "linux", test))]
 use regex::Regex;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use serde_json::Value;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use std::collections::HashMap;
 #[cfg(any(target_os = "windows", test))]
 use std::collections::HashSet;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Output, Stdio};
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
-use std::sync::Mutex;
 #[cfg(any(target_os = "windows", test))]
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::{mpsc, Condvar};
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+use std::sync::{Arc, Mutex};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::thread;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use std::time::SystemTime;
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 use winapi::shared::windef::RECT;
-#[cfg(any(target_os = "windows", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use work_review_core::categorize::infer_browser_page_hint;
 #[cfg(target_os = "macos")]
 use work_review_core::categorize::is_merged_domain;
@@ -47,6 +44,8 @@ use work_review_core::error::Result;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MONITOR_COMMAND_TIMEOUT: Duration = Duration::from_millis(1200);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_MONITOR_COMMAND_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_monitor_command_with_timeout(command: &mut Command, context: &str) -> Result<Output> {
@@ -56,19 +55,24 @@ fn run_monitor_command_with_timeout(command: &mut Command, context: &str) -> Res
         .spawn()
         .map_err(|e| AppError::Unknown(format!("{context} 启动失败: {e}")))?;
 
-    // 起线程持续排空 stdout/stderr 管道，避免子进程因管道缓冲写满阻塞、try_wait
-    // 一直返回 None 直到超时（osascript/PowerShell 输出大时必现）。
-    let stdout_handle = child.stdout.take().map(|mut s| {
+    // 起线程持续排空 stdout/stderr 管道，限制最大输出字节防异常命令 OOM，同时避免写满阻塞。
+    let stdout_handle = child.stdout.take().map(|s| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            let _ = std::io::Read::read_to_end(
+                &mut std::io::Read::take(s, MAX_MONITOR_COMMAND_OUTPUT_BYTES),
+                &mut buf,
+            );
             buf
         })
     });
-    let stderr_handle = child.stderr.take().map(|mut s| {
+    let stderr_handle = child.stderr.take().map(|s| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            let _ = std::io::Read::read_to_end(
+                &mut std::io::Read::take(s, MAX_MONITOR_COMMAND_OUTPUT_BYTES),
+                &mut buf,
+            );
             buf
         })
     });
@@ -177,7 +181,7 @@ pub fn clean_browser_window_title(title: &str, app_name: &str) -> String {
         "Firefox"
     } else if app_name_lower.contains("safari") {
         "Safari"
-    } else if app_name_lower.contains("arc") {
+    } else if app_name_lower.trim().trim_end_matches(".exe").trim() == "arc" {
         "Arc"
     } else if app_name_lower == "cent"
         || app_name_lower == "cent browser"
@@ -277,7 +281,7 @@ fn is_browser_internal_segment(segment: &str) -> bool {
     false
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 fn firefox_family_profile_dir_from_ini(base_dir: &Path, ini_content: &str) -> Option<PathBuf> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SectionKind {
@@ -386,7 +390,7 @@ fn firefox_family_profile_dir_from_ini(base_dir: &Path, ini_content: &str) -> Op
         .map(PathBuf::from)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 fn decode_mozlz4_bytes(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     const HEADER: &[u8; 8] = b"mozLz40\0";
 
@@ -477,139 +481,131 @@ fn decode_mozlz4_bytes(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn normalize_session_store_title(value: &str) -> String {
-    value
-        .split(" - Mozilla Firefox")
-        .next()
-        .unwrap_or(value)
-        .split(" - Firefox")
-        .next()
-        .unwrap_or(value)
-        .split(" - Zen Browser")
-        .next()
-        .unwrap_or(value)
-        .split(" - Zen")
-        .next()
-        .unwrap_or(value)
-        .trim()
-        .to_string()
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+fn normalize_session_store_title(value: &str) -> &str {
+    let title = value.trim();
+    for sep in [" — ", " - "] {
+        if let Some((
+            page,
+            "Mozilla Firefox" | "Firefox" | "Zen Browser" | "Zen" | "LibreWolf" | "Waterfox"
+            | "Floorp",
+        )) = title.rsplit_once(sep)
+        {
+            return page.trim();
+        }
+    }
+    title
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn extract_active_tab_url_from_session_store_value(
-    value: &Value,
-    window_title: &str,
-) -> Option<String> {
-    let windows = value.get("windows")?.as_array()?;
-    if windows.is_empty() {
-        return None;
-    }
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+struct FirefoxTabSnapshot {
+    entry_title: String,
+    url: String,
+}
 
-    let selected_window_index = value
-        .get("selectedWindow")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1)
-        .saturating_sub(1) as usize;
-    let normalized_window_title = normalize_session_store_title(window_title);
-    let mut best_match: Option<(i32, u64, String)> = None;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+fn extract_firefox_tab_snapshots_from_value(value: &Value) -> Vec<FirefoxTabSnapshot> {
+    let Some(windows) = value.get("windows").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut snapshots = Vec::new();
 
-    for (window_index, window) in windows.iter().enumerate() {
-        let Some(tabs) = window.get("tabs").and_then(|v| v.as_array()) else {
+    for window in windows {
+        let Some(tabs) = window.get("tabs").and_then(Value::as_array) else {
             continue;
         };
-
-        let selected_tab_index = window
-            .get("selected")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1)
-            .saturating_sub(1) as usize;
-
-        for (tab_index, tab) in tabs.iter().enumerate() {
-            let Some(entries) = tab.get("entries").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            if entries.is_empty() {
+        for tab in tabs {
+            if tab.get("hidden").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
-
-            let selected_entry_index = tab
+            let Some(entry) = tab
                 .get("index")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .saturating_sub(1) as usize;
-            let entry = entries
-                .get(selected_entry_index)
-                .or_else(|| entries.last())
-                .unwrap_or(&entries[0]);
-
-            let Some(raw_url) = entry.get("url").and_then(|v| v.as_str()) else {
+                .and_then(Value::as_u64)
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| tab.get("entries")?.get(index))
+            else {
                 continue;
             };
-            let Some(url) = normalize_browser_url_candidate(raw_url) else {
+            let Some(entry_title) = entry.get("title").and_then(Value::as_str).map(str::trim)
+            else {
                 continue;
             };
-
-            let entry_title = entry
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(normalize_session_store_title)
-                .unwrap_or_default();
-            let last_accessed = tab
-                .get("lastAccessed")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-
-            let mut score = 0i32;
-            if !normalized_window_title.is_empty() && !entry_title.is_empty() {
-                if entry_title == normalized_window_title {
-                    score += 1_000;
-                } else if entry_title.contains(&normalized_window_title)
-                    || normalized_window_title.contains(&entry_title)
-                {
-                    score += 600;
-                }
-            }
-            if window_index == selected_window_index {
-                score += 120;
-            }
-            if tab_index == selected_tab_index {
-                score += 80;
-            }
-            if !tab.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false) {
-                score += 20;
-            }
-            if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                score += 20;
-            }
-
-            let replace = best_match
-                .as_ref()
-                .map(|(best_score, best_last_accessed, _)| {
-                    score > *best_score
-                        || (score == *best_score && last_accessed > *best_last_accessed)
-                })
-                .unwrap_or(true);
-
-            if replace {
-                best_match = Some((score, last_accessed, url));
-            }
+            let Some(url) = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(normalize_browser_url_candidate)
+            else {
+                continue;
+            };
+            snapshots.push(FirefoxTabSnapshot {
+                entry_title: entry_title.to_string(),
+                url,
+            });
         }
     }
 
-    best_match.map(|(_, _, url)| url)
+    snapshots
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+fn pick_best_firefox_tab_url(tabs: &[FirefoxTabSnapshot], window_title: &str) -> Option<String> {
+    let title = normalize_session_store_title(window_title);
+    if title.is_empty() {
+        return None;
+    }
+
+    // sessionstore 的选中项可能滞后，按它猜 URL 会影响域名隐私过滤。
+    let mut urls = tabs
+        .iter()
+        .filter(|tab| tab.entry_title == title)
+        .map(|tab| &tab.url);
+    let url = urls.next()?;
+    urls.all(|other| other == url).then(|| url.clone())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+fn is_zen_browser_name(app_lower: &str) -> bool {
+    let stem = app_lower.trim().trim_end_matches(".exe").trim();
+    stem == "zen" || stem == "zen-bin" || stem == "zen-browser" || stem.contains("zen browser")
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 fn firefox_family_session_store_base_dir(app_lower: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let roaming_dir =
+            dirs::data_dir().or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))?;
+
+        if app_lower.contains("librewolf") {
+            Some(roaming_dir.join("librewolf"))
+        } else if app_lower.contains("waterfox") {
+            Some(roaming_dir.join("Waterfox"))
+        } else if app_lower.contains("floorp") {
+            Some(roaming_dir.join("Floorp"))
+        } else if is_zen_browser_name(app_lower) {
+            Some(roaming_dir.join("zen"))
+        } else if app_lower.contains("firefox") {
+            Some(roaming_dir.join("Mozilla").join("Firefox"))
+        } else {
+            None
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let app_support_dir = dirs::data_dir()?;
 
-        if app_lower.contains("firefox") {
-            Some(app_support_dir.join("Firefox"))
-        } else if app_lower.contains("zen") {
+        if app_lower.contains("librewolf") {
+            Some(app_support_dir.join("LibreWolf"))
+        } else if app_lower.contains("waterfox") {
+            Some(app_support_dir.join("Waterfox"))
+        } else if app_lower.contains("floorp") {
+            Some(app_support_dir.join("Floorp"))
+        } else if is_zen_browser_name(app_lower) {
             Some(app_support_dir.join("Zen"))
+        } else if app_lower.contains("firefox") {
+            Some(app_support_dir.join("Firefox"))
         } else {
             None
         }
@@ -623,7 +619,9 @@ fn firefox_family_session_store_base_dir(app_lower: &str) -> Option<PathBuf> {
             Some(home_dir.join(".librewolf"))
         } else if app_lower.contains("waterfox") {
             Some(home_dir.join(".waterfox"))
-        } else if app_lower.contains("zen") {
+        } else if app_lower.contains("floorp") {
+            Some(home_dir.join(".floorp"))
+        } else if is_zen_browser_name(app_lower) {
             Some(home_dir.join(".zen"))
         } else if app_lower.contains("firefox") {
             Some(home_dir.join(".mozilla/firefox"))
@@ -632,41 +630,55 @@ fn firefox_family_session_store_base_dir(app_lower: &str) -> Option<PathBuf> {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = app_lower;
         None
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+const FIREFOX_SESSION_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 struct FirefoxSessionCacheEntry {
     modified: Option<SystemTime>,
     len: u64,
-    value: Value,
+    cached_at: Instant,
+    tabs: Arc<[FirefoxTabSnapshot]>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 static FIREFOX_SESSION_STORE_CACHE: Lazy<Mutex<HashMap<PathBuf, FirefoxSessionCacheEntry>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn read_cached_firefox_session_store(session_path: &Path) -> Option<Value> {
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+fn read_cached_firefox_session_tabs(session_path: &Path) -> Option<Arc<[FirefoxTabSnapshot]>> {
     let meta = std::fs::metadata(session_path).ok()?;
     let modified = meta.modified().ok();
     let len = meta.len();
+    let now = Instant::now();
 
-    if let Ok(cache) = FIREFOX_SESSION_STORE_CACHE.lock() {
-        if let Some(entry) = cache.get(session_path) {
+    if let Ok(mut cache) = FIREFOX_SESSION_STORE_CACHE.lock() {
+        cache.retain(|_, entry| {
+            now.saturating_duration_since(entry.cached_at) < FIREFOX_SESSION_CACHE_TTL
+        });
+        if let Some(entry) = cache.get_mut(session_path) {
             if entry.modified == modified && entry.len == len {
-                return Some(entry.value.clone());
+                entry.cached_at = now;
+                return Some(Arc::clone(&entry.tabs));
             }
         }
     }
 
     let raw = std::fs::read(session_path).ok()?;
     let decoded = decode_mozlz4_bytes(&raw).ok()?;
+    drop(raw);
     let value = serde_json::from_slice::<Value>(&decoded).ok()?;
+    drop(decoded);
+    // 立即提取轻量标签页摘要并释放整棵 serde_json::Value DOM（避免 30–200 MB 常驻及命中深拷贝）
+    let tabs: Arc<[FirefoxTabSnapshot]> = extract_firefox_tab_snapshots_from_value(&value).into();
+    drop(value);
 
     if let Ok(mut cache) = FIREFOX_SESSION_STORE_CACHE.lock() {
         if cache.len() >= 8 {
@@ -677,15 +689,16 @@ fn read_cached_firefox_session_store(session_path: &Path) -> Option<Value> {
             FirefoxSessionCacheEntry {
                 modified,
                 len,
-                value: value.clone(),
+                cached_at: now,
+                tabs: Arc::clone(&tabs),
             },
         );
     }
 
-    Some(value)
+    Some(tabs)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 fn firefox_family_session_store_url(app_name: &str, window_title: &str) -> Option<String> {
     let app_lower = app_name.to_lowercase();
     let base_dir = firefox_family_session_store_base_dir(&app_lower)?;
@@ -694,20 +707,17 @@ fn firefox_family_session_store_url(app_name: &str, window_title: &str) -> Optio
     let profile_dir = firefox_family_profile_dir_from_ini(&base_dir, &ini_content)?;
 
     let session_paths = [
-        profile_dir.join("sessionstore-backups/recovery.jsonlz4"),
+        profile_dir
+            .join("sessionstore-backups")
+            .join("recovery.jsonlz4"),
         profile_dir.join("sessionstore.jsonlz4"),
     ];
 
-    for session_path in session_paths {
-        let Some(value) = read_cached_firefox_session_store(&session_path) else {
-            continue;
-        };
-        if let Some(url) = extract_active_tab_url_from_session_store_value(&value, window_title) {
-            return Some(url);
-        }
-    }
-
-    None
+    // recovery 可读时，关停前的旧快照不能用来补它找不到的标签页。
+    session_paths
+        .iter()
+        .find_map(|path| read_cached_firefox_session_tabs(path))
+        .and_then(|tabs| pick_best_firefox_tab_url(&tabs, window_title))
 }
 
 /// 获取当前活动窗口信息
@@ -912,9 +922,9 @@ fn get_active_window_with_options(include_browser_url: bool) -> Result<ActiveWin
         let is_private =
             work_review_core::privacy::is_private_browser_window_title(&app_name, &window_title);
 
-        // 尝试获取浏览器 URL (Windows)，使用原始标题；无痕窗口不再触发 UIA 扫描
+        // 尝试获取浏览器 URL (Windows)，使用归一化后的应用名与原始标题；无痕窗口不再触发 UIA 扫描
         let browser_url = if include_browser_url && !is_private {
-            get_browser_url_windows(&raw_app_name, &window_title, hwnd as isize)
+            get_browser_url_windows(&app_name, &window_title, hwnd as isize)
         } else {
             None
         };
@@ -1487,11 +1497,11 @@ fn get_browser_url_windows(app_name: &str, window_title: &str, hwnd: isize) -> O
         BrowserUrlQueryDecision::UseCached(value) => return value,
         BrowserUrlQueryDecision::QueryInFlight => {
             log::trace!("浏览器 URL 查询已在执行，跳过重复 UIA 扫描: hwnd={hwnd}, pid={pid}");
-            return infer_browser_page_hint(effective_window_title);
+            return fallback_browser_url_windows(app_name, effective_window_title, false);
         }
         BrowserUrlQueryDecision::CircuitOpen => {
             log::trace!("浏览器 URL 查询处于熔断冷却期: hwnd={hwnd}, pid={pid}");
-            return infer_browser_page_hint(effective_window_title);
+            return fallback_browser_url_windows(app_name, effective_window_title, false);
         }
         BrowserUrlQueryDecision::StartQuery => {}
     }
@@ -1511,7 +1521,7 @@ fn get_browser_url_windows(app_name: &str, window_title: &str, hwnd: isize) -> O
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .finish_query(&key, started_at_ms, started_at_ms, None, true);
-        return infer_browser_page_hint(effective_window_title);
+        return fallback_browser_url_windows(app_name, effective_window_title, false);
     }
 
     let response =
@@ -1525,7 +1535,7 @@ fn get_browser_url_windows(app_name: &str, window_title: &str, hwnd: isize) -> O
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .discard_query_with_cooldown(&key, finished_at_ms);
                 log::trace!("浏览器窗口在 URL 查询期间已变化，丢弃旧结果: hwnd={hwnd}, pid={pid}");
-                return infer_browser_page_hint(effective_window_title);
+                return fallback_browser_url_windows(app_name, effective_window_title, false);
             }
 
             let opened_circuit = WINDOWS_BROWSER_URL_PROTECTION
@@ -1549,7 +1559,7 @@ fn get_browser_url_windows(app_name: &str, window_title: &str, hwnd: isize) -> O
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .finish_query(&key, started_at_ms, finished_at_ms, None, false);
             log::trace!("浏览器 URL 待处理任务被更新窗口替换: hwnd={hwnd}, pid={pid}");
-            infer_browser_page_hint(effective_window_title)
+            fallback_browser_url_windows(app_name, effective_window_title, false)
         }
         Ok(BrowserUrlWorkerResponse::Skipped) => {
             WINDOWS_BROWSER_URL_PROTECTION
@@ -1557,7 +1567,7 @@ fn get_browser_url_windows(app_name: &str, window_title: &str, hwnd: isize) -> O
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .discard_query_with_cooldown(&key, finished_at_ms);
             log::trace!("浏览器 URL 待处理任务已失效并跳过: hwnd={hwnd}, pid={pid}");
-            infer_browser_page_hint(effective_window_title)
+            fallback_browser_url_windows(app_name, effective_window_title, false)
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let _ = ticket.cancel_if_pending();
@@ -1571,7 +1581,7 @@ fn get_browser_url_windows(app_name: &str, window_title: &str, hwnd: isize) -> O
                 hwnd,
                 pid
             );
-            infer_browser_page_hint(effective_window_title)
+            fallback_browser_url_windows(app_name, effective_window_title, false)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = ticket.cancel_if_pending();
@@ -1580,8 +1590,137 @@ fn get_browser_url_windows(app_name: &str, window_title: &str, hwnd: isize) -> O
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .finish_query(&key, started_at_ms, finished_at_ms, None, true);
             log::warn!("浏览器 URL 工作线程响应通道断开: hwnd={hwnd}, pid={pid}");
-            infer_browser_page_hint(effective_window_title)
+            fallback_browser_url_windows(app_name, effective_window_title, false)
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn firefox_family_session_store_url_cached_only(
+    app_name: &str,
+    window_title: &str,
+) -> Option<String> {
+    let app_lower = app_name.to_lowercase();
+    let base_dir = firefox_family_session_store_base_dir(&app_lower)?;
+    let now = Instant::now();
+    let tabs = {
+        let cache = FIREFOX_SESSION_STORE_CACHE.lock().ok()?;
+        cache
+            .iter()
+            .filter(|(path, entry)| {
+                path.starts_with(&base_dir)
+                    && now.saturating_duration_since(entry.cached_at) < FIREFOX_SESSION_CACHE_TTL
+            })
+            .max_by_key(|(_, entry)| entry.cached_at)
+            .map(|(_, entry)| Arc::clone(&entry.tabs))?
+    };
+    pick_best_firefox_tab_url(&tabs, window_title)
+}
+
+#[cfg(target_os = "windows")]
+fn fallback_browser_url_windows(
+    app_name: &str,
+    window_title: &str,
+    allow_disk_decode: bool,
+) -> Option<String> {
+    let app_lower = app_name.to_lowercase();
+    if matches_firefox_family_browser(&app_lower) {
+        let session_url = if allow_disk_decode {
+            firefox_family_session_store_url(app_name, window_title)
+        } else {
+            firefox_family_session_store_url_cached_only(app_name, window_title)
+        };
+        if let Some(url) = session_url {
+            log::debug!("浏览器 URL 命中 Firefox/Zen sessionstore 兜底: {url}");
+            return Some(url);
+        }
+    }
+    infer_browser_page_hint(window_title)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_uia_address_bar_hint(name: &str, class_name: &str, automation_id: &str) -> bool {
+    let name_lower = name.to_lowercase();
+    let class_lower = class_name.to_lowercase();
+    let auto_lower = automation_id.to_lowercase();
+
+    name_lower.contains("address")
+        || name_lower.contains("地址")
+        || name_lower.contains("网址")
+        || name_lower.contains("網址")
+        || name_lower.contains("location")
+        || name_lower.contains("omnibox")
+        || name_lower.contains("urlbar")
+        || name_lower == "url"
+        || name_lower.contains("url ")
+        || name_lower.contains(" url")
+        || name_lower.contains("search or enter")
+        || name_lower.contains("搜索或输入")
+        || name_lower.contains("搜尋或輸入")
+        || name_lower.contains("アドレス")
+        || name_lower.contains("주소")
+        || class_lower.contains("omnibox")
+        || class_lower.contains("address")
+        || class_lower.contains("urlbar")
+        || auto_lower.contains("urlbar")
+        || auto_lower.contains("omnibox")
+        || auto_lower.contains("address")
+        || auto_lower == "view_1012"
+        || auto_lower == "addresseditbox"
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn score_windows_uia_url_candidate(
+    is_edit: bool,
+    is_document: bool,
+    from_value_pattern: bool,
+    name: &str,
+    class_name: &str,
+    automation_id: &str,
+    raw: &str,
+) -> Option<(i32, String)> {
+    let url = normalize_browser_url_candidate(raw)?;
+    let raw_lower = raw.trim().to_lowercase();
+    let has_http_scheme = raw_lower.starts_with("http://") || raw_lower.starts_with("https://");
+    let has_special_scheme = raw_lower.starts_with("file://")
+        || raw_lower.starts_with("chrome://")
+        || raw_lower.starts_with("edge://")
+        || raw_lower.starts_with("about:");
+
+    if is_document {
+        // PWA / 全屏无地址栏窗口兜底：仅采信 Document 控件的 ValuePattern/LegacyIAccessiblePattern 中的显式 http(s)://，
+        // 绝不从 Document.Name（网页标题）猜测 URL，且得分低于真实地址栏 Edit（85+）。
+        if from_value_pattern
+            && has_http_scheme
+            && !work_review_core::categorize::is_merged_domain(&url)
+        {
+            return Some((65, url));
+        }
+        return None;
+    }
+
+    if !is_edit {
+        return None;
+    }
+
+    let address_like = is_windows_uia_address_bar_hint(name, class_name, automation_id);
+    let mut score = 35;
+    if address_like {
+        score += 50;
+    }
+    if from_value_pattern {
+        score += 10;
+    }
+    if has_http_scheme {
+        score += 30;
+    } else if has_special_scheme {
+        score += 15;
+    }
+
+    if score >= 60 && (address_like || (from_value_pattern && has_http_scheme)) {
+        Some((score, url))
+    } else {
+        None
     }
 }
 
@@ -1597,6 +1736,7 @@ struct WindowsUiaSession {
 #[cfg(target_os = "windows")]
 impl WindowsUiaSession {
     const MAX_CACHED_HWNDS: usize = 16;
+    const MAX_VISITED_NODES: usize = 512;
 
     fn reset(&mut self) {
         self.automation = None;
@@ -1610,64 +1750,106 @@ impl WindowsUiaSession {
         self.automation.as_ref()
     }
 
-    fn extract_url_from_control(control: &uiautomation::UIElement) -> Option<(i32, String)> {
+    fn should_skip_child_type(control_type: uiautomation::types::ControlType) -> bool {
+        use uiautomation::types::ControlType;
+        matches!(
+            control_type,
+            ControlType::Tab
+                | ControlType::TabItem
+                | ControlType::Button
+                | ControlType::Text
+                | ControlType::Image
+                | ControlType::Hyperlink
+                | ControlType::Menu
+                | ControlType::MenuBar
+                | ControlType::MenuItem
+                | ControlType::List
+                | ControlType::ListItem
+                | ControlType::Tree
+                | ControlType::TreeItem
+                | ControlType::Table
+                | ControlType::DataGrid
+                | ControlType::ScrollBar
+                | ControlType::StatusBar
+                | ControlType::Thumb
+                | ControlType::Separator
+                | ControlType::CheckBox
+                | ControlType::RadioButton
+                | ControlType::Slider
+                | ControlType::ProgressBar
+                | ControlType::ToolTip
+        )
+    }
+
+    fn is_priority_control_type(control_type: uiautomation::types::ControlType) -> bool {
+        use uiautomation::types::ControlType;
+        matches!(
+            control_type,
+            ControlType::Edit | ControlType::ComboBox | ControlType::ToolBar
+        )
+    }
+
+    fn extract_url_from_control(
+        control: &uiautomation::UIElement,
+        control_type: uiautomation::types::ControlType,
+    ) -> Option<(i32, String)> {
         use uiautomation::patterns::{UILegacyIAccessiblePattern, UIValuePattern};
         use uiautomation::types::ControlType;
 
-        let control_type = control.get_control_type().ok()?;
-        if control_type != ControlType::Edit && control_type != ControlType::Document {
+        let is_edit = control_type == ControlType::Edit;
+        let is_document = control_type == ControlType::Document;
+        if !is_edit && !is_document {
             return None;
         }
 
         let name = control.get_name().unwrap_or_default();
-        let class_name = control.get_classname().unwrap_or_default();
-        let name_lower = name.to_lowercase();
-        let class_lower = class_name.to_lowercase();
-        let address_like = name_lower.contains("address")
-            || name_lower.contains("地址")
-            || name_lower.contains("location")
-            || name_lower.contains("omnibox")
-            || class_lower.contains("omnibox")
-            || class_lower.contains("address");
+        let class_name = if is_edit {
+            control.get_classname().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let automation_id = if is_edit {
+            control.get_automation_id().unwrap_or_default()
+        } else {
+            String::new()
+        };
 
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<(bool, String)> = Vec::with_capacity(3);
         if let Ok(pattern) = control.get_pattern::<UIValuePattern>() {
             if let Ok(value) = pattern.get_value() {
-                candidates.push(value);
+                if !value.trim().is_empty() {
+                    candidates.push((true, value));
+                }
             }
         }
         if let Ok(pattern) = control.get_pattern::<UILegacyIAccessiblePattern>() {
             if let Ok(value) = pattern.get_value() {
-                candidates.push(value);
+                if !value.trim().is_empty() {
+                    candidates.push((true, value));
+                }
             }
         }
-        candidates.push(name.clone());
+        if is_edit && !name.trim().is_empty() {
+            candidates.push((false, name.clone()));
+        }
 
         let mut best: Option<(i32, String)> = None;
-        for raw in candidates {
-            let Some(url) = normalize_browser_url_candidate(&raw) else {
+        for (from_value_pattern, raw) in candidates {
+            let Some((score, url)) = score_windows_uia_url_candidate(
+                is_edit,
+                is_document,
+                from_value_pattern,
+                &name,
+                &class_name,
+                &automation_id,
+                &raw,
+            ) else {
                 continue;
             };
-
-            let mut score = match control_type {
-                ControlType::Edit => 35,
-                ControlType::Document => 15,
-                _ => 0,
-            };
-            if address_like {
-                score += 50;
-            }
-            if raw.starts_with("http://") || raw.starts_with("https://") {
-                score += 30;
-            } else if raw == class_name || raw == name {
-                score += 5;
-            }
-
-            if score >= 60
-                && best
-                    .as_ref()
-                    .map(|(best_score, _)| score > *best_score)
-                    .unwrap_or(true)
+            if best
+                .as_ref()
+                .map(|(best_score, _)| score > *best_score)
+                .unwrap_or(true)
             {
                 best = Some((score, url));
             }
@@ -1680,7 +1862,7 @@ impl WindowsUiaSession {
 
         // 快路径：命中该窗口已缓存的地址栏元素，直接读取 ValuePattern，无需遍历整棵 UIA 树。
         if let Some(cached) = self.address_bar_cache.get(&hwnd) {
-            if let Some((_, url)) = Self::extract_url_from_control(cached) {
+            if let Some((_, url)) = Self::extract_url_from_control(cached, ControlType::Edit) {
                 return Some(url);
             }
             self.address_bar_cache.remove(&hwnd);
@@ -1703,23 +1885,25 @@ impl WindowsUiaSession {
         };
         let automation = self.automation.as_ref()?;
         let walker = automation.get_control_view_walker().ok()?;
+        let root_type = window_element
+            .get_control_type()
+            .unwrap_or(ControlType::Window);
         let started = Instant::now();
         let budget = Duration::from_millis(WINDOWS_BROWSER_URL_WAIT_TIMEOUT_MS - 50);
-        let mut queue = std::collections::VecDeque::from([(window_element, 0u8)]);
+        let mut queue = std::collections::VecDeque::from([(window_element, root_type, 0u8)]);
         let mut visited = 0;
         let mut best_match: Option<(i32, String)> = None;
 
-        // find_all 的 timeout 仅限制重试；跳过网页 Document，避免整树遍历耗尽主线程等待预算。
-        while let Some((element, depth)) = queue.pop_front() {
-            if visited >= 256 || started.elapsed() >= budget {
+        // 剪枝非地址栏子树（Tab/TabItem/Button/Menu/List/Tree 等），优先探索 ToolBar/ComboBox/Edit，
+        // 避免大量标签页或书签耗尽节点上限或等待预算。
+        while let Some((element, control_type, depth)) = queue.pop_front() {
+            if visited >= Self::MAX_VISITED_NODES || started.elapsed() >= budget {
                 break;
             }
             visited += 1;
-            let Ok(control_type) = element.get_control_type() else {
-                continue;
-            };
+
             if matches!(control_type, ControlType::Edit | ControlType::Document) {
-                if let Some((score, url)) = Self::extract_url_from_control(&element) {
+                if let Some((score, url)) = Self::extract_url_from_control(&element, control_type) {
                     if control_type == ControlType::Edit && score >= 85 {
                         if self.address_bar_cache.len() >= Self::MAX_CACHED_HWNDS {
                             self.address_bar_cache.clear();
@@ -1740,11 +1924,21 @@ impl WindowsUiaSession {
             }
             let mut child = walker.get_first_child(&element).ok();
             while let Some(next) = child {
-                if visited + queue.len() >= 256 || started.elapsed() >= budget {
+                if visited + queue.len() >= Self::MAX_VISITED_NODES || started.elapsed() >= budget {
                     break;
                 }
                 child = walker.get_next_sibling(&next).ok();
-                queue.push_back((next, depth + 1));
+                let Ok(child_type) = next.get_control_type() else {
+                    continue;
+                };
+                if Self::should_skip_child_type(child_type) {
+                    continue;
+                }
+                if Self::is_priority_control_type(child_type) {
+                    queue.push_front((next, child_type, depth + 1));
+                } else {
+                    queue.push_back((next, child_type, depth + 1));
+                }
             }
         }
         best_match.map(|(_, url)| url)
@@ -1764,35 +1958,33 @@ fn query_browser_url_windows_unprotected(
         return Some(url);
     }
 
-    // UI Automation 失败时，尝试从窗口标题提取域名信息作为兜底
-    let title_result = infer_browser_page_hint(window_title);
-    if title_result.is_none() {
+    // UIA 失败时：在后台工作线程执行 Firefox 系 sessionstore.jsonlz4 兜底，最终回退窗口标题提取
+    let fallback = fallback_browser_url_windows(app_name, window_title, true);
+    if fallback.is_none() {
         log::debug!(
             "浏览器 URL 获取失败: app={}, title={}",
             app_name,
             window_title
         );
     }
-    title_result
+    fallback
 }
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    use super::firefox_family_session_store_base_dir;
     #[cfg(target_os = "macos")]
+    use super::{best_browser_url_candidate_from_output, browser_url_ui_script_macos};
     use super::{
-        best_browser_url_candidate_from_output, browser_url_script_macos,
-        browser_url_system_events_process_name_macos, browser_url_ui_script_macos,
-    };
-    use super::{
+        browser_url_script_macos, browser_url_system_events_process_name_macos,
         build_linux_x11_active_window, clean_browser_window_title, decode_mozlz4_bytes,
-        extract_active_tab_url_from_session_store_value, find_focused_sway_node,
-        firefox_family_profile_dir_from_ini, is_current_process_owner,
+        extract_firefox_tab_snapshots_from_value, find_focused_sway_node,
+        firefox_family_profile_dir_from_ini, firefox_family_session_store_base_dir,
+        is_current_process_owner, matches_firefox_family_browser,
         normalize_macos_frontmost_app_name, parse_gnome_focused_window_dbus_output,
         parse_hyprland_window_bounds, parse_kdotool_geometry_output,
-        parse_xdotool_geometry_shell_output, resolve_browser_url_for_window_linux,
+        parse_xdotool_geometry_shell_output, pick_best_firefox_tab_url,
+        resolve_browser_url_for_window_linux, score_windows_uia_url_candidate,
         strip_not_responding_suffix, BrowserUrlCacheKey, BrowserUrlProtection,
         BrowserUrlProtectionConfig, BrowserUrlQueryDecision, BrowserUrlQueryTicket, LatestOnlySlot,
         WindowBounds,
@@ -2373,9 +2565,23 @@ Path=Profiles/wkm9x2lf.Default (release)
             ]
         });
 
+        let tabs = extract_firefox_tab_snapshots_from_value(&value);
         assert_eq!(
-            extract_active_tab_url_from_session_store_value(&value, ""),
-            Some("https://example.com/final?q=1".to_string())
+            pick_best_firefox_tab_url(&tabs, "最终页面 - Mozilla Firefox").as_deref(),
+            Some("https://example.com/final?q=1")
+        );
+        assert_eq!(
+            pick_best_firefox_tab_url(&tabs, "最终页面 — Mozilla Firefox").as_deref(),
+            Some("https://example.com/final?q=1")
+        );
+        assert_eq!(
+            pick_best_firefox_tab_url(&tabs, "最终页面 — Zen Browser").as_deref(),
+            Some("https://example.com/final?q=1")
+        );
+        assert_eq!(pick_best_firefox_tab_url(&tabs, ""), None);
+        assert_eq!(
+            pick_best_firefox_tab_url(&tabs, "步骤 1 - Mozilla Firefox"),
+            None
         );
     }
 
@@ -2409,10 +2615,41 @@ Path=Profiles/wkm9x2lf.Default (release)
             ]
         });
 
+        let tabs = extract_firefox_tab_snapshots_from_value(&value);
         assert_eq!(
-            extract_active_tab_url_from_session_store_value(&value, "定的计划 - Google 搜索"),
-            Some("https://www.google.com/search?q=test".to_string())
+            pick_best_firefox_tab_url(&tabs, "定的计划 - Google 搜索").as_deref(),
+            Some("https://www.google.com/search?q=test")
         );
+    }
+
+    #[test]
+    fn sessionstore缺少唯一标题匹配时应保留未知网址的脱敏判定() {
+        use work_review_core::config::PrivacyConfig;
+        use work_review_core::privacy::{PrivacyAction, PrivacyFilter};
+
+        let value = serde_json::json!({"windows": [{"tabs": [
+            {"index": 1, "entries": [{"url": "https://public.example/old", "title": "New"}]},
+            {"index": 1, "entries": [{"url": "https://public.example/work", "title": "Workspace"}]},
+            {"index": 1, "entries": [{"url": "https://private.example/work", "title": "Workspace"}]}
+        ]}]});
+        let tabs = extract_firefox_tab_snapshots_from_value(&value);
+        let filter = PrivacyFilter::from_config(&PrivacyConfig {
+            excluded_domains: vec![String::from("private.example")],
+            ..PrivacyConfig::default()
+        });
+
+        for title in [
+            "Current - Mozilla Firefox",
+            "New Tab - Mozilla Firefox",
+            "Workspace - Mozilla Firefox",
+        ] {
+            let url = pick_best_firefox_tab_url(&tabs, title);
+            assert_eq!(url, None, "{title}");
+            assert_eq!(
+                filter.check_privacy_full("Firefox", title, url.as_deref()),
+                PrivacyAction::Anonymize
+            );
+        }
     }
 
     #[test]
@@ -2596,6 +2833,187 @@ Path=Profiles/wkm9x2lf.Default (release)
         assert_eq!(
             clean_browser_window_title("main.rs - My Project - Visual Studio Code", "Code"),
             "main.rs - My Project - Visual Studio Code"
+        );
+    }
+
+    #[test]
+    fn windows_uia地址栏评分应支持中英文多语种与pwa兜底() {
+        // 中文 Firefox 隐藏协议头 + 网址文案 / urlbar-input
+        let firefox_cn = score_windows_uia_url_candidate(
+            true,
+            false,
+            true,
+            "使用 Google 搜索，或者输入网址",
+            "",
+            "urlbar-input",
+            "docs.rs/tokio/latest",
+        );
+        assert_eq!(
+            firefox_cn,
+            Some((95, "https://docs.rs/tokio/latest".to_string()))
+        );
+
+        // 繁体中文 Chrome / Edge Omnibox
+        let chrome_tw = score_windows_uia_url_candidate(
+            true,
+            false,
+            true,
+            "網址和搜尋列",
+            "OmniboxViewViews",
+            "view_1012",
+            "github.com/org/repo",
+        );
+        assert_eq!(
+            chrome_tw,
+            Some((95, "https://github.com/org/repo".to_string()))
+        );
+
+        // 带解码空格的搜索 URL
+        let spaced = score_windows_uia_url_candidate(
+            true,
+            false,
+            true,
+            "地址和搜索栏",
+            "OmniboxViewViews",
+            "view_1012",
+            "https://www.google.com/search?q=work review",
+        );
+        assert_eq!(
+            spaced,
+            Some((
+                125,
+                "https://www.google.com/search?q=work%20review".to_string()
+            ))
+        );
+
+        // 日语 Chrome / Edge
+        let chrome_jp = score_windows_uia_url_candidate(
+            true,
+            false,
+            true,
+            "アドレス検索バー",
+            "",
+            "",
+            "example.jp/docs",
+        );
+        assert_eq!(chrome_jp, Some((95, "https://example.jp/docs".to_string())));
+
+        // PWA / 全屏 Document：ValuePattern 显式 https:// 允许兜底（65 分 < 85 不污染地址栏缓存）
+        let pwa_doc = score_windows_uia_url_candidate(
+            false,
+            true,
+            true,
+            "Linear - Workspace",
+            "",
+            "",
+            "https://linear.app/team/issues",
+        );
+        assert_eq!(
+            pwa_doc,
+            Some((65, "https://linear.app/team/issues".to_string()))
+        );
+
+        // Document 的 Name 不得被采信
+        assert_eq!(
+            score_windows_uia_url_candidate(
+                false,
+                true,
+                false,
+                "https://linear.app/team/issues",
+                "",
+                "",
+                "https://linear.app/team/issues",
+            ),
+            None
+        );
+
+        // 普通 Edit 的 Name（非 ValuePattern、非地址栏）不得误采
+        assert_eq!(
+            score_windows_uia_url_candidate(true, false, false, "查找", "", "", "example.com",),
+            None
+        );
+    }
+
+    #[test]
+    fn firefox_family浏览器识别与根目录映射应跨平台生效() {
+        assert!(matches_firefox_family_browser("firefox"));
+        assert!(matches_firefox_family_browser("zen browser"));
+        assert!(matches_firefox_family_browser("zen"));
+        assert!(matches_firefox_family_browser("librewolf"));
+        assert!(matches_firefox_family_browser("waterfox"));
+        assert!(matches_firefox_family_browser("floorp"));
+        assert!(!matches_firefox_family_browser("citizen"));
+        assert!(!matches_firefox_family_browser("google chrome"));
+
+        let firefox_dir = firefox_family_session_store_base_dir("firefox");
+        let zen_dir = firefox_family_session_store_base_dir("zen browser");
+        let floorp_dir = firefox_family_session_store_base_dir("floorp");
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(firefox_dir
+                .as_ref()
+                .is_some_and(|p| p.ends_with(Path::new("Mozilla").join("Firefox"))));
+            assert!(zen_dir.as_ref().is_some_and(|p| p.ends_with("zen")));
+            assert!(floorp_dir.as_ref().is_some_and(|p| p.ends_with("Floorp")));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(firefox_dir.as_ref().is_some_and(|p| p.ends_with("Firefox")));
+            assert!(zen_dir.as_ref().is_some_and(|p| p.ends_with("Zen")));
+            assert!(floorp_dir.as_ref().is_some_and(|p| p.ends_with("Floorp")));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(firefox_dir
+                .as_ref()
+                .is_some_and(|p| p.ends_with(Path::new(".mozilla").join("firefox"))));
+            assert!(zen_dir.as_ref().is_some_and(|p| p.ends_with(".zen")));
+            assert!(floorp_dir.as_ref().is_some_and(|p| p.ends_with(".floorp")));
+        }
+    }
+
+    #[test]
+    fn macos浏览器脚本应支持多通道变体与精确arc匹配() {
+        let cases = [
+            ("google chrome canary", "Google Chrome Canary"),
+            ("microsoft edge beta", "Microsoft Edge Beta"),
+            ("safari technology preview", "Safari Technology Preview"),
+            ("dia", "Dia"),
+            ("comet", "Comet"),
+            ("tabbit", "Tabbit"),
+            ("qq browser", "QQBrowser"),
+            ("yandex browser", "Yandex"),
+            ("arc", "Arc"),
+        ];
+        for (app_lower, expected_target) in cases {
+            let (script, _) = browser_url_script_macos(app_lower)
+                .unwrap_or_else(|| panic!("应为 {app_lower} 生成脚本"));
+            assert!(
+                script.contains(&format!(
+                    r#"if application "{expected_target}" is running then"#
+                )),
+                "{app_lower} 应定向到 {expected_target}"
+            );
+        }
+        assert!(browser_url_script_macos("arch linux").is_none());
+        assert_eq!(
+            browser_url_system_events_process_name_macos("librewolf"),
+            Some("LibreWolf")
+        );
+        assert_eq!(
+            browser_url_system_events_process_name_macos("floorp"),
+            Some("Floorp")
+        );
+        assert_eq!(
+            browser_url_system_events_process_name_macos("duckduckgo"),
+            Some("DuckDuckGo")
+        );
+        assert_eq!(
+            browser_url_system_events_process_name_macos("citizen"),
+            None
         );
     }
 }
@@ -3296,29 +3714,62 @@ fn normalize_macos_frontmost_app_name(
 
 /// 获取浏览器当前 URL (macOS)
 /// 使用 window 1 获取最前面窗口的活动标签页 URL
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn build_running_guarded_browser_script_macos(app_name: &str, inner: &str) -> String {
     format!(
         "if application \"{app_name}\" is running then\n    tell application \"{app_name}\"\n{inner}\n    end tell\nelse\n    return \"\"\nend if"
     )
 }
 
-#[cfg(target_os = "macos")]
-fn browser_url_script_macos(app_lower: &str) -> Option<(String, &'static str)> {
-    if app_lower.contains("chrome") || app_lower.contains("google chrome") {
-        // Chrome: 使用 front window 获取最近激活的窗口
-        Some((
-            build_running_guarded_browser_script_macos(
-                "Google Chrome",
-                r#"        if (count of windows) > 0 then
+#[cfg(any(target_os = "macos", test))]
+fn build_chromium_active_tab_script_macos(app_name: &str) -> String {
+    build_running_guarded_browser_script_macos(
+        app_name,
+        r#"        if (count of windows) > 0 then
             return URL of active tab of front window
         else
             return ""
         end if"#,
-            ),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn browser_url_script_macos(app_lower: &str) -> Option<(String, &'static str)> {
+    let app_trimmed = app_lower.trim();
+    if app_trimmed.contains("chrome canary") {
+        Some((
+            build_chromium_active_tab_script_macos("Google Chrome Canary"),
+            "Chrome Canary",
+        ))
+    } else if app_trimmed.contains("chrome beta") {
+        Some((
+            build_chromium_active_tab_script_macos("Google Chrome Beta"),
+            "Chrome Beta",
+        ))
+    } else if app_trimmed.contains("chrome dev") {
+        Some((
+            build_chromium_active_tab_script_macos("Google Chrome Dev"),
+            "Chrome Dev",
+        ))
+    } else if app_trimmed.contains("chrome") || app_trimmed.contains("google chrome") {
+        // Chrome: 使用 front window 获取最近激活的窗口
+        Some((
+            build_chromium_active_tab_script_macos("Google Chrome"),
             "Chrome",
         ))
-    } else if app_lower.contains("safari") {
+    } else if app_trimmed.contains("safari technology preview") {
+        Some((
+            build_running_guarded_browser_script_macos(
+                "Safari Technology Preview",
+                r#"        if (count of windows) > 0 then
+            return URL of current tab of front window
+        else
+            return ""
+        end if"#,
+            ),
+            "Safari Technology Preview",
+        ))
+    } else if app_trimmed.contains("safari") {
         Some((
             build_running_guarded_browser_script_macos(
                 "Safari",
@@ -3330,7 +3781,7 @@ fn browser_url_script_macos(app_lower: &str) -> Option<(String, &'static str)> {
             ),
             "Safari",
         ))
-    } else if app_lower.contains("firefox") {
+    } else if app_trimmed.contains("firefox") {
         // Firefox 对 AppleScript 支持有限，但仍保持未运行守卫避免意外拉起
         Some((
             build_running_guarded_browser_script_macos(
@@ -3339,79 +3790,61 @@ fn browser_url_script_macos(app_lower: &str) -> Option<(String, &'static str)> {
             ),
             "Firefox",
         ))
-    } else if app_lower.contains("edge") {
+    } else if app_trimmed.contains("edge beta") {
         Some((
-            build_running_guarded_browser_script_macos(
-                "Microsoft Edge",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
+            build_chromium_active_tab_script_macos("Microsoft Edge Beta"),
+            "Edge Beta",
+        ))
+    } else if app_trimmed.contains("edge dev") {
+        Some((
+            build_chromium_active_tab_script_macos("Microsoft Edge Dev"),
+            "Edge Dev",
+        ))
+    } else if app_trimmed.contains("edge canary") {
+        Some((
+            build_chromium_active_tab_script_macos("Microsoft Edge Canary"),
+            "Edge Canary",
+        ))
+    } else if app_trimmed.contains("msedge")
+        || app_trimmed.contains("microsoft edge")
+        || app_trimmed == "edge"
+    {
+        Some((
+            build_chromium_active_tab_script_macos("Microsoft Edge"),
             "Edge",
         ))
-    } else if app_lower.contains("arc") {
+    } else if app_trimmed == "arc" {
+        Some((build_chromium_active_tab_script_macos("Arc"), "Arc"))
+    } else if app_trimmed.contains("brave browser beta") {
         Some((
-            build_running_guarded_browser_script_macos(
-                "Arc",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
-            "Arc",
+            build_chromium_active_tab_script_macos("Brave Browser Beta"),
+            "Brave Beta",
         ))
-    } else if app_lower.contains("brave") {
+    } else if app_trimmed.contains("brave browser nightly") {
         Some((
-            build_running_guarded_browser_script_macos(
-                "Brave Browser",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
+            build_chromium_active_tab_script_macos("Brave Browser Nightly"),
+            "Brave Nightly",
+        ))
+    } else if app_trimmed.contains("brave") {
+        Some((
+            build_chromium_active_tab_script_macos("Brave Browser"),
             "Brave",
         ))
-    } else if app_lower.contains("opera") {
+    } else if app_trimmed.contains("opera gx") {
         Some((
-            build_running_guarded_browser_script_macos(
-                "Opera",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
-            "Opera",
+            build_chromium_active_tab_script_macos("Opera GX"),
+            "Opera GX",
         ))
-    } else if app_lower.contains("vivaldi") {
+    } else if app_trimmed.contains("opera") {
+        Some((build_chromium_active_tab_script_macos("Opera"), "Opera"))
+    } else if app_trimmed.contains("vivaldi") {
+        Some((build_chromium_active_tab_script_macos("Vivaldi"), "Vivaldi"))
+    } else if app_trimmed.contains("chromium") {
         Some((
-            build_running_guarded_browser_script_macos(
-                "Vivaldi",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
-            "Vivaldi",
-        ))
-    } else if app_lower.contains("chromium") {
-        Some((
-            build_running_guarded_browser_script_macos(
-                "Chromium",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
+            build_chromium_active_tab_script_macos("Chromium"),
             "Chromium",
         ))
-    } else if app_lower.contains("orion") {
+    } else if app_trimmed.contains("orion") {
         Some((
             build_running_guarded_browser_script_macos(
                 "Orion",
@@ -3423,30 +3856,42 @@ fn browser_url_script_macos(app_lower: &str) -> Option<(String, &'static str)> {
             ),
             "Orion",
         ))
-    } else if app_lower.contains("sidekick") {
+    } else if app_trimmed.contains("sidekick") {
         // Sidekick 基于 Chromium
         Some((
-            build_running_guarded_browser_script_macos(
-                "Sidekick",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
+            build_chromium_active_tab_script_macos("Sidekick"),
             "Sidekick",
         ))
-    } else if app_lower == "cent" || app_lower == "cent browser" || app_lower == "centbrowser" {
+    } else if app_trimmed == "dia" {
+        Some((build_chromium_active_tab_script_macos("Dia"), "Dia"))
+    } else if app_trimmed == "comet" {
+        Some((build_chromium_active_tab_script_macos("Comet"), "Comet"))
+    } else if app_trimmed.contains("tabbit") {
+        Some((build_chromium_active_tab_script_macos("Tabbit"), "Tabbit"))
+    } else if app_trimmed.contains("wavebox") {
+        Some((build_chromium_active_tab_script_macos("Wavebox"), "Wavebox"))
+    } else if app_trimmed.contains("yandex") {
+        Some((build_chromium_active_tab_script_macos("Yandex"), "Yandex"))
+    } else if app_trimmed == "whale" || app_trimmed.contains("naver whale") {
+        Some((build_chromium_active_tab_script_macos("Whale"), "Whale"))
+    } else if app_trimmed.contains("qq browser")
+        || app_trimmed.contains("qqbrowser")
+        || app_trimmed.contains("qq浏览器")
+    {
+        Some((
+            build_chromium_active_tab_script_macos("QQBrowser"),
+            "QQ Browser",
+        ))
+    } else if app_trimmed == "quark"
+        || app_trimmed.contains("quark browser")
+        || app_trimmed.contains("夸克浏览器")
+    {
+        Some((build_chromium_active_tab_script_macos("Quark"), "Quark"))
+    } else if app_trimmed == "cent" || app_trimmed == "cent browser" || app_trimmed == "centbrowser"
+    {
         // Cent Browser 基于 Chromium
         Some((
-            build_running_guarded_browser_script_macos(
-                "Cent Browser",
-                r#"        if (count of windows) > 0 then
-            return URL of active tab of front window
-        else
-            return ""
-        end if"#,
-            ),
+            build_chromium_active_tab_script_macos("Cent Browser"),
             "Cent Browser",
         ))
     } else {
@@ -3454,12 +3899,20 @@ fn browser_url_script_macos(app_lower: &str) -> Option<(String, &'static str)> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn browser_url_system_events_process_name_macos(app_lower: &str) -> Option<&'static str> {
     if app_lower.contains("firefox") {
         Some("Firefox")
-    } else if app_lower.contains("zen") {
+    } else if is_zen_browser_name(app_lower) {
         Some("Zen")
+    } else if app_lower.contains("librewolf") {
+        Some("LibreWolf")
+    } else if app_lower.contains("waterfox") {
+        Some("Waterfox")
+    } else if app_lower.contains("floorp") {
+        Some("Floorp")
+    } else if app_lower.contains("duckduckgo") {
+        Some("DuckDuckGo")
     } else {
         None
     }
@@ -3668,6 +4121,10 @@ const MACOS_BROWSER_URL_CACHE_TTL: Duration = Duration::from_secs(3);
 
 #[cfg(target_os = "macos")]
 fn get_browser_url(app_name: &str, window_title: &str) -> Option<String> {
+    if !is_browser_app(app_name) {
+        return None;
+    }
+
     let cache_key = (app_name.to_string(), window_title.to_string());
     if let Ok(cache) = MACOS_BROWSER_URL_CACHE.lock() {
         if let Some((cached_at, cached_url)) = cache.get(&cache_key) {
@@ -3691,9 +4148,13 @@ fn get_browser_url(app_name: &str, window_title: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn get_browser_url_uncached_macos(app_name: &str, window_title: &str) -> Option<String> {
+    if !is_browser_app(app_name) {
+        return None;
+    }
+
     let app_lower = app_name.to_lowercase();
 
-    if app_lower.contains("firefox") || app_lower.contains("zen") {
+    if matches_firefox_family_browser(&app_lower) {
         if let Some(url) = firefox_family_session_store_url(app_name, window_title) {
             return Some(url);
         }
@@ -3703,36 +4164,42 @@ fn get_browser_url_uncached_macos(app_name: &str, window_title: &str) -> Option<
         if let Some(url) = get_browser_url_via_system_events(process_name) {
             return Some(url);
         }
-        log::debug!("{process_name} 未从辅助功能树中提取到 URL");
-        return None;
+        log::debug!("{process_name} 未从辅助功能树中提取到 URL，尝试窗口标题兜底");
+        return infer_browser_page_hint(window_title);
     }
 
     let Some((script, browser_name)) = browser_url_script_macos(&app_lower) else {
-        log::debug!("未识别的浏览器: {app_name}");
-        return None;
+        log::debug!("未配置 AppleScript 的浏览器 {app_name}，尝试窗口标题兜底");
+        return infer_browser_page_hint(window_title);
     };
 
     log::debug!("尝试获取 {browser_name} URL: {app_name}");
 
-    let output = run_monitor_command_with_timeout(
+    let output = match run_monitor_command_with_timeout(
         Command::new("osascript").arg("-e").arg(script),
         &format!("{browser_name} URL 采集"),
-    )
-    .ok()?;
+    ) {
+        Ok(output) => output,
+        Err(err) => {
+            log::debug!("执行 {browser_name} URL AppleScript 失败: {err}");
+            return infer_browser_page_hint(window_title);
+        }
+    };
 
     if output.status.success() {
-        let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !url.is_empty() && (url.starts_with("http") || url.starts_with("file")) {
-            Some(url)
-        } else {
-            log::debug!("{browser_name} 返回空 URL");
-            None
+        let raw_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Some(url) = normalize_browser_url_candidate(&raw_url).filter(|u| {
+            u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file://")
+        }) {
+            return Some(url);
         }
+        log::debug!("{browser_name} 返回空或无效 URL，尝试窗口标题兜底");
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         log::warn!("获取 {} URL 失败: {}", browser_name, stderr.trim());
-        None
     }
+
+    infer_browser_page_hint(window_title)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -3752,13 +4219,13 @@ fn get_browser_url_linux(app_name: &str, window_title: &str) -> Option<String> {
     infer_browser_page_hint(window_title)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 fn matches_firefox_family_browser(app_lower: &str) -> bool {
     app_lower.contains("firefox")
-        || app_lower.contains("zen")
+        || is_zen_browser_name(app_lower)
         || app_lower.contains("librewolf")
         || app_lower.contains("waterfox")
+        || app_lower.contains("floorp")
 }
 
 #[cfg(target_os = "macos")]
@@ -4596,10 +5063,14 @@ fn find_focused_sway_node(value: &Value) -> Option<&Value> {
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_kdotool_geometry_output(output: &str) -> Option<WindowBounds> {
-    let position_regex =
-        Regex::new(r"Position:\s*(-?\d+),\s*(-?\d+)").expect("kdotool 位置 regex 应可编译");
-    let geometry_regex =
-        Regex::new(r"Geometry:\s*(\d+)x(\d+)").expect("kdotool 尺寸 regex 应可编译");
+    static POSITION_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static GEOMETRY_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let position_regex = POSITION_REGEX.get_or_init(|| {
+        Regex::new(r"Position:\s*(-?\d+),\s*(-?\d+)").expect("kdotool 位置 regex 应可编译")
+    });
+    let geometry_regex = GEOMETRY_REGEX.get_or_init(|| {
+        Regex::new(r"Geometry:\s*(\d+)x(\d+)").expect("kdotool 尺寸 regex 应可编译")
+    });
 
     let position = position_regex.captures(output)?;
     let geometry = geometry_regex.captures(output)?;

@@ -4,7 +4,7 @@
   import { formatDurationLocalized, locale, t } from '$lib/i18n/index.ts';
   import {
     appIconStore,
-    getIconCacheKey,
+    getCachedAppIcon,
     preloadAppIcons,
     type AppIconCacheState,
     type AppIconInvoke,
@@ -87,7 +87,7 @@
           {#each displayApps as app, i}
             {@const iconSrc = resolveAppIconSrc(
               app.app_name,
-              appIcons[getIconCacheKey({ appName: app.app_name, executablePath: app.executable_path })]
+              getCachedAppIcon(appIcons, { appName: app.app_name, executablePath: app.executable_path })
             )}
             <div class="min-w-[5.5rem] flex-1">
               <div class="mb-2 text-center text-[11px] font-medium whitespace-nowrap tabular-nums text-slate-500 dark:text-[#7d8590]">
@@ -117,7 +117,7 @@
       {#each displayApps as app, i}
         {@const iconSrc = resolveAppIconSrc(
           app.app_name,
-          appIcons[getIconCacheKey({ appName: app.app_name, executablePath: app.executable_path })]
+          getCachedAppIcon(appIcons, { appName: app.app_name, executablePath: app.executable_path })
         )}
         <div class="app-usage-chart__row">
           <span class="app-usage-chart__heading">

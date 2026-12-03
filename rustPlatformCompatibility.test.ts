@@ -19,7 +19,8 @@ test('Linux 发布构建不应编译仅供 macOS 或测试使用的符号', () =
   );
   assert.match(
     system,
-    /#\[cfg\(any\(target_os = "macos", target_os = "windows"\)\)\]\nuse std::path::Path;/,
+    /use std::path::\{Path, PathBuf\};/,
+    'system 命令已在 macOS / Windows / Linux 统一复用 Path 与 PathBuf',
   );
   assert.match(
     bootstrap,
@@ -33,12 +34,12 @@ test('Linux 发布构建不应编译仅供 macOS 或测试使用的符号', () =
     'firefox_family_profile_dir_from_ini',
     'decode_mozlz4_bytes',
     'normalize_session_store_title',
-    'extract_active_tab_url_from_session_store_value',
+    'pick_best_firefox_tab_url',
   ]) {
     assert.match(
       monitor,
       new RegExp(
-        `#\\[cfg\\(any\\(target_os = "macos", target_os = "linux", test\\)\\)\\]\\nfn ${functionName}`,
+        `#\\[cfg\\(any\\(target_os = "windows", target_os = "macos", target_os = "linux", test\\)\\)\\]\\nfn ${functionName}`,
       ),
     );
   }
@@ -82,13 +83,13 @@ test('Windows 发布构建应保留明确类型并隔离 Unix 测试依赖', () 
   );
   assert.match(
     monitor,
-    /#\[cfg\(any\(target_os = "macos", target_os = "linux", test\)\)\]\nuse std::path::\{Path, PathBuf\};/,
-    'Firefox 会话路径依赖不应进入 Windows 生产构建',
+    /#\[cfg\(any\(target_os = "windows", target_os = "macos", target_os = "linux", test\)\)\]\nuse std::path::\{Path, PathBuf\};/,
+    'Firefox 会话路径依赖应显式限定在桌面平台与测试构建中',
   );
   assert.match(
     monitor,
-    /#\[cfg\(any\(target_os = "macos", target_os = "linux", test\)\)\]\nuse serde_json::Value;/,
-    'Firefox 与 Linux 窗口解析依赖不应进入 Windows 生产构建',
+    /#\[cfg\(any\(target_os = "windows", target_os = "macos", target_os = "linux", test\)\)\]\nuse serde_json::Value;/,
+    'Firefox 与 Linux 窗口解析依赖应显式限定在桌面平台与测试构建中',
   );
   assert.match(
     ocr,
@@ -101,11 +102,8 @@ test('Windows 发布构建应保留明确类型并隔离 Unix 测试依赖', () 
   );
   assert.match(
     system,
-    /#\[cfg\(target_os = "macos"\)\]\nuse std::path::PathBuf;/,
-  );
-  assert.match(
-    system,
-    /#\[cfg\(any\(target_os = "macos", test\)\)\]\nfn normalize_app_icon_png/,
+    /#\[cfg\(any\(target_os = "macos", target_os = "windows", test\)\)\]\nfn normalize_app_icon_png\(/,
+    'normalize_app_icon_png 仅在 macOS / Windows UWP 及测试构建中编译，避免 Linux 触发 dead_code',
   );
 });
 

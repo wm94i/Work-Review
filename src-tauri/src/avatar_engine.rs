@@ -525,8 +525,23 @@ pub fn sync_avatar_window(
             let _ = app.emit_to(AVATAR_WINDOW_LABEL, AVATAR_VISIBILITY_EVENT, true);
         }
     } else if let Some(window) = app.get_webview_window(AVATAR_WINDOW_LABEL) {
-        let _ = window.hide();
         let _ = app.emit_to(AVATAR_WINDOW_LABEL, AVATAR_VISIBILITY_EVENT, false);
+        update_avatar_interactive_regions(false, Vec::new());
+        #[cfg(target_os = "windows")]
+        clear_avatar_hwnd();
+        // 关闭桌宠时销毁透明 WebView 释放常驻内存（~80–180 MB）；
+        // 若桌宠是当前唯一存活窗口（轻量模式已关闭主窗），先标记拦截 ExitRequested 防误退出。
+        let marked_suppress = app.webview_windows().len() <= 1;
+        if marked_suppress {
+            crate::window::mark_suppress_next_exit(app);
+        }
+        if let Err(e) = window.destroy() {
+            if marked_suppress {
+                crate::window::clear_suppress_next_exit(app);
+            }
+            log::warn!("销毁桌宠窗口失败，回退为隐藏: {e}");
+            let _ = window.hide();
+        }
     }
 
     Ok(())
@@ -824,6 +839,11 @@ fn record_avatar_hwnd(window: &WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
         AVATAR_HWND.store(hwnd.0 as usize, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+#[cfg(target_os = "windows")]
+fn clear_avatar_hwnd() {
+    AVATAR_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn ensure_avatar_window(app: &AppHandle, scale: f64, body_hidden: bool) -> tauri::Result<()> {

@@ -1,7 +1,20 @@
 //! 浏览器 URL 探测节奏控制与同标题最近 URL 兜底恢复。
 
 use super::merge::{MIN_BROWSER_CHANGE_CAPTURE_INTERVAL_MS, MIN_CAPTURE_INTERVAL_MS};
+use work_review_core::config::{PrivacyConfig, UnknownUrlFallback};
 use work_review_core::database::Database;
+
+pub(crate) fn recover_browser_url_if_allowed(
+    privacy: &PrivacyConfig,
+    recover: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if privacy.effective_unknown_url_fallback() == UnknownUrlFallback::Record {
+        recover()
+    } else {
+        None
+    }
+}
+
 /// 浏览器 URL 采集偶发失败时，尝试从最近同窗口标题的活动里恢复 URL。
 /// 这是近似统计兜底：优先减少同一页面被切碎成多段或掉成 0 站点 0 页面。
 pub(crate) fn recover_recent_browser_url(
@@ -9,19 +22,15 @@ pub(crate) fn recover_recent_browser_url(
     app_name: &str,
     window_title: &str,
     now_ts: i64,
-    max_age_secs: i64,
 ) -> Option<String> {
-    if !work_review_core::categorize::is_browser_app(app_name) || window_title.is_empty() {
-        return None;
-    }
-
+    const MAX_AGE_SECS: i64 = 120;
     database
         .get_latest_activity_by_app_title(app_name, window_title)
         .ok()
         .flatten()
         .and_then(|activity| {
-            let age = now_ts - activity.timestamp;
-            if age <= max_age_secs {
+            let age = now_ts.saturating_sub(activity.timestamp);
+            if (0..=MAX_AGE_SECS).contains(&age) {
                 activity.browser_url.filter(|url| !url.is_empty())
             } else {
                 None
@@ -93,4 +102,27 @@ pub(crate) fn browser_change_capture_min_interval_ms(
 
 pub(crate) fn should_refresh_browser_url_before_record(app_name: &str, window_title: &str) -> bool {
     work_review_core::categorize::is_browser_app(app_name) && !window_title.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use work_review_core::privacy::{PrivacyAction, PrivacyFilter};
+
+    #[test]
+    fn 未知网址开启脱敏后应忽略先前恢复的地址() {
+        let mut privacy = PrivacyConfig::default();
+        let history =
+            recover_browser_url_if_allowed(&privacy, || Some("https://public.example/work".into()));
+        assert!(history.is_some());
+
+        privacy.excluded_domains.push("private.example".into());
+        let url = recover_browser_url_if_allowed(&privacy, || history);
+        assert_eq!(url, None);
+        let filter = PrivacyFilter::from_config(&privacy);
+        assert_eq!(
+            filter.check_privacy_full("Firefox", "Workspace", url.as_deref()),
+            PrivacyAction::Anonymize
+        );
+    }
 }

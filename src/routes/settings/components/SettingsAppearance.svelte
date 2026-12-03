@@ -588,7 +588,7 @@
             on:click={() => selectAvatarPreset(preset.id)}
             aria-pressed={config.avatar_preset === preset.id}
           >
-            <div class="h-24 w-full rounded-xl border border-slate-200 bg-slate-50 dark:border-[#30363d] dark:bg-[#0d1117]/70">
+            <div class="h-24 w-full rounded-[var(--radius-md)] border border-slate-200 bg-slate-50 dark:border-[#30363d] dark:bg-[#0d1117]/70">
               <AvatarPresetPreview presetId={preset.id} selected={config.avatar_preset === preset.id} />
             </div>
             <div class="mt-3 text-sm font-semibold text-slate-900 dark:text-[#e6edf3]">

@@ -365,6 +365,8 @@ pub(crate) fn update_app_config_with_source(
         previous_avatar_y,
         previous_hide_dock_icon,
         previous_lightweight_mode,
+        webdav_target_changed,
+        screenshots_disabled,
         should_push_sync,
         should_pull_sync_first,
         avatar_state,
@@ -431,6 +433,12 @@ pub(crate) fn update_app_config_with_source(
             &config.avatar_persona,
             config.avatar_body_hidden,
         );
+        let webdav_target_changed = previous_config.remote_storage.webdav.url
+            != config.remote_storage.webdav.url
+            || previous_config.remote_storage.webdav.path_prefix
+                != config.remote_storage.webdav.path_prefix;
+        let screenshots_disabled =
+            previous_config.storage.screenshots_enabled && !config.storage.screenshots_enabled;
         (
             previous_config.avatar_enabled,
             previous_config.avatar_scale,
@@ -443,6 +451,8 @@ pub(crate) fn update_app_config_with_source(
             previous_config.avatar_y,
             previous_config.hide_dock_icon,
             previous_config.lightweight_mode,
+            webdav_target_changed,
+            screenshots_disabled,
             should_push_sync,
             should_pull_sync_first,
             state.avatar_state.clone(),
@@ -509,7 +519,15 @@ pub(crate) fn update_app_config_with_source(
     }
 
     if dock_visibility_changed {
+        crate::close_hidden_main_window_if_lightweight(&app, config.lightweight_mode);
         crate::sync_effective_dock_visibility(&app);
+    }
+
+    if webdav_target_changed {
+        crate::remote_upload::clear_ensured_webdav_dirs_cache();
+    }
+    if screenshots_disabled {
+        crate::ocr::shutdown_ocr_workers();
     }
 
     crate::localhost_api::sync_localhost_api_runtime(&app, state)?;

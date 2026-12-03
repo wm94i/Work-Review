@@ -361,6 +361,75 @@ impl From<&StorageConfig> for ScreenshotConfig {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const SCREENSHOT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_SCREENSHOT_COMMAND_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+/// OCR 临时源图最长边上限：4K/5K 或多屏原图缩放到 2560px，
+/// 在兼顾高分屏小字 OCR 清晰度的同时显著降低 PNG 编解码、macOS Vision 及 WinRT SoftwareBitmap 峰值内存。
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+const MAX_OCR_SOURCE_DIMENSION: u32 = 2560;
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+fn save_ocr_source_png(dynamic_image: &DynamicImage, path: &Path) -> Result<()> {
+    let width = dynamic_image.width();
+    let height = dynamic_image.height();
+    if width > MAX_OCR_SOURCE_DIMENSION || height > MAX_OCR_SOURCE_DIMENSION {
+        let resized = dynamic_image.resize(
+            MAX_OCR_SOURCE_DIMENSION,
+            MAX_OCR_SOURCE_DIMENSION,
+            FilterType::Triangle,
+        );
+        resized
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(|e| AppError::Screenshot(format!("保存 OCR 临时图失败: {e}")))
+    } else {
+        dynamic_image
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(|e| AppError::Screenshot(format!("保存 OCR 临时图失败: {e}")))
+    }
+}
+
+/// 将单块 RGBA 屏幕缓冲区按行拷贝到拼接画布，统一边界校验并便于跨平台单元测试。
+#[cfg(any(target_os = "macos", test))]
+fn blit_rgba_rows(
+    canvas_raw: &mut [u8],
+    canvas_size: (u32, u32),
+    offset: (u32, u32),
+    src_size: (u32, u32),
+    src_raw: &[u8],
+) -> Result<()> {
+    let (canvas_width, canvas_height) = canvas_size;
+    let (start_x, start_y) = offset;
+    let (width, height) = src_size;
+    let canvas_stride = (canvas_width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| AppError::Screenshot("多屏画布宽度溢出".to_string()))?;
+    let expected_canvas_len = canvas_stride
+        .checked_mul(canvas_height as usize)
+        .ok_or_else(|| AppError::Screenshot("多屏画布尺寸溢出".to_string()))?;
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| AppError::Screenshot("单屏行宽溢出".to_string()))?;
+    let expected_src_len = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| AppError::Screenshot("单屏像素缓冲区溢出".to_string()))?;
+
+    if canvas_raw.len() < expected_canvas_len
+        || src_raw.len() < expected_src_len
+        || start_x.saturating_add(width) > canvas_width
+        || start_y.saturating_add(height) > canvas_height
+    {
+        return Err(AppError::Screenshot("多屏画布拼接越界".to_string()));
+    }
+
+    let dst_x_bytes = (start_x as usize) * 4;
+    for y in 0..(height as usize) {
+        let src_start = y * row_bytes;
+        let dst_start = ((start_y as usize) + y) * canvas_stride + dst_x_bytes;
+        canvas_raw[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src_raw[src_start..src_start + row_bytes]);
+    }
+    Ok(())
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_screenshot_command_with_timeout(command: &mut Command, context: &str) -> Result<Output> {
@@ -369,18 +438,22 @@ fn run_screenshot_command_with_timeout(command: &mut Command, context: &str) -> 
         .spawn()
         .map_err(|error| AppError::Screenshot(format!("{context} 启动失败: {error}")))?;
 
-    // 在独立线程持续排空 stdout/stderr，既保留 xrandr / gdbus 等查询输出，又避免管道写满阻塞子进程。
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
+    // 在独立线程持续排空 stdout/stderr，限制读取上限防止异常子进程输出打爆内存，同时避免管道写满阻塞。
+    let stdout_handle = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
+            let _ = pipe
+                .take(MAX_SCREENSHOT_COMMAND_OUTPUT_BYTES)
+                .read_to_end(&mut buf);
             buf
         })
     });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
+    let stderr_handle = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
+            let _ = pipe
+                .take(MAX_SCREENSHOT_COMMAND_OUTPUT_BYTES)
+                .read_to_end(&mut buf);
             buf
         })
     });
@@ -1091,6 +1164,12 @@ impl ScreenshotService {
 
             let image = image::open(source_for_decode)
                 .map_err(|e| AppError::Screenshot(format!("读取截图失败: {e}")))?;
+            if need_ocr_source
+                && (image.width() > MAX_OCR_SOURCE_DIMENSION
+                    || image.height() > MAX_OCR_SOURCE_DIMENSION)
+            {
+                save_ocr_source_png(&image, &ocr_source_path)?;
+            }
             let image_hash = Self::compute_dhash_from_dynamic_image(&image);
             let archive_image = prepare_archive_image_with_config(image, &self.config);
             let width = archive_image.width();
@@ -1155,9 +1234,7 @@ impl ScreenshotService {
         let persist_result = (|| -> Result<(u32, u32, u64, Option<PathBuf>)> {
             let image_hash = Self::compute_dhash_from_dynamic_image(&dynamic_image);
             let saved_ocr_path = if need_ocr_source {
-                dynamic_image
-                    .save_with_format(&ocr_source_path, image::ImageFormat::Png)
-                    .map_err(|e| AppError::Screenshot(format!("保存 OCR 临时图失败: {e}")))?;
+                save_ocr_source_png(&dynamic_image, &ocr_source_path)?;
                 Some(ocr_source_path.clone())
             } else {
                 None
@@ -1232,9 +1309,7 @@ impl ScreenshotService {
         let ocr_source_path = if should_save_ocr {
             let (_, ocr_path) = capture_output_paths(&self.data_dir, screenshots_dir, time_str);
             ensure_parent_dir(&ocr_path)?;
-            dynamic_image
-                .save_with_format(&ocr_path, image::ImageFormat::Png)
-                .map_err(|e| AppError::Screenshot(format!("保存合并 OCR 临时图失败: {e}")))?;
+            save_ocr_source_png(&dynamic_image, &ocr_path)?;
             Some(ocr_path)
         } else {
             None
@@ -1456,7 +1531,16 @@ impl ScreenshotService {
             return Err(AppError::Screenshot("没有找到屏幕".to_string()));
         }
 
-        let mut captured_images = Vec::new();
+        if screens.len() == 1 {
+            let image = self.capture_single_display_macos(
+                &screens[0],
+                screenshots_dir,
+                &format!("{time_str}_display_0"),
+            )?;
+            return Ok(DynamicImage::ImageRgba8(image));
+        }
+
+        let mut captured_images = Vec::with_capacity(screens.len());
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
@@ -1491,26 +1575,23 @@ impl ScreenshotService {
 
         let canvas_width = (max_x - min_x).max(1) as u32;
         let canvas_height = (max_y - min_y).max(1) as u32;
-        let mut canvas = RgbaImage::new(canvas_width, canvas_height);
+        let mut canvas_raw = vec![0u8; (canvas_width as usize) * (canvas_height as usize) * 4];
 
         for (offset_x, offset_y, width, height, raw_pixels) in captured_images {
             let start_x = (offset_x - min_x) as u32;
             let start_y = (offset_y - min_y) as u32;
-
-            for y in 0..height {
-                for x in 0..width {
-                    let pixel_index = ((y * width + x) * 4) as usize;
-                    let pixel = image::Rgba([
-                        raw_pixels[pixel_index],
-                        raw_pixels[pixel_index + 1],
-                        raw_pixels[pixel_index + 2],
-                        raw_pixels[pixel_index + 3],
-                    ]);
-                    canvas.put_pixel(start_x + x, start_y + y, pixel);
-                }
-            }
+            blit_rgba_rows(
+                &mut canvas_raw,
+                (canvas_width, canvas_height),
+                (start_x, start_y),
+                (width, height),
+                &raw_pixels,
+            )?;
+            drop(raw_pixels);
         }
 
+        let canvas = RgbaImage::from_raw(canvas_width, canvas_height, canvas_raw)
+            .ok_or_else(|| AppError::Screenshot("拼接多屏画布失败".to_string()))?;
         Ok(DynamicImage::ImageRgba8(canvas))
     }
 
@@ -1886,8 +1967,10 @@ fn linux_window_rect(
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_xrandr_active_monitor_rects(output: &str) -> Vec<LinuxCaptureRect> {
-    let regex =
-        Regex::new(r"(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)").expect("xrandr regex 应可编译");
+    static XRANDR_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let regex = XRANDR_REGEX.get_or_init(|| {
+        Regex::new(r"(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)").expect("xrandr regex 应可编译")
+    });
 
     regex
         .captures_iter(output)
@@ -1923,8 +2006,10 @@ fn run_xrandr_active_monitors() -> Option<Vec<LinuxCaptureRect>> {
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_gnome_display_config_positions(output: &str) -> Vec<(i32, i32)> {
-    let regex =
-        Regex::new(r"\((-?\d+), (-?\d+), [0-9.]+, uint32").expect("display config regex 应可编译");
+    static DISPLAY_CONFIG_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let regex = DISPLAY_CONFIG_REGEX.get_or_init(|| {
+        Regex::new(r"\((-?\d+), (-?\d+), [0-9.]+, uint32").expect("display config regex 应可编译")
+    });
 
     regex
         .captures_iter(output)
@@ -2902,5 +2987,61 @@ TeamIdentifier=ABC1234567
     fn 非macos平台屏幕录制权限预检应始终返回已授权以免影响截屏() {
         assert!(super::has_screen_capture_permission());
         assert!(!super::is_current_app_adhoc_signed());
+    }
+
+    #[test]
+    fn ocr临时图保存应对超宽图像降采样并在阈值内保持原尺寸() {
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir =
+            std::env::temp_dir().join(format!("work-review-ocr-downscale-test-{unique_suffix}"));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let large_path = temp_dir.join("large_ocr.png");
+        let large_img =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(3840, 2160, Rgba([1, 2, 3, 255])));
+        super::save_ocr_source_png(&large_img, &large_path).unwrap();
+        let loaded_large = image::open(&large_path).unwrap();
+        assert_eq!(loaded_large.width(), super::MAX_OCR_SOURCE_DIMENSION);
+        assert!(loaded_large.height() <= super::MAX_OCR_SOURCE_DIMENSION);
+
+        let small_path = temp_dir.join("small_ocr.png");
+        let small_img =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(1280, 720, Rgba([4, 5, 6, 255])));
+        super::save_ocr_source_png(&small_img, &small_path).unwrap();
+        let loaded_small = image::open(&small_path).unwrap();
+        assert_eq!((loaded_small.width(), loaded_small.height()), (1280, 720));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn 多屏rgba按行拼接应准确写入偏移位置并拦截越界() {
+        let mut canvas = vec![0u8; 4 * 3 * 4];
+        let left = vec![
+            10, 20, 30, 255, 11, 21, 31, 255, // row 0 (2px)
+            12, 22, 32, 255, 13, 23, 33, 255, // row 1 (2px)
+        ];
+        let right = vec![
+            90, 80, 70, 255, 91, 81, 71, 255, // row 0 (2px)
+            92, 82, 72, 255, 93, 83, 73, 255, // row 1 (2px)
+        ];
+
+        super::blit_rgba_rows(&mut canvas, (4, 3), (0, 0), (2, 2), &left).unwrap();
+        super::blit_rgba_rows(&mut canvas, (4, 3), (2, 1), (2, 2), &right).unwrap();
+
+        // (1, 0) 来自 left[1]
+        assert_eq!(&canvas[4..8], &[11, 21, 31, 255]);
+        // (2, 1) 来自 right[0]
+        let idx_2_1 = (4 + 2) * 4;
+        assert_eq!(&canvas[idx_2_1..idx_2_1 + 4], &[90, 80, 70, 255]);
+        // (3, 2) 来自 right[3]
+        let idx_3_2 = (2 * 4 + 3) * 4;
+        assert_eq!(&canvas[idx_3_2..idx_3_2 + 4], &[93, 83, 73, 255]);
+
+        // 越界偏移应返回错误而非 panic
+        assert!(super::blit_rgba_rows(&mut canvas, (4, 3), (3, 0), (2, 2), &left).is_err());
     }
 }

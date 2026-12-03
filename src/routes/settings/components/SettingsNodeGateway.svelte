@@ -145,12 +145,15 @@
 
   let tgStatusRefreshing = false;
   let lastPolledTelegramChatIds = '';
+  let destroyed = false;
 
   async function refreshTelegramBotStatus() {
-    if (tgStatusRefreshing) return;
+    if (destroyed || tgStatusRefreshing) return;
     tgStatusRefreshing = true;
     try {
-      tgBotStatus = await invoke<TelegramBotStatus>('get_telegram_bot_status');
+      const nextStatus = await invoke<TelegramBotStatus>('get_telegram_bot_status');
+      if (destroyed) return;
+      tgBotStatus = nextStatus;
       if (tgBotStatus?.allowedChatIds) {
         const nextSnapshot = JSON.stringify(tgBotStatus.allowedChatIds);
         // 仅当后端实际变化时同步，避免轮询覆盖表单中尚未保存的编辑内容
@@ -167,13 +170,18 @@
   }
 
   function startTelegramStatusPolling() {
+    if (destroyed) return;
     stopTelegramStatusPolling();
     refreshTelegramBotStatus();
     let attempts = 0;
     tgStatusPollId = setInterval(async () => {
+      if (destroyed) {
+        stopTelegramStatusPolling();
+        return;
+      }
       attempts++;
       await refreshTelegramBotStatus();
-      if (attempts >= 6 || (tgBotStatus && !tgBotStatus.starting)) {
+      if (destroyed || attempts >= 6 || (tgBotStatus && !tgBotStatus.starting)) {
         stopTelegramStatusPolling();
       }
     }, 3000);
@@ -187,21 +195,29 @@
   }
 
   async function refreshWecomBotStatus() {
+    if (destroyed) return;
     try {
-      wecomBotStatus = await invoke<WecomBotStatus>('get_wecom_bot_status');
+      const nextStatus = await invoke<WecomBotStatus>('get_wecom_bot_status');
+      if (destroyed) return;
+      wecomBotStatus = nextStatus;
     } catch (e) {
       /* ignore */
     }
   }
 
   function startWecomStatusPolling() {
+    if (destroyed) return;
     stopWecomStatusPolling();
     refreshWecomBotStatus();
     let attempts = 0;
     wecomStatusPollId = setInterval(async () => {
+      if (destroyed) {
+        stopWecomStatusPolling();
+        return;
+      }
       attempts++;
       await refreshWecomBotStatus();
-      if (attempts >= 8 || (wecomBotStatus && !wecomBotStatus.starting)) {
+      if (destroyed || attempts >= 8 || (wecomBotStatus && !wecomBotStatus.starting)) {
         stopWecomStatusPolling();
       }
     }, 3000);
@@ -216,6 +232,7 @@
         invoke<TelegramBotStatus>('get_telegram_bot_status'),
         invoke<WecomBotStatus>('get_wecom_bot_status'),
       ]);
+      if (destroyed) return;
       nodeStatus = node;
       localStatus = local;
       tgBotStatus = tg;
@@ -232,7 +249,9 @@
     } catch (e) {
       console.error('加载接入管理状态失败:', e);
     }
-    loading = false;
+    if (!destroyed) {
+      loading = false;
+    }
   }
 
   async function persistConfig() {
@@ -240,6 +259,7 @@
     normalizeConfig();
     try {
       await invoke<void>('save_config', { config });
+      if (destroyed) return;
       dispatch('change', { autosaved: true });
       // Reload status after save
       const [node, local, tg, wecom] = await Promise.all([
@@ -248,6 +268,7 @@
         invoke<TelegramBotStatus>('get_telegram_bot_status'),
         invoke<WecomBotStatus>('get_wecom_bot_status'),
       ]);
+      if (destroyed) return;
       nodeStatus = node;
       localStatus = local;
       tgBotStatus = tg;
@@ -256,9 +277,13 @@
         startWecomStatusPolling();
       }
     } catch (e) {
-      dispatch('toast', { message: t('nodeGatewayPage.saveFailed', { error: e }), type: 'error' });
+      if (!destroyed) {
+        dispatch('toast', { message: t('nodeGatewayPage.saveFailed', { error: e }), type: 'error' });
+      }
     }
-    saving = false;
+    if (!destroyed) {
+      saving = false;
+    }
   }
 
   function handleToast(e: CustomEvent<ToastDetail>) {
@@ -285,6 +310,7 @@
   onDestroy(() => {
     stopTelegramStatusPolling();
     stopWecomStatusPolling();
+    destroyed = true;
   });
 </script>
 

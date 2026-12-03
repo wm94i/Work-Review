@@ -97,12 +97,3 @@ export function getPreferredTimelineAppName(activity: TimelineActivityLike = {})
 
   return rawAppName || rawTitle;
 }
-
-export function shouldPreferTimelineFallbackIcon(activity: TimelineActivityLike = {}): boolean {
-  const rawAppName = trimmed(activity.appName || activity.app_name);
-  if (!rawAppName) {
-    return false;
-  }
-
-  return isGenericInstallerToken(rawAppName) || isInstallerLikeName(rawAppName);
-}

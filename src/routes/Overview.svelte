@@ -1369,6 +1369,7 @@
     } catch (e) {
       workGoalMinutes = null;
     }
+    if (componentDestroyed) return;
     loadHourlyBreakdown();
     loadStats();
     if (!document.hidden) {
@@ -1401,6 +1402,7 @@
     }
 
     handleVisibilityChange = () => {
+      if (componentDestroyed) return;
       if (document.hidden) {
         if (clockInterval) clearInterval(clockInterval);
         if (refreshInterval) clearInterval(refreshInterval);
@@ -1409,6 +1411,8 @@
       } else {
         currentTime = new Date();
         lastCheckDate = currentTime.getDate();
+        if (clockInterval) clearInterval(clockInterval);
+        if (refreshInterval) clearInterval(refreshInterval);
         clockInterval = setInterval(() => {
           const now = new Date();
           if (
@@ -1450,6 +1454,7 @@
     // 组件可能在 await 期间已销毁，避免监听器泄漏
     if (componentDestroyed) {
       if (un) un();
+      return;
     } else {
       unlisten = un;
     }

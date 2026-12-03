@@ -212,7 +212,7 @@ async fn main() {
             }
             if let Ok(mut map) = entity_category_cache().write() {
                 for (key, base, semantic) in entries {
-                    map.insert(key, (base, semantic));
+                    insert_entity_category_cache_bounded(&mut map, key, base, semantic);
                 }
             }
         }
@@ -431,8 +431,6 @@ async fn main() {
                 log::warn!("初始化开机自启功能失败: {e}");
             }
 
-            let window =
-                ensure_main_window(app.handle()).expect("main window should exist at setup");
             let launch_args = std::env::args().collect::<Vec<_>>();
             // 获取 Arc<Mutex<AppState>> 并克隆以便在异步任务中使用
             let state = app.state::<Arc<Mutex<AppState>>>();
@@ -457,12 +455,13 @@ async fn main() {
                 result
             };
 
-            if should_hide_main_window {
-                let _ = window.hide();
-                let _ = app.emit("main-window-visibility", false);
-            } else {
+            if should_create_main_window_on_setup(should_hide_main_window) {
+                let window =
+                    ensure_main_window(app.handle()).expect("main window should exist at setup");
                 let _ = window.show();
                 let _ = app.emit("main-window-visibility", true);
+            } else {
+                log::info!("静默启动：延迟创建主窗口 WebView，待托盘或快捷键唤醒时再按需创建");
             }
 
             let state_clone = state.inner().clone();
@@ -828,6 +827,7 @@ async fn main() {
             tauri::RunEvent::Exit => {
                 avatar_input::set_avatar_enabled_flag(false);
                 avatar_input::stop_avatar_input_monitor(_app_handle);
+                ocr::shutdown_ocr_workers();
                 if let Some(state) = _app_handle.try_state::<Arc<Mutex<AppState>>>() {
                     flush_active_recording_session_on_exit(state.inner());
                 }

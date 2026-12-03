@@ -220,7 +220,7 @@ Work Review 的核心始终是**本地记录**。AI 的作用是让记录更容�
 ## 快速开始
 
 1. 从 [Releases](https://github.com/wm94i/Work-Review/releases/latest) 下载对应平台安装包
-2. macOS 需授予屏幕录制、辅助功能权限
+2. macOS 需授予屏幕录制、辅助功能权限（启用桌宠联动时一并授予输入监控）
 3. 保持后台运行一段时间
 4. 回到概览 / 时间线 / 日报查看当天记录
 
@@ -231,7 +231,7 @@ Work Review 的核心始终是**本地记录**。AI 的作用是让记录更容�
 | Linux x86_64 (X11 / Wayland) | `.deb` / `.rpm` / `.AppImage` |
 | Linux ARM64 (aarch64) | `.deb` / `.rpm` / `.AppImage` |
 
-**macOS：** 截图需「录屏与系统录音（屏幕录制）」权限，桌宠联动需「辅助功能 + 输入监控」。首次提示「已损坏」时：`sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`。升级后若仍持续提示无权限（即使开关已开启），请在「系统设置 › 隐私与安全性 › 录屏与系统录音（屏幕录制）/ 辅助功能」（如开启桌宠联动，一并检查「输入监控」）中，选中所有旧的 **Work Review** 条目点下方 **`-`** 号移除，再点 **`+`** 或拖入 `/Applications/Work Review.app` 重新勾选并重启应用即可恢复（原因见 [#143](https://github.com/wm94i/Work-Review/issues/143)）。
+**macOS：** 截图需「录屏与系统录音（屏幕录制）」权限，桌宠联动需「辅助功能 + 输入监控」。首次提示「已损坏」时：`sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`。手动下载 `.dmg` 拖入替换前，请先从顶部菜单栏图标点击「退出」（或按 `⌘Q`）彻底关闭后台常驻进程（关闭主窗口默认隐藏到托盘；应用内「更新并重启」会自动替换）。升级后若仍持续提示无权限（即使开关已开启），请在「系统设置 › 隐私与安全性 › 录屏与系统录音（屏幕录制）/ 辅助功能」（如开启桌宠联动，一并检查「输入监控」）中，选中所有旧的 **Work Review** 条目点下方 **`-`** 号移除，再点 **`+`** 或拖入 `/Applications/Work Review.app` 重新勾选并重启应用即可恢复（原因见 [#143](https://github.com/wm94i/Work-Review/issues/143)）。
 
 **Windows：** 依赖 Microsoft Edge WebView2 Runtime。
 
@@ -241,9 +241,7 @@ Work Review 的核心始终是**本地记录**。AI 的作用是让记录更容�
 - 更新需下载便携 ZIP，退出后替换 EXE 并保留原 `Data`，不运行安装版更新器。便携模式不能切换到外部数据目录；退出并备份、移走 `Data` 后可恢复本机原有目录。
 - WebView2 缓存、自启动注册和用户选择的外部导出路径仍由系统管理；`Data` 可能含 API Key，请勿公开分享。
 
-**[v1.2.1 正式版](https://github.com/wm94i/Work-Review/releases/tag/v1.2.1) 提供 Windows 安装包与便携 ZIP；升级内容及兼容说明见 [变更记录](./CHANGELOG.md#121---2026-11-28)。**
-
-[v1.2.2-rc.3](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.3) 用于测试代理直连兜底与测试版检查容错、杜绝 macOS 反复弹系统录屏提示、含「输入监控」的三项权限恢复向导、设置页底部浮动保存栏，并包含 `1.2.2-rc.1/rc.2` 的更新弹窗与可靠性修复。在关于页开启「接收测试版」后使用检查更新按钮获取；测试更新需确认，便携版与 Linux 按提示前往发布页。测试前备份完整数据目录，正式版 Latest 保持 1.2.1。详见 [RC 变更记录](./CHANGELOG.md#122-rc3---2026-12-02)。
+**[v1.2.2 正式版](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2) 提供 Windows 安装包与便携 ZIP，包含三套界面风格视觉重构、常驻内存优化、跨平台原生图标与浏览器 URL 隐私修复、新版静默更新与 macOS 权限恢复向导；详见 [变更记录](./CHANGELOG.md#122---2026-12-03)。**
 
 > **Windows 11 智能应用控制**：当前 Windows 包未配置商业 Authenticode 签名，系统可能拦截启动。请从官方发布页下载；受管理设备请遵循管理员策略。详见 [#139](https://github.com/wm94i/Work-Review/issues/139)。
 
@@ -403,7 +401,7 @@ npm run tauri:dev    # 开发
 npm run tauri:build  # 构建
 ```
 
-要求：Node.js 22+ / Rust stable / Tauri 2 CLI · 技术栈：Tauri 2 + Rust + Svelte 4 + SQLite
+要求：Node.js 22+ / Rust stable / Tauri 2 CLI · 技术栈：Tauri 2 + Rust + Svelte 5 + SQLite
 
 ---
 
@@ -444,10 +442,10 @@ npm run tauri:build  # 构建
 
 ## 历史星标
 
-<a href="https://www.star-history.com/#wm94i/Work-Review&Date">
+<a href="https://www.star-history.com/?repos=wm94i%2FWork-Review&type=date&legend=top-left">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/star-history-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/star-history.svg" />
-    <img alt="Star History" src="docs/star-history.svg" width="720" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&legend=top-left" width="720" />
   </picture>
 </a>

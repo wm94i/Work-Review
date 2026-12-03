@@ -105,8 +105,9 @@
     try {
       const loaded = await invoke<ProjectDefinition[]>('get_projects');
       if (version !== projectsSyncVersion) return;
-      projects = loaded;
-      config.projects = loaded;
+      const normalized = Array.isArray(loaded) ? loaded : [];
+      projects = normalized;
+      config.projects = normalized;
     } catch (e) {
       if (version !== projectsSyncVersion) return;
       showToast(formatUserError(e, t('common.loadFailedRetry')), 'error');

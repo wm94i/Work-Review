@@ -45,6 +45,54 @@ pub(crate) fn main_window_close_behavior(lightweight_mode: bool) -> MainWindowCl
     }
 }
 
+/// 启动期是否需要立刻创建主窗口 WebView：
+/// 静默自启（需要隐藏主窗口）时跳过预创建，避免后台常驻 150–350 MB WebView 直到用户真正打开主界面。
+pub(crate) fn should_create_main_window_on_setup(should_hide_main_window: bool) -> bool {
+    !should_hide_main_window
+}
+
+/// 在主动销毁最后一个托管窗口（如轻量模式回收隐藏主窗、关闭桌宠销毁 WebView）前标记拦截下一次 ExitRequested，
+/// 避免 Tauri 误将后台常驻应用整体退出。
+pub(crate) fn mark_suppress_next_exit(app: &AppHandle) {
+    if let Some(lifecycle_state) = app.try_state::<Arc<Mutex<AppLifecycleState>>>() {
+        let mut lifecycle_state = lifecycle_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !lifecycle_state.explicit_quit_requested {
+            lifecycle_state.suppress_next_exit = true;
+        }
+    }
+}
+
+/// 若预期的窗口销毁失败而未触发 ExitRequested，立即回滚抑制标记，避免误吞后续正常退出。
+pub(crate) fn clear_suppress_next_exit(app: &AppHandle) {
+    if let Some(lifecycle_state) = app.try_state::<Arc<Mutex<AppLifecycleState>>>() {
+        let mut lifecycle_state = lifecycle_state.lock().unwrap_or_else(|e| e.into_inner());
+        lifecycle_state.suppress_next_exit = false;
+    }
+}
+
+/// 开启轻量模式后，若主窗口当前处于隐藏状态，则主动销毁以立即释放 WebView 内存。
+pub(crate) fn close_hidden_main_window_if_lightweight(app: &AppHandle, lightweight_mode: bool) {
+    if !lightweight_mode {
+        return;
+    }
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if window.is_visible().unwrap_or(true) {
+        return;
+    }
+    let marked_suppress = app.webview_windows().len() <= 1;
+    if marked_suppress {
+        mark_suppress_next_exit(app);
+    }
+    if let Err(e) = window.destroy() {
+        if marked_suppress {
+            clear_suppress_next_exit(app);
+        }
+        log::warn!("轻量模式回收隐藏主窗口失败: {e}");
+    }
+}
+
 pub(crate) fn effective_dock_visibility(
     hide_dock_icon: bool,
     lightweight_mode: bool,
@@ -312,4 +360,15 @@ pub(crate) fn should_skip_system_window(active_window: &monitor::ActiveWindow) -
     let is_windows_system_dialog = is_windows_system_dialog(active_window);
 
     is_sys || is_minimized_window || is_explorer_shell || is_windows_system_dialog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_create_main_window_on_setup;
+
+    #[test]
+    fn 静默启动时应延迟创建主窗口webview而常规启动应立即创建() {
+        assert!(!should_create_main_window_on_setup(true));
+        assert!(should_create_main_window_on_setup(false));
+    }
 }

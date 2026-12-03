@@ -785,7 +785,7 @@ pub(crate) fn export_report_markdown_inner(
             let (ignored_apps, excluded_domains) = collect_privacy_filters(&state);
             let raw_activities = state
                 .database
-                .get_timeline(&date, Some(2000), None)
+                .get_activities_in_range_without_ocr(Some(&date), Some(&date), 2000)
                 .unwrap_or_default();
             let activities =
                 filter_activities_by_privacy(raw_activities, &ignored_apps, &excluded_domains);

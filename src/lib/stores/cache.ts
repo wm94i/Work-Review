@@ -50,6 +50,7 @@ export interface CacheStore {
   setReport: (date: string, data: unknown) => void;
   setReportGenerating: (generating: boolean) => void;
   setConfig: (data: unknown | null) => void;
+  getConfigVersion: () => number;
   addActivity: (activity: CacheActivity) => void;
   clear: () => void;
   invalidate: (type: CacheInvalidationType, date?: string | null) => void;
@@ -63,6 +64,7 @@ const CACHE_TTL: Record<CacheValidityKey | 'default', number> = {
 };
 
 const MAX_CACHE_DAYS = 7;
+const MAX_CACHED_TIMELINE_ACTIVITIES = 120;
 
 function getLocalDateString(): string {
   const now = new Date();
@@ -88,7 +90,7 @@ function createInitialState(): CacheState {
   };
 }
 
-function evictOldEntries<TEntry>(
+function evictOldEntries<TEntry extends { timestamp?: number }>(
   entries: Record<string, TEntry>,
   currentDate: string,
 ): Record<string, TEntry> {
@@ -99,25 +101,77 @@ function evictOldEntries<TEntry>(
   // 日报 key 可能带有 locale 后缀，淘汰时只比较日期部分。
   const baseDate = String(currentDate).split(':')[0];
   const cutoff = new Date(`${baseDate}T12:00:00`);
-  if (Number.isNaN(cutoff.getTime())) {
-    return entries;
-  }
-
-  cutoff.setDate(cutoff.getDate() - MAX_CACHE_DAYS);
-  const cutoffString = [
-    cutoff.getFullYear(),
-    String(cutoff.getMonth() + 1).padStart(2, '0'),
-    String(cutoff.getDate()).padStart(2, '0'),
-  ].join('-');
   const filtered: Record<string, TEntry> = {};
 
-  for (const [key, value] of Object.entries(entries)) {
-    if (String(key).split(':')[0] >= cutoffString) {
-      filtered[key] = value;
+  if (!Number.isNaN(cutoff.getTime())) {
+    cutoff.setDate(cutoff.getDate() - MAX_CACHE_DAYS);
+    const cutoffString = [
+      cutoff.getFullYear(),
+      String(cutoff.getMonth() + 1).padStart(2, '0'),
+      String(cutoff.getDate()).padStart(2, '0'),
+    ].join('-');
+
+    for (const [key, value] of Object.entries(entries)) {
+      if (String(key).split(':')[0] >= cutoffString) {
+        filtered[key] = value;
+      }
+    }
+  } else {
+    Object.assign(filtered, entries);
+  }
+
+  // 兜底硬上限：向过去翻阅历史日期时，较新的日期都 >= cutoffString，
+  // 若不做数量截断会导致缓存随历史浏览无限增长。
+  // 同时始终钉住“当天（todayBase）”与即将写入的 baseDate，避免连续翻阅历史日期时把今天的时间线/日报淘汰掉
+  // （否则 live addActivity 会因缺少今日缓存而丢失实时更新）；其余历史日期按最新访问截断，
+  // 写入新条目后总保留天数仍稳定不超过 MAX_CACHE_DAYS + 1。
+  const todayBase = getLocalDateString();
+  const pinnedDates = new Set<string>([baseDate]);
+  let hasPinnedToday = false;
+  for (const key of Object.keys(filtered)) {
+    const entryDate = String(key).split(':')[0];
+    if (entryDate === todayBase && entryDate !== baseDate) {
+      hasPinnedToday = true;
+      pinnedDates.add(todayBase);
+      break;
+    }
+  }
+  const maxOtherDates = Math.max(0, MAX_CACHE_DAYS - (hasPinnedToday ? 1 : 0));
+
+  const otherDateOrder = new Map<string, { timestamp: number; order: number }>();
+  let order = 0;
+  for (const [key, value] of Object.entries(filtered)) {
+    const entryDate = String(key).split(':')[0];
+    if (pinnedDates.has(entryDate)) {
+      continue;
+    }
+    const ts = Number(value?.timestamp ?? 0);
+    const existingMeta = otherDateOrder.get(entryDate);
+    if (!existingMeta) {
+      otherDateOrder.set(entryDate, { timestamp: ts, order });
+      order += 1;
+    } else if (ts > existingMeta.timestamp) {
+      existingMeta.timestamp = ts;
+    }
+  }
+  if (otherDateOrder.size <= maxOtherDates) {
+    return filtered;
+  }
+
+  const orderedDates = Array.from(otherDateOrder.entries())
+    .sort(([, a], [, b]) => (a.timestamp - b.timestamp) || (a.order - b.order));
+  const keepDates = new Set(
+    orderedDates.slice(orderedDates.length - maxOtherDates).map(([date]) => date),
+  );
+  const bounded: Record<string, TEntry> = {};
+  for (const [key, value] of Object.entries(filtered)) {
+    const entryDate = String(key).split(':')[0];
+    if (pinnedDates.has(entryDate) || keepDates.has(entryDate)) {
+      bounded[key] = value;
     }
   }
 
-  return filtered;
+  return bounded;
 }
 
 function isCacheValid(state: CacheState, key: 'overview'): boolean;
@@ -161,6 +215,7 @@ function isCacheValid(
 
 function createCache(): CacheStore {
   const { subscribe, set, update } = writable<CacheState>(createInitialState());
+  let configVersion = 0;
 
   return {
     subscribe,
@@ -203,7 +258,12 @@ function createCache(): CacheStore {
     },
 
     setConfig(data) {
+      configVersion += 1;
       update((state) => ({ ...state, config: data }));
+    },
+
+    getConfigVersion() {
+      return configVersion;
     },
 
     addActivity(activity) {
@@ -222,13 +282,21 @@ function createCache(): CacheStore {
           return state;
         }
 
+        // 以“基础上限”和“已加载快照长度”的较大值为界，既防止长时间静默增长，
+        // 又避免整日加载超过 120 条记录时在下一次实时截屏后被突然截断。
+        const maxActivities = Math.max(MAX_CACHED_TIMELINE_ACTIVITIES, existing.length);
+        const nextActivities = [activity, ...existing];
+        const boundedActivities = nextActivities.length > maxActivities
+          ? nextActivities.slice(0, maxActivities)
+          : nextActivities;
+
         return {
           ...state,
           timeline: {
             ...state.timeline,
             [today]: {
               ...cachedTimeline,
-              data: [activity, ...existing],
+              data: boundedActivities,
               timestamp: Date.now(),
             },
           },
@@ -237,6 +305,7 @@ function createCache(): CacheStore {
     },
 
     clear() {
+      configVersion += 1;
       set(createInitialState());
     },
 

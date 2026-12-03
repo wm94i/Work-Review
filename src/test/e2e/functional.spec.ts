@@ -56,7 +56,7 @@ test.beforeEach(async ({ context, page, baseURL }, info) => {
         return 2;
       }
       if (command === 'get_overview_domains') return { domains: collection.domains, total_count: collection.domains.length };
-      if (['list_projects', 'list_agent_runs', 'list_personal_skills', 'list_agent_routines', 'list_mcp_client_servers'].includes(command)) return [];
+      if (['get_projects', 'list_projects', 'list_agent_runs', 'list_personal_skills', 'list_agent_routines', 'list_mcp_client_servers'].includes(command)) return [];
       if (command === 'resolve_activity_project') return null;
       return fallback(command, args);
     };
@@ -119,6 +119,51 @@ test('时间线放大层和删除确认只关闭最上层，取消不删除记�
   expect(await page.evaluate(() => window.__UI_NATIVE_CALLS__.some(call => call.command === 'delete_activity'))).toBe(false);
 });
 
+test('时间线旧路径图标损坏时可换用同应用的新路径图标', async ({ page }) => {
+  const newSrc = await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const canvas = document.createElement('canvas');
+    canvas.width = 32;
+    canvas.height = 32;
+    const src = canvas.toDataURL('image/png');
+    const broken = 'a'.repeat(104);
+    const oldPath = '/old/codeblocks';
+    const newPath = '/new/codeblocks';
+    const ready = new Promise<void>(resolve => {
+      window.addEventListener('release-timeline-icon', () => resolve(), { once: true });
+    });
+    document.addEventListener('error', event => {
+      if (event.target instanceof HTMLImageElement && event.target.src.endsWith(broken)) {
+        document.body.dataset.testBrokenIcon = 'true';
+      }
+    }, true);
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'get_timeline') {
+        const [activity] = await invoke(command, args) as Record<string, unknown>[];
+        return [
+          { ...activity, app_name: 'Code::Blocks', executable_path: oldPath, window_title: '旧安装路径' },
+          { ...activity, id: 9000, app_name: 'Code::Blocks', executable_path: newPath, window_title: '新安装路径' },
+        ];
+      }
+      if (command === 'get_app_icon' && args.executablePath === oldPath) return broken;
+      if (command === 'get_app_icon' && args.executablePath === newPath) {
+        await ready;
+        return src.split(',')[1];
+      }
+      return invoke(command, args);
+    };
+    return src;
+  });
+
+  await page.goto('/#/timeline?date=2026-07-28');
+  const oldIcon = page.locator('.timeline-entry').filter({ hasText: '旧安装路径' }).locator('img.timeline-app-icon-image');
+  await expect(page.locator('body')).toHaveAttribute('data-test-broken-icon', 'true');
+  await expect(oldIcon).toHaveAttribute('src', /^data:image\/svg\+xml/);
+  await page.evaluate(() => window.dispatchEvent(new Event('release-timeline-icon')));
+  await expect(oldIcon).toHaveAttribute('src', newSrc);
+  await expect.poll(() => oldIcon.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(32);
+});
+
 test('助手抽屉覆盖整个窗口并约束焦点，关闭后返回入口', async ({ page }) => {
   await page.goto('/#/ask');
   for (const name of ['助手扩展', '历史会话']) {
@@ -144,4 +189,51 @@ test('助手抽屉覆盖整个窗口并约束焦点，关闭后返回入口', as
     await expect(drawer).toBeHidden();
     await expect(trigger).toBeFocused();
   }
+});
+
+test('外观设置切换 A/B/C 三套界面风格应立刻产生明显视觉层次与密度变化', async ({ page }) => {
+  await page.goto('/#/settings');
+  const styleButtons = page.locator('.settings-style-option');
+  await expect(styleButtons).toHaveCount(3);
+
+  const readMetrics = () => page.evaluate(() => {
+    const shell = document.querySelector('.app-shell')!;
+    const ambient = document.querySelector('.app-shell-ambient')!;
+    const sidebar = document.querySelector('.app-shell-sidebar-frame')!;
+    const mainFrame = document.querySelector('.app-shell-main-frame')!;
+    const card = document.querySelector('.settings-card')!;
+    return {
+      shellClass: shell.className,
+      ambientDisplay: getComputedStyle(ambient).display,
+      sidebarWidth: Math.round(sidebar.getBoundingClientRect().width),
+      frameRadius: parseFloat(getComputedStyle(mainFrame).borderTopLeftRadius),
+      cardRadius: parseFloat(getComputedStyle(card).borderTopLeftRadius),
+      cardShadow: getComputedStyle(card).boxShadow,
+      cardPaddingTop: parseFloat(getComputedStyle(card).paddingTop),
+    };
+  });
+
+  // 切换到 A：专业清爽（平直小圆角、零阴影、隐藏氛围光晕）
+  await styleButtons.nth(0).click();
+  await expect(page.locator('.app-shell.ui-style-a')).toBeVisible();
+  const styleA = await readMetrics();
+
+  // 切换到 B：柔和层次（大圆角、氛围光晕开启、柔和阴影、舒展留白）
+  await styleButtons.nth(1).click();
+  await expect(page.locator('.app-shell.ui-style-b')).toBeVisible();
+  const styleB = await readMetrics();
+
+  // 切换到 C：紧凑数据（窄侧栏、更紧凑的卡片内边距）
+  await styleButtons.nth(2).click();
+  await expect(page.locator('.app-shell.ui-style-c')).toBeVisible();
+  const styleC = await readMetrics();
+
+  expect(styleA.ambientDisplay).toBe('none');
+  expect(styleA.cardShadow).toBe('none');
+  expect(styleB.ambientDisplay).not.toBe('none');
+  expect(styleB.cardShadow).not.toBe('none');
+  expect(styleB.frameRadius).toBeGreaterThan(styleA.frameRadius + 6);
+  expect(styleB.cardRadius).toBeGreaterThan(styleA.cardRadius + 4);
+  expect(styleB.sidebarWidth).toBeGreaterThan(styleC.sidebarWidth + 20);
+  expect(styleB.cardPaddingTop).toBeGreaterThan(styleC.cardPaddingTop + 4);
 });

@@ -1233,10 +1233,10 @@ fn aggregate_stats_execute(ctx: &ToolContext, args: Value) -> Result<String, Str
         })
         .transpose()?;
 
-    // 加载活动记录
+    // 加载活动记录（聚合仅依赖时长、应用与标题，跳过 OCR 大字段）
     let activities = ctx
         .database
-        .get_activities_in_range(Some(date_from), Some(date_to), 10000)
+        .get_activities_in_range_without_ocr(Some(date_from), Some(date_to), 10000)
         .map_err(|e| format!("获取活动记录失败: {e}"))?;
     let activities = ctx.filter_activities(activities);
 
@@ -1360,7 +1360,7 @@ fn category_search_execute(ctx: &ToolContext, args: Value) -> Result<String, Str
 
     let activities = ctx
         .database
-        .get_activities_in_range(date_from, date_to, 10000)
+        .get_activities_in_range_without_ocr(date_from, date_to, 10000)
         .map_err(|e| format!("获取活动记录失败: {e}"))?;
     let activities = ctx.filter_activities(activities);
 
@@ -1434,15 +1434,15 @@ fn trend_comparison_execute(ctx: &ToolContext, args: Value) -> Result<String, St
         .as_str()
         .ok_or_else(|| "缺少必需参数: period_b_to".to_string())?;
 
-    // 加载两个时段的活动
+    // 加载两个时段的活动（趋势对比仅统计时长与应用分布，跳过 OCR 避免双 10k 峰值）
     let activities_a = ctx
         .database
-        .get_activities_in_range(Some(pa_from), Some(pa_to), 10000)
+        .get_activities_in_range_without_ocr(Some(pa_from), Some(pa_to), 10000)
         .map_err(|e| format!("获取时段A数据失败: {e}"))?;
     let activities_a = ctx.filter_activities(activities_a);
     let activities_b = ctx
         .database
-        .get_activities_in_range(Some(pb_from), Some(pb_to), 10000)
+        .get_activities_in_range_without_ocr(Some(pb_from), Some(pb_to), 10000)
         .map_err(|e| format!("获取时段B数据失败: {e}"))?;
     let activities_b = ctx.filter_activities(activities_b);
 
@@ -2488,7 +2488,7 @@ fn weekly_review_execute(ctx: &ToolContext, args: Value) -> Result<String, Strin
     };
     let raw_activities = ctx
         .database
-        .get_activities_in_range(Some(date_from), Some(date_to), limit)
+        .get_activities_in_range_without_ocr(Some(date_from), Some(date_to), limit)
         .map_err(|e| format!("获取活动记录失败: {e}"))?;
     let mut truncated = raw_activities.len() >= limit;
     let activities = ctx.filter_activities_with_ocr(raw_activities, false);
@@ -2520,7 +2520,7 @@ fn weekly_review_execute(ctx: &ToolContext, args: Value) -> Result<String, Strin
         let prev_to = prev_end.format("%Y-%m-%d").to_string();
         let prev_activities = ctx
             .database
-            .get_activities_in_range(Some(&prev_from), Some(&prev_to), limit)
+            .get_activities_in_range_without_ocr(Some(&prev_from), Some(&prev_to), limit)
             .ok()
             .map(|rows| {
                 if rows.len() >= limit {
@@ -2569,7 +2569,7 @@ fn extract_todos_execute(ctx: &ToolContext, args: Value) -> Result<String, Strin
 
     let activities = ctx
         .database
-        .get_activities_in_range(date_from, date_to, 5000)
+        .get_activities_in_range_without_ocr(date_from, date_to, 5000)
         .map_err(|e| format!("获取活动记录失败: {e}"))?;
     let activities = ctx.filter_activities_with_ocr(activities, false);
 
@@ -2859,7 +2859,7 @@ fn project_stats_execute(ctx: &ToolContext, args: Value) -> Result<String, Strin
 
     let activities = ctx
         .database
-        .get_activities_in_range(Some(&date_from), Some(&date_to), 10_000)
+        .get_activities_in_range_without_ocr(Some(&date_from), Some(&date_to), 10_000)
         .map_err(|e| format!("获取活动记录失败: {e}"))?;
     let activities = ctx.filter_activities_with_ocr(activities, false);
     if activities.is_empty() {

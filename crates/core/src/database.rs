@@ -115,6 +115,9 @@ const UNRESOLVED_BROWSER_DOMAIN_LABEL: &str = "未识别页面";
 const UNRESOLVED_BROWSER_URL_LABEL: &str = "未识别 URL";
 
 const ACTIVITY_SELECT_COLUMNS: &str = "id, timestamp, app_name, window_title, screenshot_path, ocr_text, category, duration, browser_url, executable_path, semantic_category, semantic_confidence, screenshot_url";
+/// 不读取 `ocr_text` 大字段的轻量列投影，供统计、复盘、趋势、分类重算与小时摘要路径复用，
+/// 避免一次性拉取上万条大文本后立即丢弃造成的 50–400 MB 瞬时峰值。
+const ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR: &str = "id, timestamp, app_name, window_title, screenshot_path, NULL AS ocr_text, category, duration, browser_url, executable_path, semantic_category, semantic_confidence, screenshot_url";
 
 fn activity_from_row(row: &Row<'_>) -> rusqlite::Result<Activity> {
     Ok(Activity {
@@ -811,11 +814,13 @@ impl Database {
         // 新库在建表前开启增量回收；已有库上设置该 PRAGMA 为无害操作，不阻塞启动。
         let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
         // WAL 模式提升并发读写能力（主应用与 MCP Server、只读统计连接可并发访问同一库）；
-        // synchronous=NORMAL 在 WAL 下已足够安全；busy_timeout 避免锁竞争时立刻报错。
+        // synchronous=NORMAL 在 WAL 下已足够安全；busy_timeout 避免锁竞争时立刻报错；
+        // journal_size_limit=32 MiB 防止 WAL 文件持续高水位驻留。
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA journal_size_limit=33554432;",
         )?;
 
         let shared_conn = Arc::new(Mutex::new(conn));
@@ -851,6 +856,21 @@ impl Database {
             AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
         })?;
         let _ = conn.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"));
+        Ok(())
+    }
+
+    /// 执行被动 WAL 检查点并归还双连接的空闲页缓存内存（供周期清理任务调用）。
+    pub fn shrink_memory_and_checkpoint(&self) -> Result<()> {
+        {
+            let conn = self.conn.lock().map_err(|e| {
+                AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
+            })?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+        }
+        if !Arc::ptr_eq(&self.conn, &self.read_conn) {
+            let ro = self.read_lock()?;
+            let _ = ro.execute_batch("PRAGMA shrink_memory;");
+        }
         Ok(())
     }
 
@@ -3475,40 +3495,49 @@ impl Database {
         date_to: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Activity>> {
+        self.get_activities_in_range_with_ocr_option(date_from, date_to, limit, true)
+    }
+
+    /// 获取日期范围内的轻量活动记录（跳过 `ocr_text`，供统计/趋势/复盘/专注度等无需 OCR 的路径复用）。
+    pub fn get_activities_in_range_without_ocr(
+        &self,
+        date_from: Option<&str>,
+        date_to: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Activity>> {
+        self.get_activities_in_range_with_ocr_option(date_from, date_to, limit, false)
+    }
+
+    fn get_activities_in_range_with_ocr_option(
+        &self,
+        date_from: Option<&str>,
+        date_to: Option<&str>,
+        limit: usize,
+        include_ocr: bool,
+    ) -> Result<Vec<Activity>> {
         let conn = self.read_lock()?;
 
         let limit = limit.clamp(1, 10_000) as i64;
         let (start_ts, end_ts) = parse_date_bounds(date_from, date_to)?;
         let start_bound = start_ts.unwrap_or(i64::MIN);
         let end_bound = end_ts.unwrap_or(i64::MAX);
-
-        let mut stmt = conn.prepare(
-            "SELECT id, timestamp, app_name, window_title, screenshot_path, ocr_text, category, duration, browser_url, executable_path, semantic_category, semantic_confidence, screenshot_url
+        let columns = if include_ocr {
+            ACTIVITY_SELECT_COLUMNS
+        } else {
+            ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR
+        };
+        let sql = format!(
+            "SELECT {columns}
              FROM activities
              WHERE timestamp >= ?1
                AND timestamp < ?2
              ORDER BY timestamp ASC, id ASC
-             LIMIT ?3",
-        )?;
+             LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let activities = stmt
-            .query_map(params![start_bound, end_bound, limit], |row| {
-                Ok(Activity {
-                    id: Some(row.get(0)?),
-                    timestamp: row.get(1)?,
-                    app_name: row.get(2)?,
-                    window_title: row.get(3)?,
-                    screenshot_path: row.get(4)?,
-                    ocr_text: row.get(5)?,
-                    category: row.get(6)?,
-                    duration: row.get(7)?,
-                    browser_url: row.get(8)?,
-                    executable_path: row.get(9)?,
-                    semantic_category: row.get(10)?,
-                    semantic_confidence: row.get(11)?,
-                    screenshot_url: row.get(12)?,
-                })
-            })?
+            .query_map(params![start_bound, end_bound, limit], activity_from_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(activities)
@@ -3797,6 +3826,24 @@ impl Database {
 
     /// 获取指定小时的活动数据（用于生成小时摘要）
     pub fn get_hourly_activities(&self, date: &str, hour: i32) -> Result<Vec<Activity>> {
+        self.get_hourly_activities_with_ocr_option(date, hour, true)
+    }
+
+    /// 无 OCR 版本的单小时活动查询（小时摘要不读取 OCR，直接跳过大文本列）。
+    pub fn get_hourly_activities_without_ocr(
+        &self,
+        date: &str,
+        hour: i32,
+    ) -> Result<Vec<Activity>> {
+        self.get_hourly_activities_with_ocr_option(date, hour, false)
+    }
+
+    fn get_hourly_activities_with_ocr_option(
+        &self,
+        date: &str,
+        hour: i32,
+        include_ocr: bool,
+    ) -> Result<Vec<Activity>> {
         let conn = self.read_lock()?;
 
         let date_parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
@@ -3804,9 +3851,14 @@ impl Database {
         let h = (hour as u32).min(23);
         let (start_ts, end_ts) = local_hour_bounds(date_parsed, h)?;
         let upper_ts = end_ts.saturating_add(OVERLAP_QUERY_UPPER_SLACK_SECS);
+        let columns = if include_ocr {
+            ACTIVITY_SELECT_COLUMNS
+        } else {
+            ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR
+        };
 
         let sql = format!(
-            "SELECT {ACTIVITY_SELECT_COLUMNS}
+            "SELECT {columns}
              FROM activities
              WHERE timestamp > ?1
                AND timestamp < ?3
@@ -3826,15 +3878,36 @@ impl Database {
 
     /// 一次查询返回指定日期全部 24 个小时桶的活动数据（用于启动时小时摘要批量回填，替代 24 次独立查询）
     pub fn get_all_hourly_activities_for_date(&self, date: &str) -> Result<Vec<Vec<Activity>>> {
+        self.get_all_hourly_activities_for_date_with_ocr_option(date, true)
+    }
+
+    /// 无 OCR 版本的全天 24 小时桶查询（供小时摘要批量回填，避免整日 OCR 双份峰值）。
+    pub fn get_all_hourly_activities_for_date_without_ocr(
+        &self,
+        date: &str,
+    ) -> Result<Vec<Vec<Activity>>> {
+        self.get_all_hourly_activities_for_date_with_ocr_option(date, false)
+    }
+
+    fn get_all_hourly_activities_for_date_with_ocr_option(
+        &self,
+        date: &str,
+        include_ocr: bool,
+    ) -> Result<Vec<Vec<Activity>>> {
         let date_parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
             .map_err(|e| AppError::Config(e.to_string()))?;
         let (day_start, day_end) = local_day_bounds(date_parsed)?;
         let upper_ts = day_end.saturating_add(OVERLAP_QUERY_UPPER_SLACK_SECS);
+        let columns = if include_ocr {
+            ACTIVITY_SELECT_COLUMNS
+        } else {
+            ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR
+        };
 
         let raw_rows = {
             let conn = self.read_lock()?;
             let sql = format!(
-                "SELECT {ACTIVITY_SELECT_COLUMNS}
+                "SELECT {columns}
                  FROM activities
                  WHERE timestamp > ?1
                    AND timestamp < ?3
@@ -4078,14 +4151,15 @@ impl Database {
         Ok(overview)
     }
 
+    /// 按规范化应用名读取历史活动用于规则重算；为避免大文本峰值，`ocr_text` 固定为 `None`。
     pub fn get_activities_by_normalized_app_name(&self, app_name: &str) -> Result<Vec<Activity>> {
         let conn = self.read_lock()?;
 
         let target = crate::categorize::normalize_display_app_name(app_name).to_lowercase();
-        // 用 LIKE 做初步过滤，减少加载量；精确匹配仍在 Rust 侧完成
+        // 用 LIKE 做初步过滤，减少加载量；精确匹配仍在 Rust 侧完成；跳过 ocr_text 避免分类重算产生百 MB 峰值
         let like_pattern = format!("%{app_name}%");
         let sql = format!(
-            "SELECT {ACTIVITY_SELECT_COLUMNS}
+            "SELECT {ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR}
              FROM activities
              WHERE app_name LIKE ?1
              ORDER BY timestamp ASC, id ASC"
@@ -4105,6 +4179,7 @@ impl Database {
         Ok(activities)
     }
 
+    /// 按域名读取历史浏览器活动用于规则重算；匹配阶段按需回退读取单条 OCR，但返回的 `Activity.ocr_text` 固定为 `None`。
     pub fn get_activities_by_domain(&self, domain: &str) -> Result<Vec<Activity>> {
         let conn = self.read_lock()?;
 
@@ -4112,8 +4187,8 @@ impl Database {
             return Ok(Vec::new());
         };
 
-        // 先流式读取轻量字段，仅在 URL 和标题均无法解析时读取单条 OCR。
-        // 不使用域名 LIKE 预筛选，以免标题推断或可疑 URL 兜底的表示形式被遗漏。
+        // 先流式读取轻量字段，仅在 URL 和标题均无法解析时读取单条 OCR；
+        // 返回结构使用无 OCR 投影，避免域名历史重算把数万条 OCR 全部堆入内存。
         let mut candidates = conn.prepare(
             "SELECT id, app_name, window_title, browser_url,
                     ocr_text IS NOT NULL AND ocr_text != ''
@@ -4121,7 +4196,7 @@ impl Database {
         )?;
         let mut ocr_query = conn.prepare("SELECT ocr_text FROM activities WHERE id = ?1")?;
         let mut activity_query = conn.prepare(&format!(
-            "SELECT {ACTIVITY_SELECT_COLUMNS} FROM activities WHERE id = ?1"
+            "SELECT {ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR} FROM activities WHERE id = ?1"
         ))?;
         let mut rows = candidates.query([])?;
         let mut activities = Vec::new();
@@ -4163,6 +4238,38 @@ impl Database {
         }
 
         Ok(activities)
+    }
+
+    /// 单事务批量更新活动分类，大幅降低历史规则同步时的锁持有与磁盘同步开销，返回实际受影响行数。
+    pub fn batch_update_activity_classifications(
+        &self,
+        updates: &[(i64, String, Option<String>, Option<i32>)],
+    ) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|e| {
+            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
+        })?;
+        let tx = conn.transaction()?;
+        let mut total_updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE activities
+                 SET category = ?1, semantic_category = ?2, semantic_confidence = ?3
+                 WHERE id = ?4",
+            )?;
+            for (id, category, semantic_category, semantic_confidence) in updates {
+                total_updated += stmt.execute(params![
+                    category,
+                    semantic_category.as_deref(),
+                    semantic_confidence,
+                    id
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(total_updated)
     }
 
     pub fn update_activity_classification(
@@ -4271,9 +4378,7 @@ impl Database {
         date_to: Option<&str>,
         limit: i64,
     ) -> Result<Vec<(i64, String, i32, String, String, i64, i64, i64)>> {
-        let conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        let conn = self.read_lock()?;
 
         let mut stmt = conn.prepare(
             "SELECT h.id, h.date, h.hour, h.summary, h.main_apps, h.total_duration, h.created_at, fts.rank
@@ -4313,9 +4418,7 @@ impl Database {
         date_to: Option<&str>,
         limit: i64,
     ) -> Result<Vec<(String, String, String, Option<String>, i64, i64)>> {
-        let conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        let conn = self.read_lock()?;
 
         let mut stmt = conn.prepare(
             "SELECT d.date, d.content, d.ai_mode, d.model_name, d.created_at, fts.rank
@@ -4592,9 +4695,7 @@ impl Database {
 
     /// 会话列表（按最近更新排序），附带消息数。
     pub fn list_assistant_conversations(&self, limit: usize) -> Result<Vec<AssistantConversation>> {
-        let conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT c.id, c.title, c.created_at, c.updated_at,
                     (SELECT COUNT(*) FROM assistant_messages m WHERE m.conversation_id = c.id)
@@ -4614,29 +4715,38 @@ impl Database {
             .map_err(AppError::Database)
     }
 
-    /// 读取会话消息（按插入顺序）。
+    /// 读取会话消息（按插入顺序，最多返回最近 500 条防止超长会话一次性撑爆 IPC 与前端 DOM）。
     pub fn get_assistant_messages(
         &self,
         conversation_id: i64,
     ) -> Result<Vec<AssistantStoredMessage>> {
-        let conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        const MAX_MESSAGES_PER_CONVERSATION: i64 = 500;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, conversation_id, role, content, tool_digest, model_name, created_at
-             FROM assistant_messages WHERE conversation_id = ?1 ORDER BY id ASC",
+             FROM (
+                 SELECT id, conversation_id, role, content, tool_digest, model_name, created_at
+                 FROM assistant_messages
+                 WHERE conversation_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2
+             )
+             ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![conversation_id], |row| {
-            Ok(AssistantStoredMessage {
-                id: row.get(0)?,
-                conversation_id: row.get(1)?,
-                role: row.get(2)?,
-                content: row.get(3)?,
-                tool_digest: row.get(4)?,
-                model_name: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![conversation_id, MAX_MESSAGES_PER_CONVERSATION],
+            |row| {
+                Ok(AssistantStoredMessage {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    tool_digest: row.get(4)?,
+                    model_name: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            },
+        )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(AppError::Database)
     }
@@ -4892,9 +5002,7 @@ impl Database {
         conversation_id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<work_review_agent_harness::ledger::AgentRunSummary>> {
-        let conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        let conn = self.read_lock()?;
         let capped = limit.clamp(1, 200) as i64;
         let map_row = |row: &rusqlite::Row<'_>| {
             Ok(work_review_agent_harness::ledger::AgentRunSummary {
@@ -4948,9 +5056,7 @@ impl Database {
         &self,
         run_id: &str,
     ) -> Result<Option<work_review_agent_harness::ledger::AgentRunTrace>> {
-        let conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        let conn = self.read_lock()?;
         let run = conn
             .query_row(
                 "SELECT id, conversation_id, source, request_mode, status, model_name,
@@ -5973,6 +6079,32 @@ impl Database {
         after_id: i64,
         limit: usize,
     ) -> Result<Vec<Activity>> {
+        self.get_activities_in_date_range_after_id_with_ocr_option(
+            date_from, date_to, after_id, limit, true,
+        )
+    }
+
+    /// 无 OCR 版本的按日期范围游标分页读取（供周期复盘与 `include_ocr=false` 导出使用）。
+    pub fn get_activities_in_date_range_after_id_without_ocr(
+        &self,
+        date_from: &str,
+        date_to: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<Activity>> {
+        self.get_activities_in_date_range_after_id_with_ocr_option(
+            date_from, date_to, after_id, limit, false,
+        )
+    }
+
+    fn get_activities_in_date_range_after_id_with_ocr_option(
+        &self,
+        date_from: &str,
+        date_to: &str,
+        after_id: i64,
+        limit: usize,
+        include_ocr: bool,
+    ) -> Result<Vec<Activity>> {
         let start_date = chrono::NaiveDate::parse_from_str(date_from, "%Y-%m-%d")
             .map_err(|e| AppError::Config(format!("开始日期无效: {e}")))?;
         let end_date = chrono::NaiveDate::parse_from_str(date_to, "%Y-%m-%d")
@@ -5980,11 +6112,14 @@ impl Database {
         let (start_ts, _) = local_day_bounds(start_date)?;
         let (_, end_ts) = local_day_bounds(end_date)?;
 
-        let conn = self.read_conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        let conn = self.read_lock()?;
+        let columns = if include_ocr {
+            ACTIVITY_SELECT_COLUMNS
+        } else {
+            ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR
+        };
         let sql = format!(
-            "SELECT {ACTIVITY_SELECT_COLUMNS}
+            "SELECT {columns}
              FROM activities
              WHERE timestamp >= ?1 AND timestamp < ?2 AND id > ?3
              ORDER BY id ASC
@@ -5997,6 +6132,20 @@ impl Database {
         )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(AppError::Database)
+    }
+
+    /// 仅计算游标之后下一批活动的最大 id（不加载行内容与 OCR，供语义索引确定批边界）。
+    pub fn get_activities_after_id_max_id(&self, after_id: i64, limit: usize) -> Result<i64> {
+        let conn = self.read_lock()?;
+        let limit = limit.clamp(1, 10_000) as i64;
+        let max_id: Option<i64> = conn.query_row(
+            "SELECT MAX(id) FROM (
+                 SELECT id FROM activities WHERE id > ?1 ORDER BY id ASC LIMIT ?2
+             )",
+            params![after_id, limit],
+            |row| row.get(0),
+        )?;
+        Ok(max_id.unwrap_or(after_id))
     }
 
     /// 按 id 游标增量读取活动记录（含 OCR 文本），供语义索引消费。
@@ -6280,60 +6429,89 @@ impl Database {
         })
     }
 
-    /// 语义检索：对全部已嵌入块做流式点积（向量已归一化，点积=余弦），
-    /// 边扫边维护 Top-K，不把全部向量载入内存。个人量级（万级块）毫秒-百毫秒级。
+    /// 语义检索：在只读连接上对已嵌入块做零拷贝流式点积（向量已归一化，点积=余弦），
+    /// 仅扫描 `(id, embedding)` 维护 Top-K，最后只回查 Top-K 行的正文与元数据，
+    /// 避免阻塞写锁、避免每行分配 `Vec<u8>`/`Vec<f32>` 及读取未入围行的 `content` 页。
     pub fn search_memory_chunks_semantic(
         &self,
         query_embedding: &[f32],
         limit: usize,
     ) -> Result<Vec<SemanticMemoryHit>> {
-        let conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        if limit == 0 || query_embedding.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.min(10_000);
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, date, app_name, title, browser_url, content, embedding
+            "SELECT id, embedding
              FROM memory_chunks
              WHERE embedding IS NOT NULL AND chunk_key != ?1",
         )?;
         let mut rows = stmt.query(params![SEMANTIC_MEMORY_CURSOR_CHUNK_KEY])?;
 
-        // 小顶堆语义：保留分数最高的 limit 条（用 Vec + 阈值淘汰，K 很小）
-        let mut top: Vec<SemanticMemoryHit> = Vec::with_capacity(limit + 1);
+        // 小顶堆语义：仅维护分数最高的 limit 条 (chunk_id, score)，K 很小
+        let mut top_ids: Vec<(i64, f64)> = Vec::with_capacity(limit + 1);
         while let Some(row) = rows.next()? {
-            let blob: Vec<u8> = row.get(6)?;
-            let vector = decode_embedding(&blob);
-            if vector.len() != query_embedding.len() {
-                continue; // 维度不匹配（换过嵌入模型的旧块），跳过
+            let Ok(blob) = row.get_ref(1)?.as_blob() else {
+                continue;
+            };
+            let (chunks, remainder) = blob.as_chunks::<4>();
+            if !remainder.is_empty() || chunks.len() != query_embedding.len() {
+                continue; // 维度不匹配（换过嵌入模型的旧块或损坏数据），跳过
             }
-            let score: f32 = vector
+            let score: f32 = chunks
                 .iter()
                 .zip(query_embedding.iter())
-                .map(|(a, b)| a * b)
+                .map(|(bytes, q)| f32::from_le_bytes(*bytes) * *q)
                 .sum();
             let score = f64::from(score);
-            if top.len() >= limit && top.last().map(|h| h.score).unwrap_or(f64::MIN) >= score {
+            if !score.is_finite() {
                 continue;
             }
-            let content: String = row.get(5)?;
-            let hit = SemanticMemoryHit {
-                chunk_id: row.get(0)?,
-                date: row.get(1)?,
-                app_name: row.get(2)?,
-                title: row.get(3)?,
-                browser_url: row.get(4)?,
-                excerpt: truncate_excerpt(&content, 240),
-                score,
-            };
-            let pos = top
-                .binary_search_by(|h| {
+            if top_ids.len() >= limit
+                && top_ids.last().map(|(_, s)| *s).unwrap_or(f64::MIN) >= score
+            {
+                continue;
+            }
+            let chunk_id: i64 = row.get(0)?;
+            let pos = top_ids
+                .binary_search_by(|(_, existing_score)| {
                     score
-                        .partial_cmp(&h.score)
+                        .partial_cmp(existing_score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .unwrap_or_else(|p| p);
-            top.insert(pos, hit);
-            if top.len() > limit {
-                top.pop();
+            top_ids.insert(pos, (chunk_id, score));
+            if top_ids.len() > limit {
+                top_ids.pop();
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        let mut detail_stmt = conn.prepare(
+            "SELECT date, app_name, title, browser_url, content
+             FROM memory_chunks
+             WHERE id = ?1",
+        )?;
+        let mut top = Vec::with_capacity(top_ids.len());
+        for (chunk_id, score) in top_ids {
+            if let Some(hit) = detail_stmt
+                .query_row(params![chunk_id], |row| {
+                    let content: String = row.get(4)?;
+                    Ok(SemanticMemoryHit {
+                        chunk_id,
+                        date: row.get(0)?,
+                        app_name: row.get(1)?,
+                        title: row.get(2)?,
+                        browser_url: row.get(3)?,
+                        excerpt: truncate_excerpt(&content, 240),
+                        score,
+                    })
+                })
+                .optional()?
+            {
+                top.push(hit);
             }
         }
         Ok(top)
@@ -10515,6 +10693,133 @@ mod tests {
             .expect("轻量倒序查询失败");
         assert_eq!(recent_no_ocr.len(), 1);
         assert_eq!(recent_no_ocr[0].ocr_text, None);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn 内存优化新增db接口应正确省略ocr并支持零拷贝向量检索与批量更新() {
+        let db_path = temp_db_path("mem-opt-db-helpers");
+        let db = Database::new(&db_path).expect("创建测试数据库失败");
+
+        let ts1 = local_ts("2026-08-06", 10, 5);
+        let ts2 = local_ts("2026-08-06", 10, 15);
+        let mut act1 = sample_activity(ts1, "Code");
+        act1.ocr_text = Some("very large ocr payload 1".to_string());
+        let mut act2 = sample_activity(ts2, "Chrome");
+        act2.ocr_text = Some("very large ocr payload 2".to_string());
+        let id1 = db.insert_activity(&act1).expect("插入活动 1 失败");
+        let id2 = db.insert_activity(&act2).expect("插入活动 2 失败");
+
+        let range_no_ocr = db
+            .get_activities_in_range_without_ocr(Some("2026-08-06"), Some("2026-08-06"), 10)
+            .expect("无 OCR 范围查询失败");
+        assert_eq!(range_no_ocr.len(), 2);
+        assert!(range_no_ocr.iter().all(|a| a.ocr_text.is_none()));
+
+        let hourly_no_ocr = db
+            .get_hourly_activities_without_ocr("2026-08-06", 10)
+            .expect("无 OCR 小时查询失败");
+        assert_eq!(hourly_no_ocr.len(), 2);
+        assert!(hourly_no_ocr.iter().all(|a| a.ocr_text.is_none()));
+
+        assert_eq!(
+            db.get_activities_after_id_max_id(0, 10)
+                .expect("最大活动 ID 查询失败"),
+            id2
+        );
+        assert_eq!(
+            db.get_activities_after_id_max_id(id2, 10)
+                .expect("游标已到末尾应保持原值"),
+            id2
+        );
+
+        let updated = db
+            .batch_update_activity_classifications(&[
+                (
+                    id1,
+                    "development".to_string(),
+                    Some("coding".to_string()),
+                    None,
+                ),
+                (
+                    id2,
+                    "browser".to_string(),
+                    Some("reading".to_string()),
+                    None,
+                ),
+            ])
+            .expect("批量更新分类失败");
+        assert_eq!(updated, 2);
+        assert_eq!(
+            db.get_activity_by_id(id1)
+                .unwrap()
+                .unwrap()
+                .semantic_category
+                .as_deref(),
+            Some("coding")
+        );
+
+        let encode_vec =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        db.upsert_memory_chunk(
+            "k1",
+            "2026-08-06",
+            "Code",
+            "Rust",
+            None,
+            "Rust 内存优化",
+            id1,
+        )
+        .unwrap();
+        db.upsert_memory_chunk("k2", "2026-08-06", "Chrome", "Docs", None, "文档阅读", id2)
+            .unwrap();
+        db.upsert_memory_chunk("k3", "2026-08-06", "Notes", "Plan", None, "无关维度", id2)
+            .unwrap();
+        let pending = db.get_unembedded_memory_chunks(10).unwrap();
+        assert_eq!(pending.len(), 3);
+        let c1 = pending
+            .iter()
+            .find(|(_, content)| content == "Rust 内存优化")
+            .unwrap()
+            .0;
+        let c2 = pending
+            .iter()
+            .find(|(_, content)| content == "文档阅读")
+            .unwrap()
+            .0;
+        let c3 = pending
+            .iter()
+            .find(|(_, content)| content == "无关维度")
+            .unwrap()
+            .0;
+        db.set_memory_chunk_embedding(c1, &encode_vec(&[0.9, 0.1]))
+            .unwrap();
+        db.set_memory_chunk_embedding(c2, &encode_vec(&[0.2, 0.8]))
+            .unwrap();
+        // 故意写入不同维度，验证零拷贝扫描会安全跳过
+        db.set_memory_chunk_embedding(c3, &encode_vec(&[1.0, 0.0, 0.0]))
+            .unwrap();
+
+        let hits = db
+            .search_memory_chunks_semantic(&[1.0, 0.0], 1)
+            .expect("零拷贝向量检索失败");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk_id, c1);
+        assert_eq!(hits[0].app_name, "Code");
+        assert!(hits[0].score > 0.89);
+
+        let conv_id = db.create_assistant_conversation("长会话").unwrap();
+        for i in 1..=510 {
+            db.append_assistant_message(conv_id, "user", &format!("msg-{i}"), None, None)
+                .unwrap();
+        }
+        let msgs = db.get_assistant_messages(conv_id).unwrap();
+        assert_eq!(msgs.len(), 500);
+        assert_eq!(msgs.first().unwrap().content, "msg-11");
+        assert_eq!(msgs.last().unwrap().content, "msg-510");
+
+        db.shrink_memory_and_checkpoint()
+            .expect("WAL checkpoint 与 shrink_memory 应成功");
         let _ = std::fs::remove_file(db_path);
     }
 }

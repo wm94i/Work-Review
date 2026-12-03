@@ -59,7 +59,7 @@ pub(crate) fn build_hourly_summary(
         )
     };
 
-    match database.get_hourly_activities(date, hour) {
+    match database.get_hourly_activities_without_ocr(date, hour) {
         Ok(raw) => {
             let privacy_filter =
                 work_review_core::privacy::PrivacyFilter::from_config(&privacy_config);
@@ -155,7 +155,7 @@ pub(crate) async fn hourly_summary_task(state: Arc<Mutex<AppState>>) {
                         state_guard.config.privacy.clone(),
                     )
                 };
-                match database.get_all_hourly_activities_for_date(&date_clone) {
+                match database.get_all_hourly_activities_for_date_without_ocr(&date_clone) {
                     Ok(hourly_buckets) => {
                         let privacy_filter =
                             work_review_core::privacy::PrivacyFilter::from_config(&privacy_config);

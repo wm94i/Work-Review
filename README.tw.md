@@ -213,14 +213,14 @@ Work Review 的核心始終是**本地記錄**。AI 的作用是讓記錄更容�
 | **基礎模板** | 零配置，輸出穩定的結構化結果 |
 | **AI 增強** | 調用你自行配置的模型服務，讓問答和總結更自然 |
 
-支持的提供商：Ollama (本地) / OpenAI 兼容 / DeepSeek / 通義千問 / 智譜 / Kimi / 豆包 / MiniMax / SiliconFlow / Gemini / Claude / OpenRouter / Groq / xAI Grok / Mistral / LM Studio / 自訂介面
+支持的提供商：Ollama (本地) / LM Studio (本地) / OpenAI 兼容 / DeepSeek / 通義千問 / 智譜 / Kimi / 豆包 / MiniMax / SiliconFlow / Gemini / Claude / OpenRouter / Groq / xAI Grok / Mistral / 自訂介面
 
 ---
 
 ## 快速開始
 
 1. 從 [Releases](https://github.com/wm94i/Work-Review/releases/latest) 下載對應平台安裝包
-2. macOS 需授予螢幕錄製、輔助功能權限
+2. macOS 需授予螢幕錄製、輔助使用權限（啟用桌寵聯動時一併授予輸入監控）
 3. 保持後台運行一段時間
 4. 回到概覽 / 時間線 / 日報查看當天記錄
 
@@ -231,7 +231,7 @@ Work Review 的核心始終是**本地記錄**。AI 的作用是讓記錄更容�
 | Linux x86_64 (X11 / Wayland) | `.deb` / `.rpm` / `.AppImage` |
 | Linux ARM64 (aarch64) | `.deb` / `.rpm` / `.AppImage` |
 
-**macOS：** 截圖需「螢幕與系統音訊錄製（螢幕錄製）」權限，桌寵聯動需「輔助使用 + 輸入監控」。首次提示「已損壞」時：`sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`。升級後若仍持續提示無權限（即使開關仍顯示開啟），請前往「系統設定 › 隱私權與安全性 › 螢幕與系統音訊錄製（螢幕錄製）/ 輔助使用」（若有開啟桌寵聯動，請一併檢查「輸入監控」），選取所有舊的 **Work Review** 項目並點擊下方 **`-`** 號移除，再點擊 **`+`** 或拖入 `/Applications/Work Review.app` 重新勾選並重新啟動應用即可恢復（原因見 [#143](https://github.com/wm94i/Work-Review/issues/143)）。
+**macOS：** 截圖需「螢幕與系統音訊錄製（螢幕錄製）」權限，桌寵聯動需「輔助使用 + 輸入監控」。首次提示「已損壞」時：`sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`。手動下載 `.dmg` 拖入替換前，請先從頂部選單列圖示點擊「結束」（或按 `⌘Q`）徹底關閉背景常駐程序（關閉主視窗預設會隱藏到系統列；應用程式內「更新並重啟」則會自動替換）。升級後若仍持續提示無權限（即使開關仍顯示開啟），請前往「系統設定 › 隱私權與安全性 › 螢幕與系統音訊錄製（螢幕錄製）/ 輔助使用」（若有開啟桌寵聯動，請一併檢查「輸入監控」），選取所有舊的 **Work Review** 項目並點擊下方 **`-`** 號移除，再點擊 **`+`** 或拖入 `/Applications/Work Review.app` 重新勾選並重新啟動應用即可恢復（原因見 [#143](https://github.com/wm94i/Work-Review/issues/143)）。
 
 **Windows：** 依賴 Microsoft Edge WebView2 Runtime。
 
@@ -241,9 +241,7 @@ Work Review 的核心始終是**本地記錄**。AI 的作用是讓記錄更容�
 - 更新請下載便攜 ZIP，退出後替換 EXE 並保留原 `Data`，不要執行安裝版更新程式。便攜模式不能切換至外部資料目錄；退出並備份、移走 `Data` 後可恢復本機原有目錄。
 - WebView2 快取、自動啟動註冊及使用者選擇的外部匯出路徑仍由系統管理；`Data` 可能含 API Key，請勿公開分享。
 
-**[v1.2.1 正式版](https://github.com/wm94i/Work-Review/releases/tag/v1.2.1) 提供 Windows 安裝包與便攜 ZIP；升級內容及相容說明見[變更記錄](./CHANGELOG.md#121---2026-11-28)。**
-
-[v1.2.2-rc.3](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.3) 用於測試代理直連兜底與測試版檢查容錯、杜絕 macOS 反覆彈出系統錄屏提示、含「輸入監控」的三項權限恢復指引、設定頁底部浮動儲存列，並包含 `1.2.2-rc.1/rc.2` 的更新彈窗與可靠性修復。在關於頁開啟「接收測試版」後使用檢查更新按鈕取得；測試更新需確認，便攜版與 Linux 按提示前往發布頁。測試前備份完整資料目錄，正式版 Latest 保持 1.2.1。詳見 [RC 說明](./docs/release-notes/v1.2.2-rc.3-tw.md)。
+**[v1.2.2 正式版](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2) 提供 Windows 安裝包與便攜 ZIP，包含三套介面風格視覺重構、常駐記憶體最佳化、跨平台原生圖示與瀏覽器網址隱私修復、新版靜默更新與 macOS 權限恢復指引；詳見 [繁體中文發布說明](./docs/release-notes/v1.2.2-tw.md) 或[完整變更記錄](./CHANGELOG.md#122---2026-12-03)。**
 
 > **Windows 11 智慧型應用程式控制**：目前 Windows 套件未設定商業 Authenticode 簽章，系統可能封鎖啟動。請從官方發布頁下載；受管理裝置請遵循管理員政策。詳見 [#139](https://github.com/wm94i/Work-Review/issues/139)。
 
@@ -403,7 +401,7 @@ npm run tauri:dev    # 開發
 npm run tauri:build  # 構建
 ```
 
-要求：Node.js 22+ / Rust stable / Tauri 2 CLI · 技術棧：Tauri 2 + Rust + Svelte 4 + SQLite
+要求：Node.js 22+ / Rust stable / Tauri 2 CLI · 技術棧：Tauri 2 + Rust + Svelte 5 + SQLite
 
 ---
 
@@ -444,10 +442,10 @@ npm run tauri:build  # 構建
 
 ## 歷史星標
 
-<a href="https://www.star-history.com/#wm94i/Work-Review&Date">
+<a href="https://www.star-history.com/?repos=wm94i%2FWork-Review&type=date&legend=top-left">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/star-history-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/star-history.svg" />
-    <img alt="Star History" src="docs/star-history.svg" width="720" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&legend=top-left" width="720" />
   </picture>
 </a>

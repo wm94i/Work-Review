@@ -225,7 +225,7 @@ import {
   type AppIconRequestEntry,
   type AppIconStore,
   type GetAppIconArgs,
-  getIconCacheKey,
+  getCachedAppIcon,
   loadAppIcon,
   preloadAppIcons,
 } from './lib/stores/iconCache.ts';
@@ -642,6 +642,7 @@ type ExpectedCacheStore = {
   setReport: (date: string, data: unknown) => void;
   setReportGenerating: (generating: boolean) => void;
   setConfig: (data: unknown | null) => void;
+  getConfigVersion: () => number;
   addActivity: (activity: ExpectedCacheActivity) => void;
   clear: () => void;
   invalidate: (
@@ -1313,9 +1314,13 @@ type AppIconStoreValueContract = Expect<Equal<
   typeof appIconStore,
   ExpectedAppIconStore
 >>;
-type GetIconCacheKeyContract = Expect<Equal<
-  typeof getIconCacheKey,
-  (entry: ExpectedAppIconRequest) => string
+type GetCachedAppIconContract = Expect<Equal<
+  typeof getCachedAppIcon,
+  (
+    state: ExpectedAppIconCacheState,
+    entry: ExpectedAppIconRequest,
+    failedBase64?: ReadonlySet<string>,
+  ) => string | undefined
 >>;
 type LoadAppIconContract = Expect<Equal<
   typeof loadAppIcon,
@@ -1563,7 +1568,7 @@ export type TypeScriptMigrationContracts =
   | AppIconInvokeContract
   | AppIconStoreContract
   | AppIconStoreValueContract
-  | GetIconCacheKeyContract
+  | GetCachedAppIconContract
   | LoadAppIconContract
   | PreloadAppIconsContract
   | LocaleContract

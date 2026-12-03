@@ -124,11 +124,20 @@ test('多语言 README 底部都应展示 Star History，并在 License 后加�
   assert.match(zhSource, /## License\s+\[MIT\]\(\.\/LICENSE\)[\s\S]*---\s+## 历史星标/);
   assert.match(enSource, /## License\s+\[MIT\]\(\.\/LICENSE\)[\s\S]*---\s+## Star History/);
   assert.match(twSource, /## License\s+\[MIT\]\(\.\/LICENSE\)[\s\S]*---\s+## 歷史星標/);
-  assert.match(enSource, /star-history\.com\/#wm94i\/Work-Review&Date/);
   for (const source of [zhSource, enSource, twSource]) {
-    assert.match(source, /srcset="docs\/star-history-dark\.svg"/);
-    assert.match(source, /srcset="docs\/star-history\.svg"/);
-    assert.match(source, /<img alt="Star History" src="docs\/star-history\.svg" width="720" \/>/);
+    assert.match(source, /href="https:\/\/www\.star-history\.com\/\?repos=wm94i%2FWork-Review&type=date&legend=top-left"/);
+    assert.match(
+      source,
+      /srcset="https:\/\/api\.star-history\.com\/chart\?repos=wm94i\/Work-Review&type=date&theme=dark&legend=top-left"/,
+    );
+    assert.match(
+      source,
+      /srcset="https:\/\/api\.star-history\.com\/chart\?repos=wm94i\/Work-Review&type=date&legend=top-left"/,
+    );
+    assert.match(
+      source,
+      /<img alt="Star History Chart" src="https:\/\/api\.star-history\.com\/chart\?repos=wm94i\/Work-Review&type=date&legend=top-left" width="720" \/>/,
+    );
   }
 });
 

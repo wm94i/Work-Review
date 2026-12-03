@@ -48,41 +48,50 @@ pub fn is_system_process(app_name: &str) -> bool {
 
 /// 判断进程名是否属于浏览器
 pub fn is_browser_app(app_name: &str) -> bool {
-    let app_lower = app_name.to_lowercase();
+    let app_lower = app_name.trim().to_lowercase();
+    let app_stem = app_lower.trim_end_matches(".exe").trim();
     // 子串匹配：这些片段足够独特，不会被其它常见应用名误命中
-    let substring_match = app_lower.contains("chrome")
-        || app_lower.contains("msedge")
-        || app_lower.contains("microsoft edge")
-        || app_lower.contains("brave")
-        || app_lower.contains("opera")
-        || app_lower.contains("vivaldi")
-        || app_lower.contains("firefox")
-        || app_lower.contains("safari")
-        || app_lower.contains("orion")
-        || app_lower.contains("zen browser")
-        || app_lower.contains("browser")
-        || app_lower.contains("qq browser")
-        || app_lower.contains("360 browser")
-        || app_lower.contains("sogou browser")
-        || app_lower.contains("360se")
-        || app_lower.contains("360chrome")
-        || app_lower.contains("qqbrowser")
-        || app_lower.contains("sogouexplorer")
-        || app_lower.contains("2345explorer")
-        || app_lower.contains("liebao")
-        || app_lower.contains("maxthon")
-        || app_lower.contains("theworld")
-        || app_lower.contains("iexplore")
-        || app_lower.contains("tabbit");
+    let substring_match = app_stem.contains("chrome")
+        || app_stem.contains("chromium")
+        || app_stem.contains("msedge")
+        || app_stem.contains("microsoft edge")
+        || app_stem.contains("brave")
+        || app_stem.contains("opera")
+        || app_stem.contains("vivaldi")
+        || app_stem.contains("firefox")
+        || app_stem.contains("safari")
+        || app_stem.contains("orion")
+        || app_stem.contains("browser")
+        || app_stem.contains("360se")
+        || app_stem.contains("sogouexplorer")
+        || app_stem.contains("2345explorer")
+        || app_stem.contains("liebao")
+        || app_stem.contains("maxthon")
+        || app_stem.contains("theworld")
+        || app_stem.contains("iexplore")
+        || app_stem.contains("tabbit")
+        || app_stem.contains("waterfox")
+        || app_stem.contains("librewolf")
+        || app_stem.contains("floorp")
+        || app_stem.contains("iceweasel")
+        || app_stem.contains("yandex")
+        || app_stem.contains("duckduckgo")
+        || app_stem.contains("wavebox")
+        || app_stem.contains("sidekick")
+        || app_stem.contains("naver whale")
+        || app_stem.contains("qq浏览器")
+        || app_stem.contains("360浏览器")
+        || app_stem.contains("搜狗浏览器")
+        || app_stem.contains("夸克浏览器");
     if substring_match {
         return true;
     }
     // 精确匹配：避免短关键字误中其它应用
     //   - "cent" 之前用 contains() 会把 "Tencent Lemon" / "Tencent Meeting" 等误判为浏览器
-    //   - "arc" 同理（"Arch Linux" 等 .exe 都会误中）
+    //   - "arc" / "zen" / "dia" / "comet" / "tor" / "whale" / "quark" / "edge" 同理
     matches!(
-        app_lower.as_str(),
-        "cent" | "cent browser" | "centbrowser" | "arc"
+        app_stem,
+        "cent" | "arc" | "zen" | "zen-bin" | "dia" | "comet" | "tor" | "whale" | "quark" | "edge"
     )
 }
 
@@ -145,6 +154,11 @@ pub fn normalize_display_app_name(app_name: &str) -> String {
         "librewolf" => "LibreWolf".to_string(),
         "floorp" => "Floorp".to_string(),
         "iceweasel" => "Iceweasel".to_string(),
+        "quarkbrowser" | "quark browser" | "夸克浏览器" => "Quark Browser".to_string(),
+        "dia" => "Dia".to_string(),
+        "comet" => "Comet".to_string(),
+        "tabbit" => "Tabbit".to_string(),
+        "duckduckgo" => "DuckDuckGo".to_string(),
         // ── IDE / 编辑器 ──
         "code" | "vscode" | "visual studio code" | "vs code" => "VS Code".to_string(),
         "cursor" => "Cursor".to_string(),
@@ -422,13 +436,61 @@ pub fn normalize_browser_url_candidate(value: &str) -> Option<String> {
         return None;
     }
 
-    if candidate.contains(' ') {
-        return None;
-    }
-
     let candidate_lower = candidate.to_lowercase();
     if candidate_lower.starts_with("http://") || candidate_lower.starts_with("https://") {
+        let scheme_len = if candidate_lower.starts_with("https://") {
+            "https://".len()
+        } else {
+            "http://".len()
+        };
+        let after_scheme = &candidate[scheme_len..];
+        let (authority, rest) = split_host_and_rest(after_scheme);
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || rest
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+        {
+            return None;
+        }
+        // 仅对显式 http(s):// 的路径/查询/片段中的解码空格进行 %20 编码，
+        // 避免拒绝浏览器地址栏展示的 `?q=work review`，同时拒绝主机名含空格或紧跟 `/` 的自然语言句子。
+        if rest.contains(' ') {
+            if rest.chars().any(|c| c.is_whitespace() && c != ' ')
+                || rest.starts_with("/ ")
+                || rest.starts_with("? ")
+                || rest.starts_with("# ")
+                || rest.bytes().filter(|&b| b == b' ').count() > 8
+            {
+                return None;
+            }
+            let encoded_rest = rest.replace(' ', "%20");
+            return Some(format!(
+                "{}{}",
+                &candidate[..scheme_len + authority.len()],
+                encoded_rest
+            ));
+        }
+        if rest.chars().any(char::is_whitespace) {
+            return None;
+        }
         return Some(candidate.to_string());
+    }
+
+    if candidate_lower.starts_with("file://") {
+        if candidate
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+        {
+            return None;
+        }
+        return Some(candidate.replace(' ', "%20"));
+    }
+
+    if candidate.chars().any(char::is_whitespace) {
+        return None;
     }
 
     if candidate.contains("://")
@@ -730,6 +792,8 @@ fn categorize_app_with_policy(
         || app_lower.contains("maxthon")
         || app_lower.contains("waterfox")
         || app_lower.contains("librewolf")
+        || app_lower.contains("floorp")
+        || app_lower.contains("iceweasel")
         || app_lower.contains("tor browser")
         || app_lower.contains("duckduckgo")
         || app_lower.contains("yandex")
@@ -739,7 +803,9 @@ fn categorize_app_with_policy(
         || app_lower.contains("qq browser")
         || app_lower.contains("360 browser")
         || app_lower.contains("sogou browser")
+        || app_lower.contains("quark browser")
         || app_lower.contains("qqbrowser")
+        || app_lower.contains("quarkbrowser")
         || app_lower.contains("360se")
         || app_lower.contains("360chrome")
         || app_lower.contains("sogouexplorer")
@@ -751,7 +817,12 @@ fn categorize_app_with_policy(
         || app_lower.contains("qq浏览器")
         || app_lower.contains("360浏览器")
         || app_lower.contains("搜狗浏览器")
+        || app_lower.contains("夸克浏览器")
         || app_lower.contains("tabbit")
+        || matches!(
+            app_lower.trim().trim_end_matches(".exe").trim(),
+            "cent" | "dia" | "comet" | "quark"
+        )
     {
         return "browser".to_string();
     }
@@ -1245,5 +1316,78 @@ mod tests {
         assert_eq!(normalize_display_app_name("eqmac"), "eqMac");
         assert_eq!(normalize_display_app_name("yabai"), "yabai");
         assert_eq!(normalize_display_app_name("Safari"), "Safari");
+    }
+
+    #[test]
+    fn is_browser_app_handles_exe_suffixes_and_modern_browsers() {
+        for browser in [
+            "Arc.exe",
+            "zen.exe",
+            "cent.exe",
+            "Chromium.exe",
+            "Waterfox.exe",
+            "LibreWolf.exe",
+            "Floorp.exe",
+            "Yandex.exe",
+            "DuckDuckGo.exe",
+            "Wavebox.exe",
+            "Sidekick.exe",
+            "Quark.exe",
+            "Dia.exe",
+            "Comet.exe",
+            "夸克浏览器",
+            "Edge.exe",
+        ] {
+            assert!(is_browser_app(browser), "应识别为浏览器: {browser}");
+        }
+
+        for non_browser in [
+            "Tencent Meeting.exe",
+            "Arch Linux.exe",
+            "QuarkCloudDrive.exe",
+            "Dialog.exe",
+            "Monitor.exe",
+            "Knowledge.exe",
+        ] {
+            assert!(
+                !is_browser_app(non_browser),
+                "不应误判为浏览器: {non_browser}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_browser_url_candidate_encodes_spaces_only_in_explicit_url_paths() {
+        assert_eq!(
+            normalize_browser_url_candidate("https://www.google.com/search?q=work review"),
+            Some("https://www.google.com/search?q=work%20review".to_string())
+        );
+        assert_eq!(
+            normalize_browser_url_candidate("https://example.com/docs/my file.pdf#page 2"),
+            Some("https://example.com/docs/my%20file.pdf#page%202".to_string())
+        );
+        assert_eq!(
+            normalize_browser_url_candidate("file:///C:/Users/My Name/report.html"),
+            Some("file:///C:/Users/My%20Name/report.html".to_string())
+        );
+        assert_eq!(
+            normalize_browser_url_candidate("https://example.com is great"),
+            None
+        );
+        assert_eq!(
+            normalize_browser_url_candidate("https://example.com/ check this out"),
+            None
+        );
+        assert_eq!(
+            normalize_browser_url_candidate("https://example.com/a b c d e f g h i j"),
+            None
+        );
+        assert_eq!(normalize_browser_url_candidate("https://"), None);
+        assert_eq!(
+            normalize_browser_url_candidate("https://example.com/a\nb"),
+            None
+        );
+        assert_eq!(normalize_browser_url_candidate("search foo.com bar"), None);
+        assert_eq!(normalize_browser_url_candidate("example.com/foo bar"), None);
     }
 }

@@ -8,7 +8,9 @@ use work_review_core::work_intelligence::{
     generate_weekly_review as build_weekly_review, WeeklyReviewResult,
 };
 
-use super::shared::{collect_privacy_filters, load_filtered_activities_in_range};
+use super::shared::{
+    collect_privacy_filters, filter_activities_by_privacy, sanitize_activities_for_external,
+};
 
 /// 合成今日工作洞察（规则版，MVP 不依赖 AI）
 pub(crate) fn synthesize_insights_inner(
@@ -130,16 +132,25 @@ pub(crate) fn generate_weekly_review_inner(
     state: &Arc<Mutex<AppState>>,
 ) -> Result<WeeklyReviewResult, AppError> {
     const MAX_WEEKLY_REVIEW_ACTIVITIES: u32 = 20_000;
-    let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    let activities = load_filtered_activities_in_range(
-        &state,
+    let (database, ignored_apps, excluded_domains, privacy_config) = {
+        let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+        let (ignored_apps, excluded_domains) = collect_privacy_filters(&state);
+        (
+            state.database.clone(),
+            ignored_apps,
+            excluded_domains,
+            state.config.privacy.clone(),
+        )
+    };
+    let raw_activities = database.get_activities_in_range_without_ocr(
         date_from.as_deref(),
         date_to.as_deref(),
         limit.unwrap_or(5000).clamp(1, MAX_WEEKLY_REVIEW_ACTIVITIES) as usize,
     )?;
-    // 对外输出：按当前脱敏规则处理，且不使用 OCR 原文（复盘里的待办 / 亮点会引用标题与 OCR）
-    let activities =
-        super::shared::sanitize_activities_for_external(activities, &state.privacy_filter, false);
+    let activities = filter_activities_by_privacy(raw_activities, &ignored_apps, &excluded_domains);
+    let privacy_filter = work_review_core::privacy::PrivacyFilter::from_config(&privacy_config);
+    // 对外输出：按当前脱敏规则处理，跳过 OCR 读取避免无谓大文本峰值
+    let activities = sanitize_activities_for_external(activities, &privacy_filter, false);
 
     Ok(build_weekly_review(
         &activities,

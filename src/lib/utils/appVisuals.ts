@@ -111,9 +111,11 @@ export function getFallbackAppIcon(appName: unknown): string | null {
   return buildMonogramIcon(appName);
 }
 
+export const APP_ICON_PNG_PREFIX = 'data:image/png;base64,';
+
 export function resolveAppIconSrc(appName: unknown, base64: unknown): string | null {
   if (typeof base64 === 'string' && base64.length > 100) {
-    return `data:image/png;base64,${base64}`;
+    return `${APP_ICON_PNG_PREFIX}${base64}`;
   }
 
   return getFallbackAppIcon(appName);

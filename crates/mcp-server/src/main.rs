@@ -142,20 +142,56 @@ fn main() {
         skills,
     }));
 
+    const MAX_MCP_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024;
     let stdin = io::stdin();
+    let mut stdin_reader = stdin.lock();
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        let eof = match read_line_bounded(
+            &mut stdin_reader,
+            &mut line_buf,
+            MAX_MCP_STDIN_LINE_BYTES,
+        ) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::Oversized { eof }) => {
+                log::warn!(
+                    "MCP stdin 单行超过 {MAX_MCP_STDIN_LINE_BYTES} 字节上限，已丢弃并返回 -32700"
+                );
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: request line exceeds {MAX_MCP_STDIN_LINE_BYTES} bytes")
+                    }
+                });
+                if let Ok(text) = serde_json::to_string(&err_resp) {
+                    let _ = writeln!(stdout, "{text}");
+                    let _ = stdout.flush();
+                }
+                shrink_line_buf(&mut line_buf);
+                if eof {
+                    break;
+                }
+                continue;
+            }
+            Ok(BoundedLine::Line { eof }) => eof,
             Err(e) => {
                 log::error!("读取 stdin 失败，退出: {e}");
                 break;
             }
         };
+        let line = String::from_utf8_lossy(&line_buf);
         // 空行（心跳/缓冲清空）直接跳过，不算解析错误
         if line.trim().is_empty() {
+            drop(line);
+            shrink_line_buf(&mut line_buf);
+            if eof {
+                break;
+            }
             continue;
         }
         // 解析失败必须按 JSON-RPC 2.0 规范返回 -32700 Parse error，
@@ -185,7 +221,12 @@ fn main() {
                 }))
             }
         };
+        drop(line);
+        shrink_line_buf(&mut line_buf);
         let Some(response) = response else {
+            if eof {
+                break;
+            }
             continue;
         };
         match serde_json::to_string(&response) {
@@ -197,6 +238,75 @@ fn main() {
             }
             Err(e) => log::error!("序列化响应失败: {e}"),
         }
+        if eof {
+            break;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLine {
+    Line { eof: bool },
+    Oversized { eof: bool },
+    Eof,
+}
+
+fn shrink_line_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > 64 * 1024 {
+        buf.clear();
+        buf.shrink_to(4096);
+    }
+}
+
+/// 从 `reader` 有界读取单行到 `buf`：超过 `max_bytes` 时丢弃整行直到换行符或 EOF，
+/// 避免异常超长请求行撑爆进程内存；发生 I/O 错误时立即返回 `Err`。
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    buf.clear();
+    let mut oversized = false;
+    let mut eof = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            eof = true;
+            break;
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let slice = &available[..=newline_pos];
+            if !oversized {
+                if buf.len() + slice.len() > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(slice);
+                }
+            }
+            let consumed = newline_pos + 1;
+            reader.consume(consumed);
+            break;
+        }
+        let len = available.len();
+        if !oversized {
+            if buf.len() + len > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+
+    if oversized {
+        Ok(BoundedLine::Oversized { eof })
+    } else if eof && buf.is_empty() {
+        Ok(BoundedLine::Eof)
+    } else {
+        Ok(BoundedLine::Line { eof })
     }
 }
 
@@ -1766,5 +1876,49 @@ mod tests {
             localhost_api_base(&config).as_deref(),
             Some("http://127.0.0.1:47831")
         );
+    }
+
+    #[test]
+    fn read_line_bounded_应正确处理正常行_超长行_无换行eof与读错() {
+        let mut cursor = io::BufReader::with_capacity(4, io::Cursor::new(b"hi\r\n0123456789\nok"));
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_line_bounded(&mut cursor, &mut buf, 8).unwrap(),
+            BoundedLine::Line { eof: false }
+        );
+        assert_eq!(buf, b"hi\r\n");
+
+        assert_eq!(
+            read_line_bounded(&mut cursor, &mut buf, 8).unwrap(),
+            BoundedLine::Oversized { eof: false }
+        );
+        assert!(buf.is_empty());
+
+        assert_eq!(
+            read_line_bounded(&mut cursor, &mut buf, 8).unwrap(),
+            BoundedLine::Line { eof: true }
+        );
+        assert_eq!(buf, b"ok");
+
+        assert_eq!(
+            read_line_bounded(&mut cursor, &mut buf, 8).unwrap(),
+            BoundedLine::Eof
+        );
+
+        let mut eof_oversized = io::BufReader::with_capacity(3, io::Cursor::new(b"abcdefghij"));
+        assert_eq!(
+            read_line_bounded(&mut eof_oversized, &mut buf, 5).unwrap(),
+            BoundedLine::Oversized { eof: true }
+        );
+
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken"))
+            }
+        }
+        let mut failing = io::BufReader::new(FailingReader);
+        assert!(read_line_bounded(&mut failing, &mut buf, 16).is_err());
     }
 }

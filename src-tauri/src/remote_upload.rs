@@ -62,9 +62,24 @@ async fn send_with_one_retry(
 /// 若远端目录被外部删除，后续 PUT 会以 409 等状态失败并由补传机制兜底，
 /// 进程重启后缓存自然重建。
 static ENSURED_WEBDAV_DIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// 限制单进程 WebDAV 目录缓存条目数，防止跨年运行或配置切换后无界增长。
+const MAX_ENSURED_WEBDAV_DIRS: usize = 512;
+/// 限制后台远程截图上传并发数，防止弱网或服务端卡顿时堆积几十个带 3× 字节拷贝的上传任务。
+static UPLOAD_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+const MAX_CONCURRENT_UPLOADS: usize = 4;
 
 fn ensured_webdav_dirs() -> &'static Mutex<HashSet<String>> {
     ENSURED_WEBDAV_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn upload_semaphore() -> &'static tokio::sync::Semaphore {
+    UPLOAD_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS))
+}
+
+pub(crate) fn clear_ensured_webdav_dirs_cache() {
+    if let Some(cache) = ENSURED_WEBDAV_DIRS.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 pub async fn upload_screenshot(
@@ -72,6 +87,10 @@ pub async fn upload_screenshot(
     local_path: &Path,
     relative_path: &str,
 ) -> Result<String> {
+    let _permit = upload_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| AppError::Screenshot("远程上传并发限制器已关闭".to_string()))?;
     let client = upload_client()?;
     let file_bytes = tokio::fs::read(local_path)
         .await
@@ -436,10 +455,13 @@ async fn ensure_webdav_directories(
             .await
         {
             Ok(r) if r.status().is_success() || r.status().as_u16() == 405 => {
-                ensured_webdav_dirs()
+                let mut cache = ensured_webdav_dirs()
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key);
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= MAX_ENSURED_WEBDAV_DIRS {
+                    cache.clear();
+                }
+                cache.insert(cache_key);
             }
             Ok(r) => log::debug!("MKCOL {} 返回 {}", mkcol_url, r.status()),
             Err(e) => log::debug!("MKCOL {mkcol_url} 失败: {e}"),

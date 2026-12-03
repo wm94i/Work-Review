@@ -11,14 +11,16 @@ use std::process::Output;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use work_review_core::error::{AppError, Result};
 
 const OCR_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const PADDLE_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(45);
+/// 常驻 OCR 子进程（Windows PowerShell / PaddleOCR Python）空闲超过此时长即自动回收，释放 80 MB–1.5 GB 内存。
+const OCR_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_OCR_COMMAND_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// OCR 结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,14 +80,24 @@ struct WindowsOcrWorker {
     stdin: ChildStdin,
     response_rx: mpsc::Receiver<String>,
     script_path: PathBuf,
+    last_used: Instant,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsOcrWorker {
+    fn shutdown(&mut self) {
+        let _ = writeln!(self.stdin, "__QUIT__");
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.script_path);
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl Drop for WindowsOcrWorker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.script_path);
+        self.shutdown();
     }
 }
 
@@ -159,6 +171,7 @@ if ($null -eq $ocrEngine) {
 }
 
 $maxDimension = [Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+$ocrCallCount = 0
 [Console]::Out.WriteLine("READY")
 [Console]::Out.Flush()
 
@@ -171,9 +184,12 @@ while ($null -ne ($encodedLine = [Console]::In.ReadLine())) {
         break
     }
 
+    $file = $null
     $stream = $null
+    $decoder = $null
     $bitmap = $null
     $ocrBitmap = $null
+    $result = $null
     try {
         $imagePath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($trimmed))
         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imagePath)) ([Windows.Storage.StorageFile])
@@ -207,11 +223,20 @@ while ($null -ne ($encodedLine = [Console]::In.ReadLine())) {
             throw "解码截图失败: $imagePath"
         }
 
-        $ocrBitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert(
-            $bitmap,
-            [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
-            [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied
-        )
+        if (
+            $bitmap.BitmapPixelFormat -eq [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8 -and
+            $bitmap.BitmapAlphaMode -eq [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied
+        ) {
+            $ocrBitmap = $bitmap
+        } else {
+            $ocrBitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert(
+                $bitmap,
+                [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
+                [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied
+            )
+            try { $bitmap.Dispose() } catch {}
+            $bitmap = $null
+        }
         if ($null -eq $ocrBitmap) {
             throw "转换 OCR 位图失败: $imagePath"
         }
@@ -239,9 +264,20 @@ while ($null -ne ($encodedLine = [Console]::In.ReadLine())) {
         }
         Write-OcrError $message
     } finally {
+        $sameBitmap = ($null -ne $ocrBitmap -and $null -ne $bitmap -and [object]::ReferenceEquals($ocrBitmap, $bitmap))
         if ($null -ne $ocrBitmap) { try { $ocrBitmap.Dispose() } catch {} }
-        if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
+        if (-not $sameBitmap -and $null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
         if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+        $result = $null
+        $decoder = $null
+        $file = $null
+        $ocrBitmap = $null
+        $bitmap = $null
+        $stream = $null
+        $ocrCallCount++
+        if (($ocrCallCount % 30) -eq 0) {
+            [System.GC]::Collect(2, [System.GCCollectionMode]::Optimized, $false)
+        }
     }
 }
 "#;
@@ -292,14 +328,22 @@ impl WindowsOcrWorker {
             }
         };
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AppError::Unknown("无法打开 Windows OCR worker stdin".to_string()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AppError::Unknown("无法打开 Windows OCR worker stdout".to_string()))?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&script_path);
+            return Err(AppError::Unknown(
+                "无法打开 Windows OCR worker stdin".to_string(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&script_path);
+            return Err(AppError::Unknown(
+                "无法打开 Windows OCR worker stdout".to_string(),
+            ));
+        };
         let stderr = child.stderr.take();
 
         if let Some(stderr) = stderr {
@@ -335,6 +379,7 @@ impl WindowsOcrWorker {
             stdin,
             response_rx: rx,
             script_path,
+            last_used: Instant::now(),
         };
 
         match worker
@@ -358,12 +403,72 @@ impl WindowsOcrWorker {
     fn recognize(&mut self, image_path: &Path) -> Result<String> {
         use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 
+        self.last_used = Instant::now();
         let encoded = BASE64_STANDARD.encode(image_path.to_string_lossy().as_bytes());
         writeln!(self.stdin, "{encoded}")?;
         self.stdin.flush()?;
-        self.response_rx
+        let line = self
+            .response_rx
             .recv_timeout(OCR_COMMAND_TIMEOUT)
-            .map_err(|e| AppError::Unknown(format!("Windows OCR worker 响应超时或断开: {e}")))
+            .map_err(|e| AppError::Unknown(format!("Windows OCR worker 响应超时或断开: {e}")))?;
+        self.last_used = Instant::now();
+        Ok(line)
+    }
+}
+
+/// 回收空闲超过 `OCR_WORKER_IDLE_TIMEOUT` 的常驻 OCR 子进程（非阻塞 try_lock，避免打断识别中的任务）。
+pub(crate) fn reap_idle_ocr_workers() {
+    #[cfg(target_os = "windows")]
+    if let Some(lock) = WINDOWS_OCR_WORKER.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|w| w.last_used.elapsed() >= OCR_WORKER_IDLE_TIMEOUT)
+            {
+                log::info!(
+                    "Windows OCR worker 空闲超过 {} 秒，主动回收进程释放内存",
+                    OCR_WORKER_IDLE_TIMEOUT.as_secs()
+                );
+                *guard = None;
+            }
+        }
+    }
+
+    if let Some(lock) = PADDLE_WORKER.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|w| w.last_used.elapsed() >= OCR_WORKER_IDLE_TIMEOUT)
+            {
+                log::info!(
+                    "PaddleOCR worker 空闲超过 {} 秒，主动回收进程释放内存",
+                    OCR_WORKER_IDLE_TIMEOUT.as_secs()
+                );
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// 立即关闭所有常驻 OCR 子进程并清理临时脚本（用于应用退出、锁屏、关闭 OCR 等场景）。
+pub(crate) fn shutdown_ocr_workers() {
+    #[cfg(target_os = "windows")]
+    if let Some(lock) = WINDOWS_OCR_WORKER.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.is_some() {
+                log::info!("主动关闭 Windows OCR worker 进程");
+                *guard = None;
+            }
+        }
+    }
+
+    if let Some(lock) = PADDLE_WORKER.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.is_some() {
+                log::info!("主动关闭 PaddleOCR worker 进程");
+                *guard = None;
+            }
+        }
     }
 }
 
@@ -413,15 +518,42 @@ struct PaddleWorkerClient {
     child: Child,
     stdin: ChildStdin,
     response_rx: mpsc::Receiver<String>,
+    last_used: Instant,
 }
+
+static ENSURED_PADDLE_SCRIPTS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    OnceLock::new();
 
 impl OcrService {
     /// 创建 OCR 服务
     pub fn new(data_dir: &Path) -> Self {
         let paddle_script_path = data_dir.join("paddle_ocr.py");
 
-        // 始终校验脚本内容，确保老版本脚本会被自动升级到当前协议。
-        let _ = Self::ensure_paddle_script(&paddle_script_path);
+        // 每个 data_dir 仅在首次成功初始化后缓存路径，避免每次截屏都重复读盘；
+        // 若首次落盘失败（例如磁盘满或临时权限错误），不写入缓存，允许后续调用自动重试恢复。
+        let already_ensured = ENSURED_PADDLE_SCRIPTS
+            .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .map(|seen| seen.contains(&paddle_script_path))
+            .unwrap_or(false);
+        if !already_ensured {
+            match Self::ensure_paddle_script(&paddle_script_path) {
+                Ok(()) => {
+                    if let Ok(mut seen) = ENSURED_PADDLE_SCRIPTS
+                        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+                        .lock()
+                    {
+                        if seen.len() >= 16 {
+                            seen.clear();
+                        }
+                        seen.insert(paddle_script_path.clone());
+                    }
+                }
+                Err(e) => {
+                    log::warn!("初始化 PaddleOCR 脚本失败: {e}");
+                }
+            }
+        }
 
         // 选择默认引擎（优先使用系统原生 OCR，无需 Python 依赖）
         #[cfg(target_os = "windows")]
@@ -631,17 +763,23 @@ if __name__ == "__main__":
         // 起线程持续排空 stdout/stderr 管道，避免子进程因管道缓冲（默认 64KB）写满
         // 而阻塞在写操作上——否则 try_wait 会一直返回 None 直到超时，OCR 对大图/密集
         // 文本输出（常见）会必现超时失败、丢掉全部结果。
-        let stdout_handle = child.stdout.take().map(|mut s| {
+        let stdout_handle = child.stdout.take().map(|s| {
             thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(s, MAX_OCR_COMMAND_OUTPUT_BYTES),
+                    &mut buf,
+                );
                 buf
             })
         });
-        let stderr_handle = child.stderr.take().map(|mut s| {
+        let stderr_handle = child.stderr.take().map(|s| {
             thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(s, MAX_OCR_COMMAND_OUTPUT_BYTES),
+                    &mut buf,
+                );
                 buf
             })
         });
@@ -1001,6 +1139,7 @@ impl PaddleWorkerClient {
             child,
             stdin,
             response_rx,
+            last_used: Instant::now(),
         };
         worker.wait_for_ready()?;
         Ok(worker)
@@ -1019,12 +1158,14 @@ impl PaddleWorkerClient {
 
     fn request(&mut self, image_path: &Path) -> Result<Option<OcrResult>> {
         self.ensure_running("PaddleOCR worker 请求前检查")?;
+        self.last_used = Instant::now();
 
         let request = serde_json::json!({
             "image_path": image_path.to_string_lossy().to_string(),
         });
         self.send_json_line(&request, "PaddleOCR worker 写入请求")?;
         let line = self.recv_response_line(OCR_COMMAND_TIMEOUT, "PaddleOCR worker 响应超时")?;
+        self.last_used = Instant::now();
         parse_paddle_response_line(&line)
     }
 
@@ -2161,6 +2302,25 @@ printf '%s\n' '{"text":"single","boxes":[],"confidence":0.9}'
         assert!(script.contains("WORK_REVIEW_PADDLE_DET_MODEL_NAME"));
         assert!(script.contains("WORK_REVIEW_PADDLE_REC_MODEL_NAME"));
         assert!(script.contains("WORK_REVIEW_PADDLE_OCR_VERSION"));
+    }
+
+    #[test]
+    fn paddle脚本初始化失败后不应被永久标记为已就绪() {
+        let data_dir = create_test_data_dir();
+        let script_path = data_dir.join("paddle_ocr.py");
+        // 先用同名目录制造写入失败
+        std::fs::create_dir_all(&script_path).unwrap();
+
+        let _first = super::OcrService::new(&data_dir);
+        assert!(script_path.is_dir(), "首次写入应失败且保持目录占位");
+
+        // 清除故障后再次构造 OcrService 应能成功补写脚本
+        std::fs::remove_dir(&script_path).unwrap();
+        let _second = super::OcrService::new(&data_dir);
+        let script = std::fs::read_to_string(&script_path).unwrap();
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        assert!(script.contains("def run_worker():"));
     }
 
     #[cfg(unix)]

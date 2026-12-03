@@ -173,7 +173,7 @@
   }
 </script>
 
-<p class="mb-3 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px] leading-relaxed text-slate-500 dark:border-[#30363d] dark:bg-[#161b22] dark:text-[#8b949e]">
+<p class="mb-3 rounded-[var(--radius-md)] border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px] leading-relaxed text-slate-500 dark:border-[#30363d] dark:bg-[#161b22] dark:text-[#8b949e]">
   {t('ask.harness.mcpHint')}
 </p>
 
@@ -271,7 +271,7 @@
     <button
       type="submit"
       disabled={saving}
-      class="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+      class="w-full rounded-[var(--radius-md)] bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
     >
       {saving ? t('ask.harness.savingSkill') : t('ask.harness.saveMcp')}
     </button>
@@ -280,7 +280,7 @@
   <div class="mb-3">
     <button
       type="button"
-      class="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
+      class="rounded-[var(--radius-md)] bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
       on:click={startNewServer}
     >
       + {t('ask.harness.newMcp')}
@@ -295,7 +295,7 @@
     <div class="space-y-2">
       {#each servers as server (server.id)}
         {@const testRes = testResults[server.id]}
-        <div class="rounded-xl border border-slate-200/80 bg-white/70 p-3 dark:border-[#30363d] dark:bg-[#161b22]/80">
+        <div class="rounded-[var(--radius-md)] border border-slate-200/80 bg-white/70 p-3 dark:border-[#30363d] dark:bg-[#161b22]/80">
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-1.5">

@@ -220,7 +220,7 @@ Supported providers: Ollama (local) / LM Studio (local) / OpenAI compatible / De
 ## Quick Start
 
 1. Download the installer for your platform from [Releases](https://github.com/wm94i/Work-Review/releases/latest)
-2. On macOS, grant Screen Recording and Accessibility permissions
+2. On macOS, grant Screen Recording and Accessibility permissions (and Input Monitoring if you enable desktop avatar linkage)
 3. Let it run in the background for a while
 4. Check the Overview / Timeline / Daily Report to see your recorded activity
 
@@ -231,7 +231,7 @@ Supported providers: Ollama (local) / LM Studio (local) / OpenAI compatible / De
 | Linux x86_64 (X11 / Wayland) | `.deb` / `.rpm` / `.AppImage` |
 | Linux ARM64 (aarch64) | `.deb` / `.rpm` / `.AppImage` |
 
-**macOS:** Screenshots require "Screen & System Audio Recording" ("Screen Recording") permission, and avatar linkage requires "Accessibility + Input Monitoring". If you see a "damaged" warning on first launch: `sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`. If permissions keep failing after an update (even when the toggle still looks enabled), open **System Settings › Privacy & Security › Screen & System Audio Recording / Accessibility** (and **Input Monitoring** if avatar linkage is enabled), select any old **Work Review** entries and remove them with **`-`**, then click **`+`** or drag `/Applications/Work Review.app` back in, enable it, and restart Work Review (see [#143](https://github.com/wm94i/Work-Review/issues/143)).
+**macOS:** Screenshots require "Screen & System Audio Recording" ("Screen Recording") permission, and avatar linkage requires "Accessibility + Input Monitoring". If you see a "damaged" warning on first launch: `sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`. Before replacing `/Applications/Work Review.app` manually from a downloaded `.dmg`, quit the background tray process first from the menu bar icon (**Quit** or `⌘Q`, since closing the window hides it to the tray; in-app **Update & Restart** replaces it automatically). If permissions keep failing after an update (even when the toggle still looks enabled), open **System Settings › Privacy & Security › Screen & System Audio Recording / Accessibility** (and **Input Monitoring** if avatar linkage is enabled), select any old **Work Review** entries and remove them with **`-`**, then click **`+`** or drag `/Applications/Work Review.app` back in, enable it, and restart Work Review (see [#143](https://github.com/wm94i/Work-Review/issues/143)).
 
 **Windows:** Depends on Microsoft Edge WebView2 Runtime.
 
@@ -241,9 +241,7 @@ Supported providers: Ollama (local) / LM Studio (local) / OpenAI compatible / De
 - To update, download the portable ZIP, exit, replace the EXE and preserve `Data`; do not run the installer. External data locations cannot be selected in portable mode. After exiting and backing up, moving `Data` away restores this PC's normal data location.
 - WebView2 cache, autostart registration and user-selected external export paths remain system-managed. `Data` may contain API keys: never share it publicly.
 
-**[v1.2.1 stable](https://github.com/wm94i/Work-Review/releases/tag/v1.2.1) includes the Windows installer and portable ZIP. See the [changelog](./CHANGELOG.md#121---2026-11-28) for upgrade and compatibility details.**
-
-[v1.2.2-rc.3](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2-rc.3) tests resilient prerelease update checks, stopping repeated macOS Screen Recording popups, the 3-permission macOS recovery guide (including Input Monitoring), a floating Settings save bar, and earlier 1.2.2-rc.1/rc.2 fixes. Enable “Receive test versions” on About and use the check button to receive it; test updates require confirmation, while portable and Linux builds use the release page. Back up the complete data directory before testing; stable Latest remains 1.2.1. See the [RC notes](./docs/release-notes/v1.2.2-rc.3-en.md).
+**[v1.2.2 stable](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2) includes the Windows installer and portable ZIP, redesigned A/B/C UI styles, memory optimizations, cross-platform native icon & browser URL fixes, silent update checks, and macOS permission recovery. See the [English release notes](./docs/release-notes/v1.2.2-en.md) or [full changelog](./CHANGELOG.md#122---2026-12-03).**
 
 > **Windows 11 Smart App Control:** Windows packages currently have no commercial Authenticode signing, so Windows may block startup. Download from the official release page; follow administrator policy on managed devices. See [#139](https://github.com/wm94i/Work-Review/issues/139).
 
@@ -403,7 +401,7 @@ npm run tauri:dev    # Development
 npm run tauri:build  # Build
 ```
 
-Requires: Node.js 22+ / Rust stable / Tauri 2 CLI · Tech stack: Tauri 2 + Rust + Svelte 4 + SQLite
+Requires: Node.js 22+ / Rust stable / Tauri 2 CLI · Tech stack: Tauri 2 + Rust + Svelte 5 + SQLite
 
 ---
 
@@ -444,10 +442,10 @@ Requires: Node.js 22+ / Rust stable / Tauri 2 CLI · Tech stack: Tauri 2 + Rust 
 
 ## Star History
 
-<a href="https://www.star-history.com/#wm94i/Work-Review&Date">
+<a href="https://www.star-history.com/?repos=wm94i%2FWork-Review&type=date&legend=top-left">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/star-history-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/star-history.svg" />
-    <img alt="Star History" src="docs/star-history.svg" width="720" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=wm94i/Work-Review&type=date&legend=top-left" width="720" />
   </picture>
 </a>

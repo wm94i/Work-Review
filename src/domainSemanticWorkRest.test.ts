@@ -23,7 +23,10 @@ test('网站语义规则命中后应同步基础分类，保障工休统计可�
     commandsSource,
     /work_review_core::categorize::semantic_category_to_base_category/,
   );
-  assert.match(commandsSource, /update_activity_classification\([\s\S]*next_base_category/);
+  assert.match(
+    commandsSource,
+    /let updates:[\s\S]{0,600}let next_base_category\s*=\s*work_review_core::categorize::semantic_category_to_base_category\([\s\S]{0,300}next_base_category,[\s\S]{0,300}database\.batch_update_activity_classifications\(&updates\)/,
+  );
   assert.match(
     recordingSource,
     /classification\.base_category\s*=\s*work_review_core::categorize::semantic_category_to_base_category/,

@@ -68,6 +68,14 @@ test('应用应提供 A/B/C 三套可持久化界面风格并作用到根壳层'
   assert.match(appCssSource, /\.app-shell\.ui-style-a\b/);
   assert.match(appCssSource, /\.app-shell\.ui-style-b\b/);
   assert.match(appCssSource, /\.app-shell\.ui-style-c\b/);
+  assert.match(appCssSource, /\.app-shell\.ui-style-a\s*\{[^}]*--radius-md:\s*6px;[^}]*--radius-lg:\s*8px;/);
+  assert.match(appCssSource, /\.app-shell\.ui-style-b\s*\{[^}]*--radius-md:\s*14px;[^}]*--radius-lg:\s*20px;/);
+  assert.match(appCssSource, /\.dark\s+\.app-shell\.ui-style-b\s+\.page-card,[\s\S]*?\.dark\s+\.app-shell\.ui-style-b\s+\.settings-card\s*\{[^}]*box-shadow:/);
+  assert.match(appCssSource, /\.app-shell\.platform-linux\.ui-style-b\s+\.app-shell-sidebar-frame,/);
+  assert.match(appCssSource, /\.app-shell\.ui-style-a\s+\.app-shell-stage--windowbar\s*\{[^}]*padding-top:\s*1\.75rem/);
+  assert.match(appCssSource, /\.app-shell\.ui-style-b\s+\.app-shell-stage--windowbar\s*\{[^}]*padding-top:\s*1\.75rem/);
+  assert.match(appCssSource, /\.app-shell\.ui-style-c\s+\.settings-section\s*>\s*\.settings-block\s*\{[^}]*padding-block:\s*0\.55rem/);
+  assert.match(appCssSource, /\.app-shell\.ui-style-c\s+\.timeline-entry-card-compact\s*\{[^}]*padding:\s*0\.6rem 0\.75rem/);
   assert.match(appCssSource, /\.app-shell\.ui-style-a\s+\.app-shell-ambient\s*\{[^}]*display:\s*none/);
   assert.match(appCssSource, /\.app-shell\.ui-style-a\s+\.page-card,\s*[\s\S]*?\.app-shell\.ui-style-a\s+\.page-card-soft\s*\{[\s\S]*?box-shadow:\s*none/);
   assert.match(appCssSource, /\.dark\s+\.app-shell\.ui-style-a\s*\{[^}]*--surface-border-subtle:\s*rgba\(48,\s*54,\s*61,\s*0\.58\)[^}]*--surface-border-default:\s*rgba\(48,\s*54,\s*61,\s*0\.82\)/);

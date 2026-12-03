@@ -174,6 +174,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
         }
 
         if !decision.should_continue {
+            ocr::reap_idle_ocr_workers();
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
@@ -183,11 +184,13 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
         {
             cached_screen_locked = screen_lock_monitor.is_locked();
             last_screen_lock_check = std::time::Instant::now();
+            ocr::reap_idle_ocr_workers();
         }
 
         // 检测屏幕锁定状态，锁屏前先回补已观察到的尾段再停止统计
         if cached_screen_locked {
             log::info!("🔒 屏幕已锁定，暂停活动统计");
+            ocr::shutdown_ocr_workers();
             let last_observed = activity_clock.previous_sample();
             flush_observed_tail_and_reset(
                 &state,
@@ -376,60 +379,41 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
             }
         }
 
-        // 浏览器 URL 存在瞬时采集失败时，尽量复用同窗口最近一次成功值，减少统计断裂。
-        const BROWSER_URL_STICKY_GAP_SECS: i64 = 120;
-        if active_window.browser_url.is_none()
+        let name_changed = last_app_name.as_deref() != Some(active_window.app_name.as_str());
+        let title_changed =
+            last_app_window_title.as_deref() != Some(active_window.window_title.as_str());
+
+        // 历史值用于判断统计是否连续，落库前按届时的隐私设置重新确认。
+        let recovered_browser_url = if active_window.browser_url.is_none()
             && work_review_core::categorize::is_browser_app(&active_window.app_name)
             && !active_window.window_title.is_empty()
         {
-            let now_ts = chrono::Local::now().timestamp();
-
-            let recovered_url = if last_app_name.as_deref() == Some(active_window.app_name.as_str())
-                && last_app_window_title.as_deref() == Some(active_window.window_title.as_str())
-            {
-                last_browser_url.clone()
-            } else {
-                let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                recover_recent_browser_url(
-                    &state_guard.database,
-                    &active_window.app_name,
-                    &active_window.window_title,
-                    now_ts,
-                    BROWSER_URL_STICKY_GAP_SECS,
-                )
-            };
-
-            if let Some(recovered_url) = recovered_url {
-                log::debug!(
-                    "恢复浏览器 URL: {} | {} -> {}",
-                    active_window.app_name,
-                    active_window.window_title,
-                    recovered_url
-                );
-                active_window.browser_url = Some(recovered_url);
-            }
-        }
+            let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            recover_browser_url_if_allowed(&state_guard.config.privacy, || {
+                if !name_changed && !title_changed {
+                    last_browser_url.clone()
+                } else {
+                    recover_recent_browser_url(
+                        &state_guard.database,
+                        &active_window.app_name,
+                        &active_window.window_title,
+                        chrono::Local::now().timestamp(),
+                    )
+                }
+            })
+        } else {
+            None
+        };
 
         // ===== 检测应用切换 =====
         let previous_window_title = last_app_window_title.clone();
         let previous_browser_url = last_browser_url.clone();
-
-        let mut url_changed = match (&last_browser_url, &active_window.browser_url) {
-            (Some(l), Some(r)) => l != r,
-            (None, None) => false,
-            _ => true,
-        };
-
-        // 只有当两个标题不同时才算切换
-        let title_changed = match (&last_app_window_title, &active_window.window_title) {
-            (Some(last_title), active_title) => last_title != active_title,
-            (None, _) => true,
-        };
-
-        let mut app_changed = match &last_app_name {
-            Some(last) => last != &active_window.app_name || url_changed || title_changed,
-            None => true,
-        };
+        let candidate_url = active_window
+            .browser_url
+            .as_ref()
+            .or(recovered_browser_url.as_ref());
+        let url_changed = last_browser_url.as_ref() != candidate_url;
+        let app_changed = name_changed || title_changed || url_changed;
         let capture_min_interval_ms = browser_change_capture_min_interval_ms(
             &active_window.app_name,
             title_changed,
@@ -521,13 +505,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
         let frontmost_app_name = active_window.app_name.clone();
 
         if !should_take_screenshot {
-            // 如果是因为冷却时间未到而没有截图，但应用/标签页实际上已经变化了
-            // 那么我们不要更新 last_* 变量，这样下一个轮询周期 app_changed 仍然为 true
-            if !app_changed {
-                last_app_name = Some(active_window.app_name.clone());
-                last_app_window_title = Some(active_window.window_title.clone());
-                last_browser_url = active_window.browser_url.clone();
-            }
+            // 冷却期间保留上次已记录的活动，下一轮仍能检测到本次切换。
             continue;
         }
 
@@ -552,55 +530,45 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                     );
                 }
                 active_window.browser_url = Some(resolved_url);
-                url_changed = match (&last_browser_url, &active_window.browser_url) {
-                    (Some(l), Some(r)) => l != r,
-                    (None, None) => false,
-                    _ => true,
-                };
-                app_changed = match &last_app_name {
-                    Some(last) => last != &active_window.app_name || url_changed || title_changed,
-                    None => true,
-                };
             }
         }
 
-        // 保存切换前的应用名，用于时长归属修正
+        let (privacy_action, filtered_title) = {
+            let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if active_window.browser_url.is_none() && recovered_browser_url.is_some() {
+                active_window.browser_url =
+                    recover_browser_url_if_allowed(&state_guard.config.privacy, || {
+                        recovered_browser_url
+                    });
+            }
+            (
+                state_guard.privacy_filter.check_privacy_with_private(
+                    &active_window.app_name,
+                    &active_window.window_title,
+                    active_window.browser_url.as_deref(),
+                    active_window.is_private,
+                ),
+                state_guard
+                    .privacy_filter
+                    .filter_text(&active_window.window_title),
+            )
+        };
+
+        let app_changed =
+            name_changed || title_changed || last_browser_url != active_window.browser_url;
         let previous_app_name = if app_changed {
-            last_app_name.clone()
+            last_app_name.replace(active_window.app_name.clone())
         } else {
             None
         };
-
-        // 取决定截图后，才更新上一个应用的信息
-        last_app_name = Some(active_window.app_name.clone());
-        last_app_window_title = Some(active_window.window_title.clone());
-        last_browser_url = active_window.browser_url.clone();
-
-        // 更新截图时间
+        last_app_window_title = Some(std::mem::replace(
+            &mut active_window.window_title,
+            filtered_title,
+        ));
+        last_browser_url.clone_from(&active_window.browser_url);
         last_capture_time = accounting_sample.instant;
 
-        // 使用距离上次截图的实际经过时间作为本次记录的时长
-        // 而非固定的轮询间隔，避免截图间隔大于轮询间隔时丢失时长
-        let (privacy_action, duration_to_record) = {
-            let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            let action = state_guard.privacy_filter.check_privacy_with_private(
-                &active_window.app_name,
-                &active_window.window_title,
-                active_window.browser_url.as_deref(),
-                active_window.is_private,
-            );
-            // 窗口标题与 OCR 文本同等过滤后再向下游传递(入库/事件/分类)：
-            // 邮件主题、IM 会话名里常出现邮箱/手机号等敏感信息,此前只过滤 OCR 文本。
-            // 隐私判定(上方)与逐 tick 变化检测(last_* 变量)仍使用原始标题。
-            active_window.window_title = state_guard
-                .privacy_filter
-                .filter_text(&active_window.window_title);
-            // elapsed_secs 是距离上次截图的真实秒数，确保时长不丢失
-            let duration = elapsed_secs.max(1) as i64;
-            (action, duration)
-        };
-        // 锁已释放
-
+        let duration_to_record = elapsed_secs.max(1) as i64;
         let current_timestamp = accounting_sample.timestamp();
         let previous_activity_to_backfill = if app_changed {
             resolve_previous_activity_to_backfill(

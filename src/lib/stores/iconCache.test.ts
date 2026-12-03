@@ -130,22 +130,24 @@ async function withWindow<T>(
 }
 
 test('图标请求应统一字符串、camelCase、snake_case 与浏览器别名', async () => {
-  const { getIconCacheKey } = await importFresh('normalize');
-
-  assert.equal(getIconCacheKey('Safari'), 'Safari');
-  assert.equal(
-    getIconCacheKey({ appName: 'Safari', executablePath: '/Applications/Safari.app' }),
-    'Safari::/Applications/Safari.app',
-  );
-  assert.equal(
-    getIconCacheKey({ app_name: 'Safari', executable_path: '/Applications/Safari.app' }),
-    'Safari::/Applications/Safari.app',
-  );
-  assert.equal(
-    getIconCacheKey({ browser_name: 'Safari', executable_path: '/Applications/Safari.app' }),
-    'Safari::/Applications/Safari.app',
-  );
-  assert.equal(getIconCacheKey(null), '');
+  const { appIconStore, preloadAppIcons } = await importFresh('normalize');
+  const executablePath = '/Applications/Safari.app';
+  const requests: Parameters<AppIconInvoke>[1][] = [];
+  preloadAppIcons([
+    'Safari',
+    { appName: 'Safari', executablePath },
+    { app_name: 'Safari', executable_path: executablePath },
+    { browser_name: 'Safari', executable_path: executablePath },
+    null,
+  ], async (_command, request) => {
+    requests.push(request);
+    return VALID_ICON;
+  });
+  await waitFor(() => Object.keys(get(appIconStore)).length === 2, '等待两种图标缓存键');
+  assert.deepEqual(requests, [
+    { appName: 'Safari', executablePath: null },
+    { appName: 'Safari', executablePath },
+  ]);
 });
 
 test('持久化恢复应过滤损坏项、短图标与重复 key', async () => {
@@ -165,6 +167,23 @@ test('持久化恢复应过滤损坏项、短图标与重复 key', async () => {
   }), async () => {
     const { appIconStore } = await importFresh('restore');
     assert.deepEqual(get(appIconStore), { Safari: VALID_ICON });
+  });
+});
+
+test('升级应忽略旧版持久化图标并重新向原生接口请求', async () => {
+  const storage = createStorage();
+  const app = { appName: 'Firefox', executablePath: '/opt/firefox/firefox' };
+  storage.setItem('work-review-app-icon-cache-v4', JSON.stringify({
+    items: [{ key: `${app.appName}::${app.executablePath}`, value: VALID_ICON }],
+  }));
+
+  await withWindow(storage, async () => {
+    const { appIconStore, getCachedAppIcon, loadAppIcon } = await importFresh('upgrade');
+    assert.equal(getCachedAppIcon(get(appIconStore), app), undefined);
+    assert.equal(storage.getItem('work-review-app-icon-cache-v4'), null);
+    const newIcon = 'b'.repeat(104);
+    loadAppIcon(app, async () => newIcon);
+    await waitFor(() => getCachedAppIcon(get(appIconStore), app) === newIcon, '应重新提取图标');
   });
 });
 
@@ -353,7 +372,6 @@ test('高分辨率图标持久化应受总字符预算限制', async () => {
   let latestPersistedKey = '';
   let latestPersistedValue = '';
   let persistedCount = 0;
-  const allPersisted = deferred<void>();
 
   await withWindow(createStorage({
     getItem: () => null,
@@ -361,27 +379,23 @@ test('高分辨率图标持久化应受总字符预算限制', async () => {
       latestPersistedKey = key;
       latestPersistedValue = value;
       persistedCount += 1;
-      if (persistedCount === 3) allPersisted.resolve();
     },
   }), async () => {
-    const { loadAppIcon } = await importFresh('budget');
+    const { appIconStore, loadAppIcon } = await importFresh('budget');
     const largeIcon = 'a'.repeat(700_000);
     const invoke = async () => largeIcon;
 
     loadAppIcon('First App', invoke);
     loadAppIcon('Second App', invoke);
     loadAppIcon('Third App', invoke);
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      allPersisted.promise,
-      new Promise((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error('等待图标持久化超时')), 1_000);
-      }),
-    ]);
-    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    await waitFor(
+      () => get(appIconStore)['Third App'] === largeIcon && latestPersistedValue.length > 0,
+      '等待图标批量持久化超时',
+    );
 
     assert.ok(latestPersistedValue.length > 0, '应写入至少一个有效图标');
-    assert.equal(latestPersistedKey, 'work-review-app-icon-cache-v4');
+    assert.ok(persistedCount >= 1 && persistedCount < 3, `同一批图标应合并持久化，实际写入 ${persistedCount} 次`);
+    assert.equal(latestPersistedKey, 'work-review-app-icon-cache-v5');
     assert.ok(
       latestPersistedValue.length <= 1_500_000,
       `持久化内容不得超过字符预算，实际为 ${latestPersistedValue.length}`,
@@ -397,17 +411,15 @@ test('高分辨率图标持久化应受总字符预算限制', async () => {
 test('持久化缓存应只保留最近使用的三十六项', async () => {
   let latestPersistedValue = '';
   let persistedCount = 0;
-  const allPersisted = deferred<void>();
 
   await withWindow(createStorage({
     getItem: () => null,
     setItem: (_key: string, value: string) => {
       latestPersistedValue = value;
       persistedCount += 1;
-      if (persistedCount === 37) allPersisted.resolve();
     },
   }), async () => {
-    const { loadAppIcon } = await importFresh('persistent-limit');
+    const { appIconStore, loadAppIcon } = await importFresh('persistent-limit');
     const invoke: AppIconInvoke = async (_command, { appName }) => (
       `${VALID_ICON}${appName}`
     );
@@ -416,18 +428,12 @@ test('持久化缓存应只保留最近使用的三十六项', async () => {
       loadAppIcon(`app-${index}`, invoke);
     }
 
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      allPersisted.promise,
-      new Promise((_, reject) => {
-        timeoutId = setTimeout(
-          () => reject(new Error('等待三十七个图标持久化超时')),
-          1_000,
-        );
-      }),
-    ]);
-    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    await waitFor(
+      () => get(appIconStore)['app-36'] === `${VALID_ICON}app-36` && latestPersistedValue.length > 0,
+      '等待三十七个图标批量持久化超时',
+    );
 
+    assert.ok(persistedCount >= 1 && persistedCount < 37, `应按批次合并写入 localStorage，实际写入 ${persistedCount} 次`);
     const persistedKeys = parsePersistedKeys(latestPersistedValue);
     assert.equal(persistedKeys.length, 36);
     assert.deepEqual(
@@ -435,4 +441,52 @@ test('持久化缓存应只保留最近使用的三十六项', async () => {
       Array.from({ length: 36 }, (_, index) => `app-${index + 1}`),
     );
   });
+});
+
+test('精确路径未命中或失败时应能回退复用同应用名已缓存图标', async () => {
+  const { getCachedAppIcon } = await importFresh('fallback-lookup');
+  const v2Icon = `${VALID_ICON}v2`;
+  const state = {
+    'Discord::C:\\Users\\me\\AppData\\Local\\Discord\\app-1.0.2\\Discord.exe': v2Icon,
+    'Discord::C:\\Users\\me\\AppData\\Local\\Discord\\app-1.0.1\\Discord.exe': null,
+    'VS Code': `${VALID_ICON}code`,
+  };
+
+  assert.equal(
+    getCachedAppIcon(state, {
+      appName: 'Discord',
+      executablePath: 'C:\\Users\\me\\AppData\\Local\\Discord\\app-1.0.1\\Discord.exe',
+    }),
+    v2Icon,
+  );
+  assert.equal(
+    getCachedAppIcon(state, { appName: 'Discord', executablePath: null }),
+    v2Icon,
+  );
+  assert.equal(
+    getCachedAppIcon(state, {
+      appName: 'VS Code',
+      executablePath: 'D:\\Custom\\Code.exe',
+    }),
+    `${VALID_ICON}code`,
+  );
+  assert.equal(getCachedAppIcon(state, { appName: 'Unknown' }), undefined);
+});
+
+test('精确路径、纯应用名及历史路径的失败图片不应挡住新图标', async () => {
+  const { getCachedAppIcon } = await importFresh('failed-image');
+  const app = { appName: 'Code::Blocks', executablePath: '/old/codeblocks' };
+  const broken = 'a'.repeat(104);
+  const recovered = 'b'.repeat(104);
+  const state = {
+    'Code::Blocks::/old/codeblocks': broken,
+    'Code::Blocks': broken,
+    'Code::Blocks::/older/codeblocks': broken,
+  };
+  const failed = new Set([broken]);
+  assert.equal(getCachedAppIcon(state, app, failed), undefined);
+  assert.equal(getCachedAppIcon({
+    ...state,
+    'Code::Blocks::/new/codeblocks': recovered,
+  }, app, failed), recovered);
 });

@@ -534,12 +534,21 @@ fn export_activities_to_dir(
             let mut after_id: i64 = 0;
 
             loop {
-                let page = database.get_activities_in_date_range_after_id(
-                    req.from_str,
-                    req.to_str,
-                    after_id,
-                    effective_page_size,
-                )?;
+                let page = if req.include_ocr {
+                    database.get_activities_in_date_range_after_id(
+                        req.from_str,
+                        req.to_str,
+                        after_id,
+                        effective_page_size,
+                    )?
+                } else {
+                    database.get_activities_in_date_range_after_id_without_ocr(
+                        req.from_str,
+                        req.to_str,
+                        after_id,
+                        effective_page_size,
+                    )?
+                };
                 if page.is_empty() {
                     break;
                 }

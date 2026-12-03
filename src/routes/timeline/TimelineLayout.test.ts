@@ -19,15 +19,13 @@ test('时间线应通过显式函数判断重点卡片并读取缩略图', async
   assert.match(source, /featuredActivityIds = new Set/);
   assert.match(source, /function getTimelineThumbnail/);
   assert.match(source, /getPreferredTimelineAppName/);
-  assert.match(source, /shouldPreferTimelineFallbackIcon/);
 });
 
 test('时间线应用图标应使用统一安全区并在原生图片失败时回退', async () => {
   const source = await readFile(new URL('./Timeline.svelte', import.meta.url), 'utf8');
 
-  assert.match(source, /let failedTimelineIconKeys = new Set<string>\(\)/);
-  assert.match(source, /function handleTimelineIconError\(activity\)/);
-  assert.match(source, /on:error=\{\(\) => handleTimelineIconError\(activity\)\}/);
+  assert.match(source, /let failedTimelineIcons = new Set<string>\(\)/);
+  assert.match(source, /on:error=\{\(event\) => handleTimelineIconError\(event\.currentTarget\)\}/);
   assert.match(source, /timeline-app-icon-has-image/);
   assert.match(
     source,
@@ -47,18 +45,13 @@ test('时间线应用图标应使用统一安全区并在原生图片失败时�
 test('时间线仅应在存在有效图片源时使用图片态底板，加载失败后回退普通底板', async () => {
   const source = await readFile(new URL('./Timeline.svelte', import.meta.url), 'utf8');
   const markup = source.slice(source.indexOf('<!-- 时间线列表 -->'), source.indexOf('<style>'));
-  const iconResolver = source.slice(
-    source.indexOf('function getTimelineIconSrc(activity)'),
-    source.indexOf('function handleTimelineIconError(activity)'),
-  );
-
   assert.equal(
-    (markup.match(/class:timeline-app-icon-has-image=\{Boolean\(getTimelineIconSrc\(activity\)\)\}/g) || []).length,
+    (markup.match(/class:timeline-app-icon-has-image=\{Boolean\(timelineIconSrc\)\}/g) || []).length,
     2,
     '重点卡片与紧凑卡片都应按图片源条件添加图片态 class',
   );
   assert.equal(
-    (markup.match(/class:timeline-app-icon-has-image=\{Boolean\(getTimelineIconSrc\(selectedActivity\)\)\}/g) || []).length,
+    (markup.match(/class:timeline-app-icon-has-image=\{Boolean\(detailIconSrc\)\}/g) || []).length,
     1,
     '详情图标应按图片源条件添加图片态 class',
   );
@@ -67,26 +60,6 @@ test('时间线仅应在存在有效图片源时使用图片态底板，加载�
     /class="[^"]*timeline-app-icon-has-image[^"]*"/,
     '图片态 class 不得静态常驻',
   );
-  assert.match(
-    iconResolver,
-    /if \(failedTimelineIconKeys\.has\(iconKey\)\) \{\s*return null;\s*\}/,
-    '图片加载失败后应返回空源并恢复普通图标底板',
-  );
-});
-
-test('时间线取得有效原生图标后应优先于字母兜底', async () => {
-  const source = await readFile(new URL('./Timeline.svelte', import.meta.url), 'utf8');
-  const iconResolver = source.slice(
-    source.indexOf('function getTimelineIconSrc(activity)'),
-    source.indexOf('function handleTimelineIconError(activity)'),
-  );
-
-  const nativeIconBranch = iconResolver.indexOf('hasUsableTimelineNativeIcon(base64)');
-  const fallbackBranch = iconResolver.indexOf('shouldPreferTimelineFallbackIcon(activity)');
-
-  assert.notEqual(nativeIconBranch, -1);
-  assert.notEqual(fallbackBranch, -1);
-  assert.ok(nativeIconBranch < fallbackBranch, '有效原生图标必须先于字母兜底返回');
 });
 
 test('时间线结构容器与普通控件应使用统一圆角令牌', async () => {

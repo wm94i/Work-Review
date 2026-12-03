@@ -11,9 +11,8 @@
   import { resolveExternalHref } from '$lib/actions/externalLinks.ts';
   import {
     appIconStore,
-    getIconCacheKey,
+    getCachedAppIcon,
     preloadAppIcons,
-    type AppIconCacheState,
     type AppIconInvoke,
   } from '../../lib/stores/iconCache.ts';
   import {
@@ -35,10 +34,9 @@
   import { isValidLocalDateString } from '$lib/utils/dateValidation.ts';
   import {
     getPreferredTimelineAppName,
-    shouldPreferTimelineFallbackIcon,
     stripNotRespondingSuffix,
   } from '$lib/utils/appDisplay.ts';
-  import { resolveAppIconSrc } from '../../lib/utils/appVisuals.ts';
+  import { APP_ICON_PNG_PREFIX, getFallbackAppIcon } from '../../lib/utils/appVisuals.ts';
   import { formatBrowserUrlForDisplay } from '../../lib/utils/browserUrl.ts';
   import {
     isTimelineActivity,
@@ -146,8 +144,7 @@
   let clockInterval: ReturnType<typeof setInterval> | null = null;
   let handleVisibilityChange: (() => void) | null = null;
   let handleTimelineFocus: EventListener | null = null;
-  let appIcons: AppIconCacheState = {};
-  let failedTimelineIconKeys = new Set<string>();
+  let failedTimelineIcons = new Set<string>();
 
   // LRU 缓存：防止长时间运行内存无限增长
   // 缩略图 ~80KB/条，60 条 ≈ 5MB；高清图 ~300KB/条，20 条 ≈ 6MB
@@ -184,8 +181,6 @@
     fullImageCache = {};
     fullImageKeys = [];
   }
-
-  const unsubIcons = appIconStore.subscribe(v => appIcons = v);
 
   function readTimelineQuery(): URLSearchParams {
     if (typeof window === 'undefined') {
@@ -718,50 +713,25 @@
     });
   }
 
-  function hasUsableTimelineNativeIcon(base64: string | null | undefined): base64 is string {
-    return typeof base64 === 'string' && base64.length > 100;
-  }
-
-  // 响应式声明：模板里只写 getTimelineIconSrc(activity)，Svelte 4 不会追踪函数体内读取的
-  // appIcons / failedTimelineIconKeys。改为 $: 声明后，这两个状态变化会重建函数并触发模板重算，
-  // 异步加载完成的图标与加载失败后的回退才能显示出来。
+  // Svelte 4 的模板需要在缓存更新或图片失败时重新计算图片源。
   let getTimelineIconSrc: (activity: TimelineActivity) => string | null;
   $: getTimelineIconSrc = function getTimelineIconSrc(activity) {
-      const preferredAppName = getPreferredTimelineAppName(activity);
-      const iconKey = getIconCacheKey({
-        appName: activity.app_name,
-        executablePath: activity.executable_path,
-      });
-      const base64 = appIcons[iconKey];
+    const base64 = getCachedAppIcon($appIconStore, activity, failedTimelineIcons);
+    if (base64) return `${APP_ICON_PNG_PREFIX}${base64}`;
+    const fallback = getFallbackAppIcon(getPreferredTimelineAppName(activity));
+    return fallback && !failedTimelineIcons.has(fallback) ? fallback : null;
+  };
 
-      if (failedTimelineIconKeys.has(iconKey)) {
-        return null;
-      }
-
-      if (hasUsableTimelineNativeIcon(base64)) {
-        return resolveAppIconSrc(preferredAppName, base64);
-      }
-
-      if (shouldPreferTimelineFallbackIcon(activity)) {
-        return resolveAppIconSrc(preferredAppName, null);
-      }
-
-      return resolveAppIconSrc(
-        preferredAppName,
-        base64
-      );
-    };
-
-  const handleTimelineIconError: (activity: TimelineActivity | null) => void =
-    function handleTimelineIconError(activity) {
-      if (!activity) return;
-      const iconKey = getIconCacheKey({
-        appName: activity.app_name,
-        executablePath: activity.executable_path,
-      });
-      if (failedTimelineIconKeys.has(iconKey)) return;
-      failedTimelineIconKeys = new Set([...failedTimelineIconKeys, iconKey]);
-    };
+  function handleTimelineIconError(image: Element): void {
+    const src = image.getAttribute('src');
+    if (!src) return;
+    const failed = src.startsWith(APP_ICON_PNG_PREFIX)
+      ? src.slice(APP_ICON_PNG_PREFIX.length)
+      : src;
+    if (!failedTimelineIcons.has(failed)) {
+      failedTimelineIcons = new Set([...failedTimelineIcons, failed]);
+    }
+  }
 
   function getTimelineTitle(activity: TimelineActivity): string {
     return formatWindowTitle(
@@ -836,11 +806,17 @@
     if (!screenshotPath) {
       return null;
     }
+    if (componentDestroyed) {
+      return null;
+    }
     if (thumbnailCache[screenshotPath]) {
       return thumbnailCache[screenshotPath];
     }
     try {
       const base64 = await invoke<string>('get_screenshot_thumbnail', { path: screenshotPath });
+      if (componentDestroyed) {
+        return null;
+      }
       const dataUrl = `data:image/jpeg;base64,${base64}`;
       lruSet(thumbnailCache, thumbnailKeys, THUMBNAIL_CACHE_LIMIT, screenshotPath, dataUrl);
       thumbnailCache = { ...thumbnailCache };
@@ -856,17 +832,23 @@
     if (!screenshotPath) {
       return null;
     }
+    if (componentDestroyed) {
+      return null;
+    }
     if (fullImageCache[screenshotPath]) {
       return fullImageCache[screenshotPath];
     }
     try {
       const base64 = await invoke<string>('get_screenshot_full', { path: screenshotPath });
+      if (componentDestroyed) {
+        return null;
+      }
       const dataUrl = `data:image/jpeg;base64,${base64}`;
       lruSet(fullImageCache, fullImageKeys, FULLIMAGE_CACHE_LIMIT, screenshotPath, dataUrl);
       return dataUrl;
     } catch (e) {
       console.warn('加载高清图失败:', e);
-      return await loadThumbnail(screenshotPath);
+      return componentDestroyed ? null : await loadThumbnail(screenshotPath);
     }
   }
 
@@ -995,22 +977,10 @@
       // 保存到缓存（直接使用后端返回结果）
       cache.setTimeline(requestDate, activities, summariesData);
       
-      // 预加载缩略图
+      // 预加载缩略图（高清图改为打开详情弹窗时按需懒加载，避免空闲列表预占多张全尺寸 base64 内存）
       activities.slice(6).forEach(a => loadThumbnail(a.screenshot_path));
       
-      // 后台预加载前 6 张高清图（避免点击时等待）
-      activities.slice(0, 6).forEach(a => loadFullImage(a.screenshot_path));
-      
-      // 预加载应用图标（获取唯一应用名并批量加载）
-      const uniqueIconEntries = Array.from(
-        new Map(
-          activities.map((activity) => [
-            getIconCacheKey({ appName: activity.app_name, executablePath: activity.executable_path }),
-            { appName: activity.app_name, executablePath: activity.executable_path },
-          ])
-        ).values()
-      );
-      preloadAppIcons(uniqueIconEntries, invokeAppIcon);
+      preloadAppIcons(activities, invokeAppIcon);
     } catch (e) {
       if (requestId !== loadTimelineRequestId || requestDate !== selectedDate) return;
       error = formatUserError(e, t('common.loadFailedRetry'));
@@ -1050,15 +1020,7 @@
         offset = requestOffset + moreActivities.length;
         // 预加载新图片
         moreActivities.forEach(a => loadThumbnail(a.screenshot_path));
-        const iconEntries = Array.from(
-          new Map(
-            moreActivities.map((activity) => [
-              getIconCacheKey({ appName: activity.app_name, executablePath: activity.executable_path }),
-              { appName: activity.app_name, executablePath: activity.executable_path },
-            ])
-          ).values()
-        );
-        preloadAppIcons(iconEntries, invokeAppIcon);
+        preloadAppIcons(newItems, invokeAppIcon);
       }
       
       if (moreActivities.length < PAGE_SIZE) {
@@ -1543,11 +1505,20 @@
 
     if (!document.hidden) {
       clockInterval = setInterval(() => {
-        currentTime = new Date();
+        // 界面只展示到分钟：仅分钟变化时才更新状态，避免每秒触发整页响应式重算
+        const now = new Date();
+        if (
+          now.getMinutes() !== currentTime.getMinutes()
+          || now.getHours() !== currentTime.getHours()
+          || now.getDate() !== currentTime.getDate()
+        ) {
+          currentTime = now;
+        }
       }, 1000);
     }
 
     handleVisibilityChange = () => {
+      if (componentDestroyed) return;
       if (document.hidden) {
         if (clockInterval) clearInterval(clockInterval);
         clockInterval = null;
@@ -1556,7 +1527,14 @@
         // 防御性清理：visible 路径前若残留 interval 也先清掉，避免双倍触发
         if (clockInterval) clearInterval(clockInterval);
         clockInterval = setInterval(() => {
-          currentTime = new Date();
+          const now = new Date();
+          if (
+            now.getMinutes() !== currentTime.getMinutes()
+            || now.getHours() !== currentTime.getHours()
+            || now.getDate() !== currentTime.getDate()
+          ) {
+            currentTime = now;
+          }
         }, 1000);
         if (isToday) {
           loadTimeline();
@@ -1603,7 +1581,7 @@
     if (handleTimelineFocus) window.removeEventListener('timeline-focus-date', handleTimelineFocus);
     clearCopiedDetailUrl();
     clearPendingChip();
-    unsubIcons();
+    clearImageCaches();
   });
 </script>
 
@@ -1727,6 +1705,7 @@
           {@const info = getCategoryMeta(activity.category)}
           {@const featured = activity.id !== null && featuredActivityIds.has(activity.id)}
           {@const timelineTitle = getTimelineTitle(activity)}
+          {@const timelineIconSrc = getTimelineIconSrc(activity)}
           <button
             class={`timeline-entry ${featured ? 'timeline-entry-featured' : 'timeline-entry-compact'}`}
             on:click={(event) => viewActivity(activity, event.currentTarget)}
@@ -1757,12 +1736,12 @@
                   <div class="timeline-entry-meta timeline-entry-meta-featured">
                     <div class="timeline-entry-app">
                       <div class="timeline-app-icon"
-                           class:timeline-app-icon-has-image={Boolean(getTimelineIconSrc(activity))}
+                           class:timeline-app-icon-has-image={Boolean(timelineIconSrc)}
                            style={iconStyle(info)}>
-                        {#if getTimelineIconSrc(activity)}
-                          <img src={getTimelineIconSrc(activity)}
+                        {#if timelineIconSrc}
+                          <img src={timelineIconSrc}
                                alt={activity.app_name}
-                               on:error={() => handleTimelineIconError(activity)}
+                               on:error={(event) => handleTimelineIconError(event.currentTarget)}
                                class="timeline-app-icon-image app-icon object-cover" />
                         {:else}
                           <span>{info.icon}</span>
@@ -1790,12 +1769,12 @@
               <div class="timeline-entry-card timeline-entry-card-compact timeline-entry-card-compact-grid">
                 <div class="timeline-entry-app timeline-entry-app-compact">
                   <div class="timeline-app-icon"
-                       class:timeline-app-icon-has-image={Boolean(getTimelineIconSrc(activity))}
+                       class:timeline-app-icon-has-image={Boolean(timelineIconSrc)}
                        style={iconStyle(info)}>
-                    {#if getTimelineIconSrc(activity)}
-                      <img src={getTimelineIconSrc(activity)}
+                    {#if timelineIconSrc}
+                      <img src={timelineIconSrc}
                            alt={activity.app_name}
-                           on:error={() => handleTimelineIconError(activity)}
+                           on:error={(event) => handleTimelineIconError(event.currentTarget)}
                            class="timeline-app-icon-image app-icon object-cover" />
                     {:else}
                       <span>{info.icon}</span>
@@ -1877,6 +1856,7 @@
   {@const picker = splitCategoriesForPicker($categoryStore, selectedActivity.category)}
   {@const allCategories = picker.current ? [picker.current, ...picker.others] : picker.others}
   {@const currentCategoryKey = selectedActivity.category || 'other'}
+  {@const detailIconSrc = getTimelineIconSrc(selectedActivity)}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
@@ -1897,12 +1877,12 @@
       <header class="timeline-detail-header">
         <div class="timeline-detail-identity">
           <div class="timeline-app-icon timeline-app-icon-lg timeline-detail-app-badge"
-               class:timeline-app-icon-has-image={Boolean(getTimelineIconSrc(selectedActivity))}
+               class:timeline-app-icon-has-image={Boolean(detailIconSrc)}
                style={iconStyle(info)}>
-            {#if getTimelineIconSrc(selectedActivity)}
-              <img src={getTimelineIconSrc(selectedActivity)}
+            {#if detailIconSrc}
+              <img src={detailIconSrc}
                    alt={selectedActivity.app_name}
-                   on:error={() => handleTimelineIconError(selectedActivity)}
+                   on:error={(event) => handleTimelineIconError(event.currentTarget)}
                    class="timeline-app-icon-image timeline-app-icon-image-lg app-icon object-cover" />
             {:else}
               {info.icon}
