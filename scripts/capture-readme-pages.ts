@@ -4,11 +4,19 @@ import {
   type BrowserContextOptions,
   type Page,
 } from 'playwright';
-import { access, mkdir, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseTimelineActivities } from '../src/routes/timeline/timelineData.ts';
+
+const PACKAGE_VERSION: string = (() => {
+  const raw = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+    version?: unknown;
+  };
+  return typeof raw.version === 'string' && raw.version.trim() ? raw.version.trim() : '1.0.0';
+})();
 
 export const CAPTURE_TIMEZONE = 'Asia/Shanghai';
 const CAPTURE_DATE = '2026-07-28';
@@ -389,7 +397,9 @@ const config = {
   avatar_preset: 'original-standard',
   avatar_persona: 'assistant',
   avatar_click_through: false,
+  avatar_body_hidden: false,
   avatar_proactive_ai_enabled: false,
+  report_editor_font: '',
   idle_threshold_minutes: 5,
   goal_notifications: true,
   memory_enabled: true,
@@ -460,6 +470,8 @@ const config = {
   feishu_app_secret: null,
   wecom_bot_enabled: false,
   dingtalk_bot_enabled: false,
+  bot_natural_language_enabled: false,
+  projects: [],
 };
 
 const reportContent = {
@@ -480,13 +492,29 @@ function buildReport(locale: CaptureLocale) {
   };
 }
 
+const focusMetrics = {
+  focusScore: 84,
+  totalDuration: currentStats.total_duration,
+  longestFocusSeconds: 5_100,
+  averageFocusSeconds: 2_340,
+  deepFocusSessions: 4,
+  contextSwitches: 18,
+  switchesPerHour: 3.2,
+  topInterrupters: [
+    { appName: 'Slack', count: 6, totalDuration: 1_800 },
+    { appName: 'Mail', count: 3, totalDuration: 900 },
+  ],
+};
+
 function mockPayload(locale: CaptureLocale) {
   return {
     locale,
+    appVersion: PACKAGE_VERSION,
     captureDate: CAPTURE_DATE,
     config,
     currentStats,
     previousStats,
+    focusMetrics,
     categories,
     hourlyAppBreakdown,
     rangeDailyTotals,
@@ -504,6 +532,8 @@ export async function installTauriMock(
   locale: CaptureLocale,
   theme: 'light' | 'dark' = 'light',
 ): Promise<void> {
+  // tsx (esbuild keepNames) 会在序列化进浏览器的 addInitScript 回调内注入 __name 辅助调用。
+  await context.addInitScript('if (typeof globalThis.__name === "undefined") { globalThis.__name = function (fn) { return fn; }; }');
   await context.addInitScript<CaptureMockPayload>((mock) => {
     window.localStorage.setItem('work-review.locale', mock.locale);
     window.localStorage.setItem('theme', mock.config.theme);
@@ -540,6 +570,8 @@ export async function installTauriMock(
             return null;
           case 'plugin:window|is_visible':
             return true;
+          case 'plugin:window|is_maximized':
+            return false;
           case 'get_platform':
           case 'get_runtime_platform':
             return 'macos';
@@ -567,6 +599,65 @@ export async function installTauriMock(
               : structuredClone(mock.currentStats);
           case 'get_overview_domains':
             return { domains: structuredClone(mock.domains), total_count: mock.domains.length };
+          case 'get_overview_domain_detail': {
+            const matched = mock.domains.find((item) => item.domain === args.domain);
+            if (!matched) return null;
+            return {
+              ...structuredClone(matched),
+              browser_sources: [
+                {
+                  browser_name: 'Google Chrome',
+                  duration: matched.duration,
+                  percentage: 100,
+                  urls: structuredClone(matched.urls),
+                },
+              ],
+            };
+          }
+          case 'get_focus_metrics':
+            return structuredClone(mock.focusMetrics);
+          case 'get_projects':
+          case 'list_projects':
+          case 'list_personal_skills':
+          case 'list_agent_runs':
+          case 'list_agent_routines':
+          case 'list_mcp_client_servers':
+          case 'list_user_memories':
+          case 'get_git_commits_for_date':
+            return [];
+          case 'resolve_activity_project':
+          case 'get_saved_period_review':
+          case 'consume_pending_tray_route':
+            return null;
+          case 'semantic_memory_status':
+            return {
+              status: 'idle',
+              rebuildRequired: false,
+              indexedActivities: 0,
+              totalActivities: 0,
+              pendingReindexDates: 0,
+              lastError: null,
+            };
+          case 'get_bot_sender_binding_status':
+            return {
+              allowedCount: 0,
+              allowedSenders: [],
+              bindCode: null,
+              bindCodeExpiresAt: null,
+              bindCodeExpired: false,
+            };
+          case 'get_macos_permission_guide_state':
+            return {
+              platform: 'macos',
+              currentVersion: mock.appVersion,
+              justUpdatedFrom: null,
+              shouldPrompt: false,
+              avatarEnabled: true,
+              isAdhocSigned: false,
+              screenCapture: true,
+              accessibility: true,
+              inputMonitoring: true,
+            };
           case 'get_timeline':
             return args.date === mock.captureDate ? structuredClone(mock.timelineActivities) : [];
           case 'get_activity':
@@ -620,9 +711,14 @@ export async function installTauriMock(
           case 'get_wecom_bot_status':
             return { running: false, starting: false, lastError: null, longConnectionConfigured: false, callbackConfigured: false };
           case 'get_update_settings':
-            return { autoCheck: true, lastCheck: null };
+            return {
+              autoCheck: true,
+              includePrerelease: false,
+              lastCheckTime: 0,
+              checkIntervalHours: 24,
+            };
           case 'plugin:app|version':
-            return '1.0.56';
+            return mock.appVersion;
           case 'check_permissions':
             return {
               screen_capture: true,
@@ -657,6 +753,29 @@ async function waitForStablePage(page: Page, selector: string): Promise<void> {
   await page.waitForTimeout(250);
 }
 
+async function writeFileAtomically(outputPath: string, data: Buffer): Promise<void> {
+  const tempPath = `${outputPath}.tmp-${process.pid}-${Date.now()}`;
+  const retryableCodes = new Set(['EBUSY', 'EPERM', 'EACCES', 'UNKNOWN']);
+  try {
+    await writeFile(tempPath, data);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await rename(tempPath, outputPath);
+        return;
+      } catch (error) {
+        const code = error instanceof Error ? getErrorCode(error) : undefined;
+        if (!code || !retryableCodes.has(code) || attempt === 4) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 120 * (attempt + 1)));
+      }
+    }
+  } catch (error) {
+    await unlink(tempPath).catch(() => {});
+    throw error;
+  }
+}
+
 async function saveScreenshot(page: Page, outputPath: string): Promise<void> {
   // 固定鼠标和焦点，避免 hover/focus 与颜色过渡造成二进制级截图差异。
   await page.mouse.move(0, 0);
@@ -665,8 +784,7 @@ async function saveScreenshot(page: Page, outputPath: string): Promise<void> {
       document.activeElement.blur();
     }
   });
-  await page.screenshot({
-    path: outputPath,
+  const screenshot = await page.screenshot({
     fullPage: false,
     animations: 'disabled',
     caret: 'hide',
@@ -683,6 +801,7 @@ async function saveScreenshot(page: Page, outputPath: string): Promise<void> {
       }
     `,
   });
+  await writeFileAtomically(outputPath, screenshot);
 }
 
 async function capturePage(
@@ -696,18 +815,23 @@ async function capturePage(
   await saveScreenshot(page, outputPath);
 }
 
+type SettingsSectionId = 'general' | 'appearance' | 'ai' | 'avatar' | 'projects' | 'privacy' | 'storage' | 'node';
+
 async function captureSettingsTab(
   page: Page,
-  tabIndex: number,
+  sectionId: SettingsSectionId,
   outputPath: string
 ): Promise<void> {
-  const tab = page.locator('.settings-tab-rail-item').nth(tabIndex);
+  const tab = page.locator(`[data-settings-nav="${sectionId}"]`);
   await tab.click();
   await page.waitForFunction(
-    (index) => document.querySelectorAll('.settings-tab-rail-item')[index]?.getAttribute('aria-current') === 'page',
-    tabIndex,
+    (id) => document.querySelector(`[data-settings-nav="${id}"]`)?.getAttribute('aria-current') === 'page',
+    sectionId,
   );
-  await waitForStablePage(page, '.settings-stage-shell .settings-card');
+  await page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  );
+  await waitForStablePage(page, `[data-settings-section="${sectionId}"] .settings-card`);
   await saveScreenshot(page, outputPath);
 }
 
@@ -716,17 +840,9 @@ function getErrorCode(error: Error): string | undefined {
 }
 
 async function checkCaptureDependencies(): Promise<void> {
-  for (const command of ['ffmpeg', 'ffprobe']) {
-    const result = spawnSync(command, ['-version'], { encoding: 'utf8' });
-    if ((result.error && getErrorCode(result.error) === 'ENOENT') || result.status !== 0) {
-      throw new Error(`未找到可用的 ${command}。请先安装 ffmpeg 工具链，并确认 \`${command} -version\` 可正常执行。`);
-    }
-  }
-
-  try {
-    await access(chromium.executablePath());
-  } catch {
-    throw new Error('未找到 Playwright Chromium。请先执行 `npx playwright install chromium`。');
+  const result = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
+  if ((result.error && getErrorCode(result.error) === 'ENOENT') || result.status !== 0) {
+    throw new Error('未找到可用的 ffmpeg。请先安装 ffmpeg 工具链，并确认 `ffmpeg -version` 可正常执行。');
   }
 }
 
@@ -765,6 +881,12 @@ async function main(): Promise<void> {
       '--font-render-hinting=none',
       '--force-color-profile=srgb',
     ],
+  }).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    const hint = /executable doesn't exist|not found|ENOENT/i.test(detail)
+      ? '未找到可用的 Playwright Chromium，请先执行 `npx playwright install chromium`。'
+      : '启动 Playwright Chromium 失败。';
+    throw new Error(`${hint}原始错误：${detail}`);
   });
   try {
     for (const item of LOCALES) {
@@ -839,16 +961,16 @@ async function main(): Promise<void> {
 
       console.log(`[${item.locale}] 截取设置页`);
       await capturePage(page, '/#/settings', '.settings-stage-shell .settings-card', outputPath('设置-通用'));
-      const settingsTabs: readonly (readonly [number, string])[] = [
-        [1, '设置-外观'],
-        [2, '设置-AI模型'],
-        [3, '设置-桌面化身'],
-        [4, '设置-隐私'],
-        [5, '设置-存储'],
-        [6, '接入管理'],
+      const settingsTabs: readonly (readonly [SettingsSectionId, string])[] = [
+        ['appearance', '设置-外观'],
+        ['ai', '设置-AI模型'],
+        ['avatar', '设置-桌面化身'],
+        ['privacy', '设置-隐私'],
+        ['storage', '设置-存储'],
+        ['node', '接入管理'],
       ];
-      for (const [tabIndex, label] of settingsTabs) {
-        await captureSettingsTab(page, tabIndex, outputPath(label));
+      for (const [sectionId, label] of settingsTabs) {
+        await captureSettingsTab(page, sectionId, outputPath(label));
       }
 
       console.log(`[${item.locale}] 截取关于`);

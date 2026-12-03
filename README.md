@@ -58,6 +58,7 @@ The focus is not "monitoring". It is helping you **recall, organize, and review*
 - **Assistant extensions** — Inspect runs and approvals, maintain personal skills, schedule read-only routines, and approve each external MCP tool call
 - **Privacy-first and locally controllable** — Data is stored in local SQLite by default; AI is optional, and model calls use your own API key without third-party relay
 - **Desktop Avatar Beta** — Shows work status through a desktop avatar and is gradually expanding toward proactive reminders and context assistance
+- **Three visual styles & light/dark themes** — Switch instantly between Quiet Pro (A), Soft Layers (B), and Compact Data (C) with distinct palettes, elevation, shadows, radii, and density in both light and dark modes
 - **Multilingual UI** — Available in Simplified Chinese, English, Traditional Chinese, and Arabic (with RTL layout)
 
 ---
@@ -156,8 +157,8 @@ Work Review is designed for personal use from the ground up. It is not intended 
 You can control the recording scope as needed:
 
 - Per-app settings: Normal / Anonymize / Ignore — anonymize mode automatically skips screenshots and OCR
-- Automatic sensitive keyword filtering · domain blacklist
-- Auto-pause on screen lock · manual pause/resume
+- Automatic sensitive keyword filtering · domain blacklist · optional strict unknown-URL anonymization (when enabled, preserves the unknown state instead of substituting stale same-title history)
+- Auto-pause on screen lock · manual pause/resume · silent macOS Screen Recording pre-checks without repeated OS prompts when ungranted
 - AI only activates after you configure a model; disabled by default
 
 ---
@@ -166,16 +167,17 @@ You can control the recording scope as needed:
 
 ### Automatic Recording
 
-- Foreground apps, window titles, browser URLs, usage duration, and category records
+- Foreground apps (with cross-platform native icons), window titles, browser URLs (Chrome / Edge / Arc / Safari / Firefox / Zen, etc.), usage duration, and category records
 - Optional screenshots and OCR with multi-display strategies
 - Keyboard/mouse activity + screen-change idle detection to reduce false records
+- Low-memory background footprint: bounded history caches, deferred thumbnails, idle OCR worker reaping, and skipped heavy DOM updates while hidden
 - Timeline review for pages, windows, and context from any time period
 
 ### Smart Organization
 
 - Work assistant based on local records, with basic template, AI-enhanced modes, and dynamic opening prompts after a model is configured
 - Overview with answer-first insights: one-sentence summary, KPI cards with week-over-week deltas, and a "today rhythm" visual card (category composition bar + per-day investment chart)
-- Top websites aggregated by domain with browser sources, page counts, duration, inline expansion, and editable semantic categorization
+- Top websites aggregated by domain with proportional duration bars, browser sources, page counts, duration, inline expansion, and editable semantic categorization (with domain search & uncategorized filter when expanded)
 - Duration statistics, category filtering, trend comparison, natural-language time ranges, and hourly activity across Today, Week, Date, and Range views
 - Project time attribution by application, window title, domain, and path rules, plus focus, context-switch, and interruption metrics
 - Fragments grouped into continuous work sessions
@@ -184,6 +186,7 @@ You can control the recording scope as needed:
 ### Daily Reports and Review
 
 - Structured daily reports with TL;DR insight line, reference KPIs, and proof data panel
+- Day / Week / Month periodic reviews with incremental Markdown / Obsidian section export and selectable report reading/editing fonts
 - Export dropdown (Markdown / range merge / copy full text) and generation settings drawer (presets / system prompt override / paragraph management)
 - Skeleton screen during generation and prominent yesterday-report banner
 - Historical review, auto-export, paragraph-level pin/hide/restore controls, with cached AI section ordering
@@ -201,6 +204,13 @@ Open **Work Assistant → Assistant Extensions** to manage:
 - **Connected Tools (MCP):** connect HTTP MCP services with approval for every tool call; public endpoints require HTTPS and loopback endpoints require explicit permission. General chat, bots, and background routines do not use them
 
 Use **Settings → Storage** for CSV / JSON export, backup, and restore. Back up the complete data directory before upgrading; 1.2.0 automatically migrates the database to schema 4. In-app backups exclude personal skills, routines, and MCP configuration: separately secure `skills/`, `agent_routines.json`, and `mcp_clients.json`. Restore preserves these files on the destination machine.
+
+### Workspace, Tray & Updates
+
+- **Three visual styles:** **Quiet Pro (A)** (crisp flat workspace, zero shadows), **Soft Layers (B)** (plush radii, layered shadows, soft ambient depth), and **Compact Data (C)** (narrow sidebar and dense spacing across pages), all supporting light/dark/system themes and optional custom backgrounds
+- **Continuous-scroll Settings:** Section navigation rail, sticky frosted-glass floating Save / Discard bar when scrolled with unsaved edits, and `⌘S` / `Ctrl+S` save shortcut
+- **Menu bar / System tray quick actions:** Live status & today's duration header, dual-state active/paused tray icons & tooltip, quick jumps to Timeline / Today's Report / Settings, timed pause (15 / 30 / 60 min with auto-resume), and one-click screenshot toggle
+- **Non-intrusive updates:** Silent startup update checks with a sidebar badge and actionable toast, plus a rich Update Dialog supporting version comparison, progress, retry, direct relaunch, optional pre-release channel, and proxy-bypass fallback
 
 ---
 
@@ -231,7 +241,7 @@ Supported providers: Ollama (local) / LM Studio (local) / OpenAI compatible / De
 | Linux x86_64 (X11 / Wayland) | `.deb` / `.rpm` / `.AppImage` |
 | Linux ARM64 (aarch64) | `.deb` / `.rpm` / `.AppImage` |
 
-**macOS:** Screenshots require "Screen & System Audio Recording" ("Screen Recording") permission, and avatar linkage requires "Accessibility + Input Monitoring". If you see a "damaged" warning on first launch: `sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`. Before replacing `/Applications/Work Review.app` manually from a downloaded `.dmg`, quit the background tray process first from the menu bar icon (**Quit** or `⌘Q`, since closing the window hides it to the tray; in-app **Update & Restart** replaces it automatically). If permissions keep failing after an update (even when the toggle still looks enabled), open **System Settings › Privacy & Security › Screen & System Audio Recording / Accessibility** (and **Input Monitoring** if avatar linkage is enabled), select any old **Work Review** entries and remove them with **`-`**, then click **`+`** or drag `/Applications/Work Review.app` back in, enable it, and restart Work Review (see [#143](https://github.com/wm94i/Work-Review/issues/143)).
+**macOS:** Screenshots require "Screen & System Audio Recording" ("Screen Recording") permission, and avatar linkage requires "Accessibility + Input Monitoring". When Screen Recording is not yet granted, Work Review skips screenshots silently without triggering repeated OS permission popups while continuing to track app usage. If you see a "damaged" warning on first launch: `sudo xattr -rd com.apple.quarantine "/Applications/Work Review.app"`. Before replacing `/Applications/Work Review.app` manually from a downloaded `.dmg`, quit the background tray process first from the menu bar icon (**Quit** or `⌘Q`, since closing the window hides it to the tray; in-app **Update & Restart** replaces it automatically). Starting with `v1.2.2`, an in-app 3-permission recovery guide covers Screen Recording, Accessibility, and Input Monitoring with one-time stale ad-hoc TCC cleanup on upgrade, auto-refresh on window focus, and one-click relaunch; if permissions still fail after an update (even when the toggle still looks enabled), open **System Settings › Privacy & Security › Screen & System Audio Recording / Accessibility** (and **Input Monitoring** if avatar linkage is enabled), select any old **Work Review** entries and remove them with **`-`**, then click **`+`** or drag `/Applications/Work Review.app` back in, enable it, and restart Work Review (see [#143](https://github.com/wm94i/Work-Review/issues/143)).
 
 **Windows:** Depends on Microsoft Edge WebView2 Runtime.
 
@@ -241,7 +251,7 @@ Supported providers: Ollama (local) / LM Studio (local) / OpenAI compatible / De
 - To update, download the portable ZIP, exit, replace the EXE and preserve `Data`; do not run the installer. External data locations cannot be selected in portable mode. After exiting and backing up, moving `Data` away restores this PC's normal data location.
 - WebView2 cache, autostart registration and user-selected external export paths remain system-managed. `Data` may contain API keys: never share it publicly.
 
-**[v1.2.2 stable](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2) includes the Windows installer and portable ZIP, redesigned A/B/C UI styles, memory optimizations, cross-platform native icon & browser URL fixes, silent update checks, and macOS permission recovery. See the [English release notes](./docs/release-notes/v1.2.2-en.md) or [full changelog](./CHANGELOG.md#122---2026-12-03).**
+**[v1.2.2 stable](https://github.com/wm94i/Work-Review/releases/tag/v1.2.2) includes the Windows installer and portable ZIP, redesigned A/B/C UI styles, refined app/tray icons & menu bar quick actions, improved Frequent Sites ranking, memory optimizations, cross-platform native icon & browser URL fixes, silent update checks, and macOS permission recovery. See the [English release notes](./docs/release-notes/v1.2.2-en.md) or [full changelog](./CHANGELOG.md#122---2026-12-03).**
 
 > **Windows 11 Smart App Control:** Windows packages currently have no commercial Authenticode signing, so Windows may block startup. Download from the official release page; follow administrator policy on managed devices. See [#139](https://github.com/wm94i/Work-Review/issues/139).
 
