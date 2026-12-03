@@ -2,6 +2,7 @@
   import { t } from '$lib/i18n/index.ts';
   import { invoke } from '@tauri-apps/api/core';
   import { createEventDispatcher } from 'svelte';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
 
   interface LocalApiConfig {
     localhost_api_enabled: boolean;
@@ -26,6 +27,7 @@
   export let saving = false;
 
   const dispatch = createEventDispatcher<{
+    change: null;
     save: null;
     reloadStatus: null;
     toast: ToastDetail;
@@ -43,17 +45,29 @@
       tokenValue = await invoke<string>('reveal_localhost_api_token');
       tokenVisible = true;
     } catch (e) {
-      dispatch('toast', { message: t('nodeGatewayPage.tokenRevealFailed', { error: e }), type: 'error' });
+      dispatch('toast', {
+        message: t('nodeGatewayPage.tokenRevealFailed', {
+          error: formatUserError(e, t('common.loadFailedRetry')),
+        }),
+        type: 'error',
+      });
     }
   }
 
   async function rotateToken() {
     try {
-      await invoke('rotate_localhost_api_token');
+      const nextToken = await invoke<string>('rotate_localhost_api_token');
+      // 轮换后立即同步/失效本地缓存，避免已展开面板或复制按钮继续返回已吊销的旧 Token
+      tokenValue = tokenVisible ? (nextToken || '') : '';
       dispatch('reloadStatus');
       dispatch('toast', { message: t('nodeGatewayPage.tokenRotated'), type: 'success' });
     } catch (e) {
-      dispatch('toast', { message: t('nodeGatewayPage.tokenRotateFailed', { error: e }), type: 'error' });
+      dispatch('toast', {
+        message: t('nodeGatewayPage.tokenRotateFailed', {
+          error: formatUserError(e, t('common.saveFailedRetry')),
+        }),
+        type: 'error',
+      });
     }
   }
 
@@ -108,6 +122,8 @@
             type="text"
             aria-label={t('nodeGatewayPage.apiHostLabel')}
             bind:value={config.localhost_api_host}
+            on:input={() => dispatch('change')}
+            on:change={() => dispatch('save')}
             class="w-full bg-transparent text-sm font-mono text-slate-900 dark:text-[#e6edf3] focus:outline-none"
             placeholder="127.0.0.1"
           />
@@ -118,10 +134,12 @@
             type="number"
             aria-label={t('nodeGatewayPage.apiPortLabel')}
             bind:value={config.localhost_api_port}
+            on:input={() => dispatch('change')}
             on:blur={() => {
               if (!Number.isInteger(config.localhost_api_port) || config.localhost_api_port <= 0 || config.localhost_api_port > 65535) {
                 config.localhost_api_port = 47831;
               }
+              dispatch('save');
             }}
             class="w-full bg-transparent text-sm font-mono text-slate-900 dark:text-[#e6edf3] focus:outline-none"
             min="1"

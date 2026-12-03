@@ -84,6 +84,32 @@ function findLatestRunningStep(steps: StreamStep[], tool: unknown): number {
 }
 
 /**
+ * 在请求结束、中断或失败时收尾尚未完成的工具步骤与待确认状态，
+ * 避免步骤一直停留在 running / pending。
+ */
+export function settlePendingSteps(
+  steps: StreamStep[] | undefined,
+  settleConfirmTo: 'approved' | 'denied' = 'denied',
+): StreamStep[] {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return Array.isArray(steps) ? steps : [];
+  }
+  let changed = false;
+  const settled = steps.map((step) => {
+    const isRunning = step.status === 'running';
+    const isPendingConfirm = step.confirmStatus === 'pending';
+    if (!isRunning && !isPendingConfirm) return step;
+    changed = true;
+    return {
+      ...step,
+      ...(isRunning ? { status: 'done' as const, ok: step.ok ?? false } : {}),
+      ...(isPendingConfirm ? { confirmStatus: settleConfirmTo } : {}),
+    };
+  });
+  return changed ? settled : steps;
+}
+
+/**
  * 将单个后端流式事件归约到指定消息，不依赖组件或全局 store。
  * terminal=true 表示收到 done/error，调用方应停止接受后续事件。
  */
@@ -134,6 +160,9 @@ export function reduceStreamEvent(
                       : undefined,
                   references: eventReferences,
                   ...(typeof event.digest === 'string' ? { digest: event.digest } : {}),
+                  ...(step.confirmStatus === 'pending'
+                    ? { confirmStatus: event.ok === true ? 'approved' : 'denied' }
+                    : {}),
                 }
               : step
           );
@@ -191,6 +220,7 @@ export function reduceStreamEvent(
         message: {
           ...message,
           content: cancelled ? message.content : answer ?? message.content,
+          steps: settlePendingSteps(message.steps, 'denied'),
           references: references?.length ? references : message.references,
           toolLabels: toolLabels?.length ? toolLabels : message.toolLabels,
           streaming: false,
@@ -208,6 +238,7 @@ export function reduceStreamEvent(
         message: {
           ...message,
           content: displayError || message.content || fallbackError,
+          steps: settlePendingSteps(message.steps, 'denied'),
           streaming: false,
           failed: true,
         },

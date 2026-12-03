@@ -25,7 +25,8 @@ test('Localhost API 应提供受保护的即时截图端点', () => {
 test('设置页和三语 README 应公开即时截图调用方式', () => {
   assert.match(examplesSource, /\/v1\/screenshots\/capture/);
   assert.match(examplesSource, /exampleCaptureScreenshotDesc/);
-  assert.match(examplesSource, />20 endpoints</);
+  assert.match(examplesSource, /t\('nodeGatewayPage\.endpointCount', \{ count: examples\.length \}\)/);
+  assert.equal((examplesSource.match(/\{ cat: '/g) || []).length, 20);
 
   for (const readme of [readmeEn, readmeZh, readmeTw]) {
     assert.match(readme, /POST[^\n]*`\/v1\/screenshots\/capture`/);

@@ -42,29 +42,44 @@ export interface SummaryDisplayParts {
 
 export type SummaryRhythmTone = 'deep' | 'steady' | 'light';
 
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
+const ARABIC_CHAR_RE = /[\u0600-\u06ff]/;
+
 function normalizeSummary(text?: string | null): string {
   return (text || '').replace(/\s+/g, ' ').trim();
 }
 
 function splitSummarySentences(text: string): string[] {
   return normalizeSummary(text)
-    .split(/[。！？!?]/)
+    // 仅在中文标点、感叹/问号或空白/句尾前的英文句点处分句，避免把 github.com 等域名拆碎
+    .split(/[。！？!?]+|\.(?=\s|$)/)
     .map((item) => item.trim())
     .filter(Boolean);
 }
 
 function splitSummaryClauses(text: string): string[] {
   return text
-    .split(/[，,；;、]/)
+    .split(/[，,；;、،]/)
     .map((item) => item.trim())
     .filter(Boolean);
 }
 
-function ensureChineseStop(text: string): string {
+function getClauseJoiner(source: string): string {
+  if (CJK_CHAR_RE.test(source)) return '，';
+  if (ARABIC_CHAR_RE.test(source)) return '، ';
+  return ', ';
+}
+
+function getSentenceJoiner(source: string): string {
+  return CJK_CHAR_RE.test(source) ? '。' : '. ';
+}
+
+function ensureSentenceStop(text: string, source: string): string {
   if (!text) {
     return '';
   }
-  return `${text.replace(/[。！？!?]+$/g, '').trim()}。`;
+  const stop = CJK_CHAR_RE.test(source) ? '。' : '.';
+  return `${text.replace(/[。！？!?.]+$/g, '').trim()}${stop}`;
 }
 
 export function orderHourlySummariesForDisplay<T extends HourSummaryOrderable>(
@@ -100,7 +115,7 @@ export function getPrimarySummary(text?: string | null): string {
   const clauses = splitSummaryClauses(firstSentence);
 
   if (clauses.length >= 3) {
-    return clauses.slice(0, 2).join('，');
+    return clauses.slice(0, 2).join(getClauseJoiner(normalized));
   }
 
   return firstSentence;
@@ -117,11 +132,11 @@ export function getSecondarySummary(text?: string | null): string {
   const clauses = splitSummaryClauses(firstSentence);
 
   if (clauses.length >= 3) {
-    return ensureChineseStop(clauses.slice(2).join('，'));
+    return ensureSentenceStop(clauses.slice(2).join(getClauseJoiner(normalized)), normalized);
   }
 
   if (sentences.length > 1) {
-    return ensureChineseStop(sentences.slice(1).join('。'));
+    return ensureSentenceStop(sentences.slice(1).join(getSentenceJoiner(normalized)), normalized);
   }
 
   return '';

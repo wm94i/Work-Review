@@ -5563,22 +5563,33 @@ impl Database {
 
         let query = query.trim();
         if !query.is_empty() {
-            let pattern = format!("%{}%", query.to_lowercase());
+            // 避免把整句自然语言提问拼成单条 LIKE '%整句%'（真实多词中文/英文问题几乎永远不命中，且 `%`/`_` 会沦为通配符）。
+            // 按上限拉取未过期的 relevant 记忆后在 Rust 侧做分词与边界匹配。
+            const RELEVANT_SCAN_LIMIT: i64 = 500;
             let mut stmt = conn.prepare(&format!(
                 "SELECT {ASSISTANT_USER_MEMORY_COLUMNS}
                  FROM assistant_user_memories
                  WHERE recall_policy = 'relevant'
                    AND (expires_at IS NULL OR expires_at > ?1)
-                   AND LOWER(memory_type || ' ' || memory_key || ' ' || value_text) LIKE ?2
-                 ORDER BY updated_at DESC, id DESC LIMIT ?3"
+                 ORDER BY updated_at DESC, id DESC LIMIT ?2"
             ))?;
-            candidates.extend(
-                stmt.query_map(
-                    params![now, pattern, MAX_RELEVANT],
+            let all_relevant: Vec<AssistantUserMemory> = stmt
+                .query_map(
+                    params![now, RELEVANT_SCAN_LIMIT],
                     assistant_user_memory_from_row,
                 )?
-                .collect::<std::result::Result<Vec<_>, _>>()?,
-            );
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let prepared_query = Self::prepare_relevant_query(query);
+            let mut matched_relevant = 0usize;
+            for memory in all_relevant {
+                if Self::matches_prepared_relevant_user_memory(&prepared_query, &memory) {
+                    candidates.push(memory);
+                    matched_relevant += 1;
+                    if matched_relevant >= MAX_RELEVANT as usize {
+                        break;
+                    }
+                }
+            }
         }
 
         let mut recalled = Vec::new();
@@ -5597,6 +5608,102 @@ impl Database {
             recalled.push(memory);
         }
         Ok(recalled)
+    }
+
+    fn prepare_relevant_query(query: &str) -> (String, bool, Vec<String>, Vec<String>) {
+        let query_lower = query.trim().to_lowercase();
+        if query_lower.is_empty() {
+            return (String::new(), false, Vec::new(), Vec::new());
+        }
+        let has_alnum_full =
+            query_lower.chars().any(|c| c.is_alphanumeric()) && query_lower.chars().count() >= 2;
+        let ascii_tokens: Vec<String> = query_lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|tok| tok.len() >= 2)
+            .map(str::to_string)
+            .collect();
+
+        let is_cjk = |c: char| {
+            matches!(
+                c,
+                '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+            )
+        };
+        let is_cjk_stop = |c: char| {
+            "的了是在我你他她它们这那有和与帮请吗呢吧什么怎样今昨明平时用看查给把对于要会能想都也就还很太".contains(c)
+        };
+        let mut query_cjk_run: Vec<char> = Vec::new();
+        let mut query_bigrams: Vec<String> = Vec::new();
+        for ch in query_lower.chars().chain(std::iter::once(' ')) {
+            if is_cjk(ch) && !is_cjk_stop(ch) {
+                query_cjk_run.push(ch);
+            } else {
+                if query_cjk_run.len() >= 2 {
+                    for pair in query_cjk_run.windows(2) {
+                        query_bigrams.push(pair.iter().collect());
+                    }
+                }
+                query_cjk_run.clear();
+            }
+        }
+        (query_lower, has_alnum_full, ascii_tokens, query_bigrams)
+    }
+
+    fn matches_prepared_relevant_user_memory(
+        prepared: &(String, bool, Vec<String>, Vec<String>),
+        memory: &AssistantUserMemory,
+    ) -> bool {
+        let (query_lower, has_alnum_full, ascii_tokens, query_bigrams) = prepared;
+        if query_lower.is_empty() {
+            return false;
+        }
+        let haystack = format!(
+            "{} {} {}",
+            memory.memory_type, memory.memory_key, memory.value_text
+        )
+        .to_lowercase();
+
+        // 1. 完整关键词直达（兼容单词查询；单字 CJK 不做无界子串扫描以控制噪声）
+        if *has_alnum_full && haystack.contains(query_lower.as_str()) {
+            return true;
+        }
+
+        // 2. 英文/数字词项匹配（短词走 ASCII 词边界避免 `go` 误命中 `google`）
+        for tok in ascii_tokens {
+            if tok.len() >= 3 {
+                if haystack.contains(tok.as_str()) {
+                    return true;
+                }
+            } else {
+                let matched = haystack
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == tok);
+                if matched {
+                    return true;
+                }
+            }
+        }
+
+        // 3. 记忆键词段被用户提问提及（短 ASCII 词段走词边界，避免 `os` 被 `ios` 误触发）
+        for key_part in memory
+            .memory_key
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|part| part.chars().count() >= 2)
+        {
+            if key_part.is_ascii() && key_part.len() == 2 {
+                if ascii_tokens.iter().any(|tok| tok == key_part) {
+                    return true;
+                }
+            } else if query_lower.contains(key_part) {
+                return true;
+            }
+        }
+
+        // 4. 中文实词 2 字滑窗匹配
+        query_bigrams
+            .iter()
+            .any(|bigram| haystack.contains(bigram.as_str()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11364,6 +11471,66 @@ mod tests {
             .unwrap();
         assert_eq!(tied.total_duration, 300);
         assert_eq!(tied.app_usage[0].app_name, "Later ID");
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn recall_user_memories_matches_multiword_cjk_and_english_queries_without_wildcard_abuse() {
+        let db_path = temp_db_path("recall-user-memories-tokens");
+        let db = Database::new(&db_path).expect("创建临时数据库失败");
+        db.create_user_memory(
+            "preference",
+            "tech_stack",
+            "主力语言是 Rust，平时主力编辑器是 Cursor",
+            "relevant",
+            "normal",
+            "user",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let rust_hits = db
+            .recall_user_memories("帮我统计今天写 Rust 的时长")
+            .unwrap();
+        assert_eq!(rust_hits.len(), 1);
+        assert_eq!(rust_hits[0].memory_key, "tech_stack");
+
+        let cjk_hits = db.recall_user_memories("我平时用什么编辑器").unwrap();
+        assert_eq!(cjk_hits.len(), 1);
+        assert_eq!(cjk_hits[0].memory_key, "tech_stack");
+
+        let wildcard_hits = db.recall_user_memories("%__%").unwrap();
+        assert!(
+            wildcard_hits.is_empty(),
+            "SQL 通配符不应召回任意记忆: {wildcard_hits:?}"
+        );
+
+        let unrelated_hits = db.recall_user_memories("今天天气怎么样").unwrap();
+        assert!(
+            unrelated_hits.is_empty(),
+            "无关问题不应误召回记忆: {unrelated_hits:?}"
+        );
+
+        db.create_user_memory(
+            "preference",
+            "os_env",
+            "主力开发机系统为 Windows 11",
+            "relevant",
+            "normal",
+            "user",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ios_hits = db.recall_user_memories("iOS 应用打包报错").unwrap();
+        assert!(
+            ios_hits.iter().all(|m| m.memory_key != "os_env"),
+            "短 ASCII 键词段 `os` 不应被 `ios` 误匹配: {ios_hits:?}"
+        );
 
         let _ = std::fs::remove_file(db_path);
     }

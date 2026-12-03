@@ -2,6 +2,7 @@
   import { t } from '$lib/i18n/index.ts';
   import { invoke } from '@tauri-apps/api/core';
   import { createEventDispatcher } from 'svelte';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
 
   interface TelegramConfig {
     telegram_bot_enabled: boolean;
@@ -50,7 +51,12 @@
       dispatch('reloadStatus');
       dispatch('toast', { message: t('nodeGatewayPage.telegramBindCodeGenerated'), type: 'success' });
     } catch (e) {
-      dispatch('toast', { message: t('nodeGatewayPage.telegramBindCodeFailed', { error: e }), type: 'error' });
+      dispatch('toast', {
+        message: t('nodeGatewayPage.telegramBindCodeFailed', {
+          error: formatUserError(e, t('common.loadFailedRetry')),
+        }),
+        type: 'error',
+      });
     }
   }
 </script>
@@ -118,12 +124,12 @@
         {#if tgBotStatus.starting}
           <div class="flex items-center gap-1.5 text-[11px] text-blue-500 dark:text-blue-400">
             <div class="animate-spin h-3 w-3 border-[1.5px] border-blue-400 border-t-transparent rounded-full"></div>
-            ...
+            {t('nodeGatewayPage.botStarting')}
           </div>
         {:else if tgBotStatus.running}
           <div class="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
             <span class="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
-            Bot running
+            {t('nodeGatewayPage.botRunning')}
           </div>
         {:else if tgBotStatus.lastError}
           <div class="flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">

@@ -112,6 +112,43 @@ describe('Settings choice cards and recessed segment groups (behavioral tests)',
     expect(webTab.getAttribute('aria-pressed')).toBe('false');
   });
 
+  it('allows saving AI sub-tab edits for local Ollama endpoints without running Test Connection first', async () => {
+    setLocale('zh-CN');
+    mockIPC((cmd) => {
+      if (cmd === 'fetch_models') return ['qwen2.5'];
+      if (cmd === 'semantic_memory_status') {
+        return {
+          status: 'idle',
+          rebuildRequired: true,
+          indexedActivities: 0,
+          totalActivities: 0,
+          pendingReindexDates: 0,
+          lastError: null,
+        };
+      }
+      if (cmd === 'list_assistant_memory_entries') return [];
+      return null;
+    });
+
+    const changeEvents: unknown[] = [];
+    const ollamaSummaryConfig = createAiConfig('summary');
+    render(SettingsAI, {
+      props: { config: ollamaSummaryConfig, providers: sampleProviders },
+      events: {
+        change: (event: CustomEvent<unknown>) => {
+          changeEvents.push(event.detail);
+        },
+      },
+    });
+    const sectionGroup = screen.getByRole('group', { name: t('settings.aiCardTitle') });
+    const webTab = within(sectionGroup).getByRole('button', { name: new RegExp(t('settingsAI.sectionWeb')) });
+    await fireEvent.click(webTab);
+    const webSwitch = screen.getByRole('switch', { name: t('settingsAI.webAccess.title') });
+    await fireEvent.click(webSwitch);
+    expect(ollamaSummaryConfig.assistant_web_access_enabled).toBe(true);
+    expect(changeEvents.length).toBeGreaterThan(0);
+  });
+
   it('maps SettingsPrivacy unknown-URL fallback toggle group cleanly between null, anonymize, and record', async () => {
     setLocale('zh-CN');
     mockIPC(() => null);

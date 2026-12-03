@@ -231,6 +231,29 @@ function normalizeMessage(message: unknown): AssistantMessage {
   };
 }
 
+/**
+ * 从持久化缓存恢复消息时，强制收尾所有中断的流式/待确认状态，
+ * 避免应用重启后出现僵尸光标或失效的审批按钮。
+ */
+export function hydratePersistedMessage(message: unknown): AssistantMessage {
+  const normalized = normalizeMessage(message);
+  const steps = normalized.steps.map((step) => {
+    const isRunning = step.status === 'running';
+    const isPendingConfirm = step.confirmStatus === 'pending';
+    if (!isRunning && !isPendingConfirm) return step;
+    return {
+      ...step,
+      ...(isRunning ? { status: 'done' as const, ok: step.ok ?? false } : {}),
+      ...(isPendingConfirm ? { confirmStatus: 'denied' as const } : {}),
+    };
+  });
+  return {
+    ...normalized,
+    streaming: false,
+    steps,
+  };
+}
+
 function loadState(): AssistantState {
   if (typeof window === 'undefined') {
     return DEFAULT_STATE;
@@ -246,7 +269,7 @@ function loadState(): AssistantState {
     const persisted = isRecord(parsed) ? parsed : {};
     return {
       messages: Array.isArray(persisted.messages)
-        ? persisted.messages.map((message) => normalizeMessage(message))
+        ? persisted.messages.map((message) => hydratePersistedMessage(message))
         : [],
       selectedModelId:
         typeof persisted.selectedModelId === 'string' && persisted.selectedModelId.trim()

@@ -80,21 +80,32 @@ export function upsertTimelineActivity(
     ? -1
     : currentActivities.findIndex((activity) => activity.id === newActivity.id);
   if (existingById >= 0) {
-    return currentActivities.map((activity) =>
-      activity.id === newActivity.id ? newActivity : activity
+    const existing = currentActivities[existingById];
+    // 同 ID 原地刷新时保护聚合总时长不因单行 duration 覆盖而回退，并按最新时间戳重排
+    const updated: TimelineActivity = {
+      ...newActivity,
+      duration: Math.max(existing.duration || 0, newActivity.duration || 0),
+    };
+    return prepareTimelineActivities(
+      currentActivities.map((activity, index) =>
+        index === existingById ? updated : activity
+      )
     );
   }
 
-  // 后端时间线按应用和 URL/窗口标题聚合；实时新行应刷新已有聚合项。
+  // 后端时间线按应用和 URL/窗口标题聚合；实时新行应刷新已有聚合项并累加新增时长。
   const newGroupKey = getActivityGroupKey(newActivity);
   const existingByGroup = currentActivities.findIndex(
     (activity) => getActivityGroupKey(activity) === newGroupKey
   );
   if (existingByGroup >= 0) {
     const existing = currentActivities[existingByGroup];
+    const addedDuration = Math.max(0, newActivity.duration || 0);
     const merged: TimelineActivity = {
       ...existing,
-      timestamp: newActivity.timestamp,
+      id: newActivity.id ?? existing.id,
+      timestamp: Math.max(existing.timestamp, newActivity.timestamp),
+      duration: (existing.duration || 0) + addedDuration,
       screenshot_path: newActivity.screenshot_path || existing.screenshot_path,
     };
     return prepareTimelineActivities(

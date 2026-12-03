@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fly } from 'svelte/transition';
   import { invoke } from '@tauri-apps/api/core';
-  import { locale, t } from '$lib/i18n/index.ts';
+  import { t } from '$lib/i18n/index.ts';
   import { formatUserError } from '$lib/utils/errorDisplay.ts';
   import { trapFocus } from '$lib/utils/focusTrap.ts';
   import { portalToBody } from '$lib/actions/portal.ts';
@@ -55,7 +55,6 @@
   let editReqSeq = 0;
   let wasOpen = false;
 
-  $: currentLocale = $locale;
   $: if (open && !wasOpen) {
     wasOpen = true;
     selectedTrace = null;
@@ -160,17 +159,13 @@
       formName = 'weekly-review-brief';
     }
     if (!formDescription.trim()) {
-      formDescription = currentLocale === 'en'
-        ? 'Compile weekly project hours, highlights, and blockers into a concise brief'
-        : '汇总本周项目工时、关键进展与阻塞项并整理为结构化周复盘';
+      formDescription = t('ask.harness.weeklyTemplateDesc');
     }
     if (!formAllowedTools.trim()) {
       formAllowedTools = 'weekly_review, project_stats, list_todos';
     }
     if (!formBody.trim()) {
-      formBody = currentLocale === 'en'
-        ? '1. Call `weekly_review` and `project_stats` for the current week.\n2. Call `list_todos` to identify open follow-ups.\n3. Present findings in three sections: Key Wins, Project Time Breakdown, and Next Week Focus.'
-        : '1. 调用 `weekly_review` 与 `project_stats` 获取本周工作分布与项目工时。\n2. 调用 `list_todos` 检查尚未完成的待办与跟进项。\n3. 按「本周关键产出 / 项目耗时分布 / 下周重点与阻塞」三部分输出精炼复盘。';
+      formBody = t('ask.harness.weeklyTemplateBody');
     }
   }
 

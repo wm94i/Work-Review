@@ -121,10 +121,12 @@ test('单项删除需要确认并携带 expectedRevision，成功后只移除对
   const deleteMemory = functionSource(source, 'deleteMemory', 'clearMemories');
 
   assert.match(deleteMemory, /if \(!enabled\) return;/);
+  assert.match(deleteMemory, /if \(deletingId !== null \|\| clearing\) return;/);
   assert.match(
     deleteMemory,
-    /window\.confirm\(t\('settingsAI\.assistantMemory\.confirmDelete'\)\)/,
+    /await confirm\(\{[\s\S]*message:\s*t\('settingsAI\.assistantMemory\.confirmDelete'\)/,
   );
+  assert.doesNotMatch(source, /window\.confirm\(/);
   assert.match(
     deleteMemory,
     /invoke(?:<[^>]+>)?\('delete_user_memory', \{\s*id: memory\.id,\s*expectedRevision: memory\.revision,?\s*\}\)/s,
@@ -134,6 +136,7 @@ test('单项删除需要确认并携带 expectedRevision，成功后只移除对
     /memories\s*=\s*memories\.filter\(\(item\) => item\.id !== memory\.id\)/,
   );
   assert.match(deleteMemory, /settingsAI\.assistantMemory\.deleteFailed/);
+  assert.match(deleteMemory, /formatUserError\(error/);
 });
 
 test('清空全部需要确认，成功后清空本地列表', async () => {
@@ -141,13 +144,15 @@ test('清空全部需要确认，成功后清空本地列表', async () => {
   const clearMemories = functionSource(source, 'clearMemories', 'formatUpdatedAt');
 
   assert.match(clearMemories, /if \(!enabled\) return;/);
+  assert.match(clearMemories, /if \(deletingId !== null \|\| clearing\) return;/);
   assert.match(
     clearMemories,
-    /window\.confirm\(t\('settingsAI\.assistantMemory\.confirmClear'\)\)/,
+    /await confirm\(\{[\s\S]*message:\s*t\('settingsAI\.assistantMemory\.confirmClear'\)/,
   );
   assert.match(clearMemories, /invoke(?:<[^>]+>)?\('clear_user_memories'\)/);
   assert.match(clearMemories, /memories\s*=\s*\[\]/);
   assert.match(clearMemories, /settingsAI\.assistantMemory\.clearFailed/);
+  assert.match(clearMemories, /formatUserError\(error/);
 });
 
 test('清空全部不应因当前类型筛选为空而被禁用', async () => {

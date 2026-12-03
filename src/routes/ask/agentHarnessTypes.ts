@@ -125,7 +125,7 @@ export function isValidMcpEndpointInput(raw: string, allowLocalhost = false): bo
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    if (!parsed.hostname) return false;
+    if (!parsed.hostname || parsed.hostname.endsWith('.')) return false;
     const isLoopback = isLoopbackHostname(parsed.hostname);
     if (isLoopback) return allowLocalhost;
     return parsed.protocol === 'https:';
@@ -135,17 +135,24 @@ export function isValidMcpEndpointInput(raw: string, allowLocalhost = false): bo
 }
 
 export function formatRoutineSchedule(schedule: RoutineSchedule, localeCode: string): string {
+  const normalized = (localeCode || '').toLowerCase();
   if (schedule.kind === 'daily_at') {
     const hh = String(schedule.hour).padStart(2, '0');
     const mm = String(schedule.minute).padStart(2, '0');
-    return localeCode === 'en' ? `Daily ${hh}:${mm}` : `每天 ${hh}:${mm}`;
+    if (normalized.startsWith('en')) return `Daily ${hh}:${mm}`;
+    if (normalized.startsWith('ar')) return `يومياً ${hh}:${mm}`;
+    return `每天 ${hh}:${mm}`;
   }
   if (schedule.kind === 'interval_minutes') {
-    return localeCode === 'en'
-      ? `Every ${schedule.every_minutes}m`
-      : `每 ${schedule.every_minutes} 分钟`;
+    if (normalized.startsWith('en')) return `Every ${schedule.every_minutes}m`;
+    if (normalized.startsWith('ar')) return `كل ${schedule.every_minutes} دقيقة`;
+    if (normalized === 'zh-tw') return `每 ${schedule.every_minutes} 分鐘`;
+    return `每 ${schedule.every_minutes} 分钟`;
   }
-  return localeCode === 'en' ? 'Manual only' : '仅手动';
+  if (normalized.startsWith('en')) return 'Manual only';
+  if (normalized.startsWith('ar')) return 'يدوياً فقط';
+  if (normalized === 'zh-tw') return '僅手動';
+  return '仅手动';
 }
 
 export function parseTaintFlags(raw: string | null | undefined): string[] {

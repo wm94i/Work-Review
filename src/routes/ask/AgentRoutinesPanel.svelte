@@ -111,12 +111,10 @@
   function fillDailyTemplate() {
     if (!editingExistingId && !formId.trim()) formId = 'evening-wrapup';
     if (!formName.trim()) {
-      formName = currentLocale === 'en' ? 'Daily Evening Wrap-Up' : '每日下班前复盘';
+      formName = t('ask.harness.dailyTemplateName');
     }
     if (!formPrompt.trim()) {
-      formPrompt = currentLocale === 'en'
-        ? 'Summarize today work highlights, time distribution by project, and top 3 open follow-ups for tomorrow.'
-        : '汇总我今天的主要工作产出、各项目耗时分布以及明天需要优先推进的 3 项待办。';
+      formPrompt = t('ask.harness.dailyTemplatePrompt');
     }
     formScheduleKind = 'daily_at';
     formHour = 18;
@@ -144,11 +142,15 @@
     error = null;
     const id = (editingExistingId ?? formId).trim();
     if (!isValidSkillNameInput(id)) {
-      error = t('ask.harness.skillNameInvalid');
+      error = t('ask.harness.routineIdInvalid');
       return;
     }
-    if (!formName.trim() || !formPrompt.trim()) {
-      error = t('ask.harness.skillBodyRequired');
+    if (!formName.trim()) {
+      error = t('ask.harness.routineNameRequired');
+      return;
+    }
+    if (!formPrompt.trim()) {
+      error = t('ask.harness.routinePromptRequired');
       return;
     }
     saving = true;

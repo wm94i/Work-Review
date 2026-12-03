@@ -146,7 +146,7 @@ test('没有数据库 id 的不同实时活动应全部保留', () => {
   assert.deepEqual(result.map((item) => item.app_name), ['Code', 'Terminal']);
 });
 
-test('没有数据库 id 的同分组实时活动仍应刷新聚合项', () => {
+test('没有数据库 id 的同分组实时活动仍应刷新聚合项并累加时长', () => {
   const current = [
     activity({
       id: null,
@@ -167,11 +167,11 @@ test('没有数据库 id 的同分组实时活动仍应刷新聚合项', () => {
 
   assert.equal(result.length, 1);
   assert.equal(result[0].id, null);
-  assert.equal(result[0].duration, 60);
+  assert.equal(result[0].duration, 150);
   assert.equal(result[0].timestamp, 1710000100);
 });
 
-test('同分组但数据库 id 不同时应更新聚合项并保留聚合身份和时长', () => {
+test('同分组但数据库 id 不同时应更新为最新行身份并累加新增时长', () => {
   const current = [
     activity({
       id: 301,
@@ -195,10 +195,41 @@ test('同分组但数据库 id 不同时应更新聚合项并保留聚合身份�
   }));
 
   assert.equal(result.length, 1);
-  assert.equal(result[0].id, 301);
-  assert.equal(result[0].duration, 120);
+  assert.equal(result[0].id, 302);
+  assert.equal(result[0].duration, 165);
   assert.equal(result[0].timestamp, 1710000100);
   assert.equal(result[0].screenshot_path, 'screenshots/2026-03-29/0100.jpg');
+});
+
+test('同 id 原地刷新时不应回退已聚合总时长并应按最新时间重排', () => {
+  const current = [
+    activity({
+      id: 502,
+      timestamp: 1710000200,
+      app_name: 'Chrome',
+      window_title: 'Docs',
+      duration: 60,
+    }),
+    activity({
+      id: 501,
+      timestamp: 1710000100,
+      app_name: 'Code',
+      window_title: 'main.rs',
+      duration: 600,
+    }),
+  ];
+
+  const result = upsertTimelineActivity(current, activity({
+    id: 501,
+    timestamp: 1710000300,
+    app_name: 'Code',
+    window_title: 'main.rs',
+    duration: 90,
+  }));
+
+  assert.equal(result[0].id, 501);
+  assert.equal(result[0].duration, 600);
+  assert.equal(result[0].timestamp, 1710000300);
 });
 
 test('时间线排序和实时更新不应修改输入数组', () => {

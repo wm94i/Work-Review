@@ -115,6 +115,86 @@ pub fn format_section_heading(locale: AppLocale, index: usize, title: &str) -> S
     format!("## {}{title}\n\n", section_number_prefix(locale, index))
 }
 
+/// 去掉二级标题开头的既有序号前缀（如 `一、`、`12. `、`3) `、`3、`），便于按最新顺序统一重编号。
+fn strip_section_number_prefix(title: &str) -> &str {
+    // 中文数字 + 顿号（如 `一、`、`十二、`）
+    let mut cjk_end = 0usize;
+    for (idx, ch) in title.char_indices() {
+        if matches!(
+            ch,
+            '一' | '二'
+                | '三'
+                | '四'
+                | '五'
+                | '六'
+                | '七'
+                | '八'
+                | '九'
+                | '十'
+                | '百'
+                | '千'
+                | '万'
+        ) {
+            cjk_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if cjk_end > 0 {
+        if let Some(rest) = title[cjk_end..].strip_prefix('、') {
+            return rest;
+        }
+    }
+
+    // 阿拉伯数字 + `. ` / `) ` / `、`
+    let digit_end = title.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end > 0 {
+        let after_digits = &title[digit_end..];
+        if let Some(rest) = after_digits.strip_prefix('、') {
+            return rest;
+        }
+        if let Some(rest) = after_digits
+            .strip_prefix('.')
+            .or_else(|| after_digits.strip_prefix(')'))
+        {
+            if rest.starts_with(char::is_whitespace) {
+                return rest.trim_start();
+            }
+        }
+    }
+
+    title
+}
+
+/// 重新为结构化日报中的所有二级标题（`## `）按实际出现顺序统一编号，跳过代码块内部。
+pub fn renumber_sections(markdown: &str, locale: AppLocale) -> String {
+    let mut counter = 0usize;
+    let mut in_code_fence = false;
+    let mut out = String::with_capacity(markdown.len());
+
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            out.push_str(line);
+            continue;
+        }
+        if !in_code_fence {
+            if let Some(rest) = line.strip_prefix("## ") {
+                counter += 1;
+                let clean_rest = strip_section_number_prefix(rest);
+                out.push_str("## ");
+                out.push_str(&section_number_prefix(locale, counter));
+                out.push_str(clean_rest);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+
+    out
+}
+
 /// 给 markdown 字符串中的 `## ` 标题加上序号（根据 locale 用中文或阿拉伯数字）。
 fn number_sections_from(markdown: &str, locale: AppLocale, first_index: usize) -> (String, usize) {
     let mut counter = 0;
@@ -329,7 +409,13 @@ pub fn render_report_with_live_stats(
         BLOCK_PROJECT_USAGE,
         &render_project_usage_table(stats, locale),
     );
-    output
+    // 读时替换统计块会输出无编号的 `## ` 标题；对含区块标记的结构化日报统一重编号，
+    // 保证前四块统计与第五块 AI 分析编号一致，同时对无标记的老版本日报原样透传。
+    if content.contains(BLOCK_PREFIX_START) {
+        renumber_sections(&output, locale)
+    } else {
+        output
+    }
 }
 
 fn replace_block(content: &str, name: &str, fresh: &str) -> String {
@@ -1053,5 +1139,50 @@ mod tests {
         assert!(markdown.contains("Activity peaked at"));
         assert!(markdown.contains("## 4. Website Details\n\n> **Takeaway:**"));
         assert!(markdown.contains("The longest website visit was github.com"));
+    }
+
+    #[test]
+    fn render_report_with_live_stats_应保持全部统计块与ai分析的连续编号() {
+        let stats = sample_stats_for_editorial_notes();
+        let (stats_md, count) = assemble_with_section_count(
+            &default_summary_order(),
+            &stats,
+            AppLocale::ZhCn,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let mut saved = format!("# 工作日报\n\n**日期：2026-12-03**\n\n{stats_md}");
+        let ai_sec = format!(
+            "{}### 观察\n\n今天很专注。\n",
+            format_section_heading(AppLocale::ZhCn, count + 1, "AI 分析")
+        );
+        saved.push_str(&wrap_block(BLOCK_AI_ANALYSIS, &ai_sec));
+
+        let live = render_report_with_live_stats(
+            &saved,
+            &stats,
+            AppLocale::ZhCn,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(live.contains("## 一、时间分配"));
+        assert!(live.contains("## 二、应用使用明细"));
+        assert!(live.contains("## 三、按小时活跃度"));
+        assert!(live.contains("## 四、网站访问明细"));
+        assert!(live.contains("## 五、AI 分析"));
+        assert!(!live.contains("\n## 时间分配\n"));
+
+        // 英文/阿拉伯语应使用阿拉伯数字编号，且不改写代码块中的 ##
+        let en_saved = "<!-- WR_BLOCK_START:CATEGORY_TABLE -->\n## 1. Time Allocation\n\n<!-- WR_BLOCK_END:CATEGORY_TABLE -->\n<!-- WR_BLOCK_START:AI_ANALYSIS -->\n## 2. AI Analysis\n\n```md\n## keep-inside-fence\n```\n<!-- WR_BLOCK_END:AI_ANALYSIS -->\n";
+        let en_live = render_report_with_live_stats(
+            en_saved,
+            &stats,
+            AppLocale::En,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(en_live.contains("## 1. Time Allocation"));
+        assert!(en_live.contains("## 2. AI Analysis"));
+        assert!(en_live.contains("## keep-inside-fence"));
     }
 }

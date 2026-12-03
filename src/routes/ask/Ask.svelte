@@ -1,3 +1,8 @@
+<script module lang="ts">
+  // 动态开场提示按 "日期|语言|模型" 跨挂载缓存，避免每次切回助手页都重复调用大模型
+  const dynamicPromptCache = new Map<string, string[]>();
+</script>
+
 <script lang="ts">
   import { afterUpdate, onDestroy, onMount, tick } from 'svelte';
   import { get } from 'svelte/store';
@@ -20,7 +25,7 @@
     createRequestEventGate,
     type RequestEventGate,
   } from './requestEventGate.ts';
-  import { reduceStreamEvent } from './streamEvent.ts';
+  import { reduceStreamEvent, settlePendingSteps } from './streamEvent.ts';
   import { formatDurationLocalized, locale, t, tm, translateCategoryLabel } from '$lib/i18n/index.ts';
   import { formatUserError } from '$lib/utils/errorDisplay.ts';
   import { interceptExternalLinks } from '$lib/actions/externalLinks.ts';
@@ -129,7 +134,7 @@
     invalidateStarterPromptRequest();
     dynamicPrompts = [];
     refreshStarterPrompts([]);
-    if (shouldRefreshDynamicPrompts) {
+    if (shouldRefreshDynamicPrompts && messages.length === 0) {
       void refreshDynamicPrompts();
     }
   }
@@ -288,7 +293,9 @@
     if (starterPrompts.length === 0) {
       refreshStarterPrompts();
     }
-    void refreshDynamicPrompts();
+    if (messages.length === 0) {
+      void refreshDynamicPrompts();
+    }
 
     // P3：加载会话列表；DB 为空且 localStorage 有旧历史时做一次性导入
     await loadConversations();
@@ -329,9 +336,7 @@
   // Streaming render throttle: reuse last HTML within STREAM_RENDER_INTERVAL_MS,
   // so we don't run marked.parse on every token.
   const STREAM_RENDER_INTERVAL_MS = 250;
-  const streamRenderState = new Map<number, { html: string; at: number }>();
-  // 动态开场提示按 "日期|语言|模型" 缓存，避免每次切回助手页都重复调用大模型
-  const dynamicPromptCache = new Map<string, string[]>();
+  const streamRenderState = new Map<string, { html: string; at: number }>();
   let pendingAutoScrollRaf: number | null = null;
 
   function getLocalPromptCacheDate(): string {
@@ -456,7 +461,7 @@
 
   // 流式渲染：节流，STREAM_RENDER_INTERVAL_MS 内复用上次 HTML，避免每个 token 都跑 marked.parse。
   // 流式中间文本不写入 renderedMarkdownCache，避免快速挤出已定稿消息的缓存。
-  function renderStreamingMarkdown(content: string | null | undefined, key: number): string {
+  function renderStreamingMarkdown(content: string | null | undefined, key: string): string {
     const now = Date.now();
     const state = streamRenderState.get(key);
     if (state && now - state.at < STREAM_RENDER_INTERVAL_MS) {
@@ -520,15 +525,20 @@
     assistantStore.setSelectedModelId(selectedModelId);
     dynamicPrompts = [];
     refreshStarterPrompts([]);
-    void refreshDynamicPrompts();
+    if (messages.length === 0) {
+      void refreshDynamicPrompts();
+    }
   }
 
   async function clearConversation() {
     if (sending) return;
+    if (get(assistantStore).sending) return;
+    switchConvSeq += 1;
     // "新对话"：不删除旧会话，只解绑并清空当前视图；下次发送时自动落库新会话
     assistantStore.setConversation(null, []);
     error = null;
     refreshStarterPrompts();
+    void refreshDynamicPrompts();
     await tick();
     await scrollToBottom('auto', 2);
     composer?.focus();
@@ -538,6 +548,7 @@
   // ══════════ P3：会话持久化 ══════════
   let conversations: AssistantConversation[] = [];
   let showConversationList = false;
+  let switchConvSeq = 0;
   $: conversationId = assistantState.conversationId ?? null;
 
   function openConversationDrawer() {
@@ -628,13 +639,16 @@
   }
 
   async function switchConversation(id: number) {
-    if (sending) return;
+    if (sending || get(assistantStore).sending) return;
+    const seq = ++switchConvSeq;
     showConversationList = false;
     try {
       const rows = await invoke<StoredAssistantMessage[]>('get_assistant_messages', { conversationId: id });
+      if (seq !== switchConvSeq || destroyed || get(assistantStore).sending) return;
       assistantStore.setConversation(id, rows.map(storedMessageToUiMessage));
       error = null;
       await tick();
+      if (seq !== switchConvSeq || destroyed) return;
       await scrollToBottom('auto', 2);
     } catch (e) {
       console.warn('加载会话消息失败:', e);
@@ -643,6 +657,8 @@
 
   async function deleteConversation(id: number) {
     if (sending) return;
+    if (get(assistantStore).sending) return;
+    switchConvSeq += 1;
     try {
       await invoke('delete_assistant_conversation', { conversationId: id });
       if (conversationId === id) {
@@ -777,23 +793,16 @@
 
   async function submitQuestion(question = input) {
     const trimmed = question.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || get(assistantStore).sending) return;
 
-    // 用户主动发送 → 强制切回底部跟随模式
+    // 用户主动发送 → 强制切回底部跟随模式，并使在途会话切换失效
+    switchConvSeq += 1;
     stickToBottom = true;
     error = null;
 
     const history = buildHistoryPayload(messages);
 
-    // P3：确保会话已落库（失败不阻塞聊天，仅本轮不持久化）
-    const convId = await ensureConversation(trimmed);
-
-    assistantStore.appendMessage({
-      role: 'user',
-      content: trimmed,
-    });
-
-    // 为本次回答绑定稳定 ID；所有流式事件只允许更新这条消息。
+    // 为本次回答绑定稳定 ID，并在任何 await 之前加锁 sending，防止双击重复提交或并发切换会话。
     const assistantMessageId =
       typeof crypto !== 'undefined' && crypto.randomUUID
         ? crypto.randomUUID()
@@ -801,30 +810,43 @@
     activeSendingRequestId = assistantMessageId;
     assistantStore.beginSending(assistantMessageId);
 
-    // 发送即插入占位 assistant message，流式事件会逐步更新它（步骤/引用/答案）
-    assistantStore.appendMessage({
-      id: assistantMessageId,
-      role: 'assistant',
-      content: '',
-      streaming: true,
-      steps: [],
-      references: [],
-      toolLabels: [],
-      usedAi: false,
-      failed: false,
-    });
-
     input = '';
     resizeComposer();
-    await tick();
-    await scrollToBottom('auto', 2);
 
     let streamSettled = false;
     let requestGate: RequestEventGate<unknown> | null = null;
     try {
+      // P3：确保会话已落库（失败不阻塞聊天，仅本轮不持久化）
+      const convId = await ensureConversation(trimmed);
+
+      assistantStore.appendMessage({
+        role: 'user',
+        content: trimmed,
+      });
+
+      // 发送即插入占位 assistant message，流式事件会逐步更新它（步骤/引用/答案）
+      assistantStore.appendMessage({
+        id: assistantMessageId,
+        role: 'assistant',
+        content: '',
+        streaming: true,
+        steps: [],
+        references: [],
+        toolLabels: [],
+        usedAi: false,
+        failed: false,
+      });
+
+      if (!destroyed) {
+        await tick();
+        await scrollToBottom('auto', 2);
+      }
+
       const channel = new Channel<unknown>();
       const gate = createRequestEventGate({
-        isDestroyed: () => destroyed,
+        // 切页或切换语言销毁当前 Ask 实例后，请求在后台继续写入全局 store；
+        // DOM 滚动与局部错误由 handleStreamEvent / catch 内的 !destroyed 守卫隔离。
+        isDestroyed: () => false,
         onEvent: (event) => handleStreamEvent(assistantMessageId, event),
       });
       requestGate = gate;
@@ -854,6 +876,15 @@
           ? {}
           : {
               content: answer?.answer?.trim() || t('ask.emptyResponse'),
+              steps: (m.steps || []).map((s) =>
+                s.status === 'running' || s.confirmStatus === 'pending'
+                  ? {
+                      ...s,
+                      ...(s.status === 'running' ? { status: 'done' as const, ok: s.ok ?? false } : {}),
+                      ...(s.confirmStatus === 'pending' ? { confirmStatus: 'denied' as const } : {}),
+                    }
+                  : s
+              ),
               references: answer?.references || m.references,
               toolLabels: answer?.toolLabels || m.toolLabels,
               streaming: false,
@@ -879,11 +910,13 @@
       assistantStore.updateMessageById(assistantMessageId, (m) => ({
         ...m,
         content: m.content || `${t('ask.requestFailed')}: ${displayError}`,
+        steps: settlePendingSteps(m.steps, 'denied'),
         streaming: false,
         failed: true,
       }));
     } finally {
       requestGate?.close();
+      streamRenderState.delete(assistantMessageId);
       assistantStore.finishSending(assistantMessageId);
       if (activeSendingRequestId === assistantMessageId) {
         activeSendingRequestId = null;
@@ -903,6 +936,9 @@
       terminal = result.terminal;
       return result.message;
     });
+    if (terminal) {
+      streamRenderState.delete(messageId);
+    }
 
     const eventType = typeof event === 'object' && event !== null && 'type' in event
       ? Reflect.get(event, 'type')
@@ -1130,7 +1166,7 @@
         </section>
       {:else}
         <div class="ask-thread-shell page-axis-reading flex min-h-full flex-col">
-          {#each messages as message, messageIndex}
+          {#each messages as message (message.id)}
             <div class={message.role === 'user' ? 'ask-message-row ask-message-row-user' : 'ask-message-row ask-message-row-assistant'}>
               <article
                 in:fly={{ y: 8, duration: 200 }}
@@ -1213,7 +1249,7 @@
                               <div class="ask-tool-reference-list">
                                 {#each step.references as ref}
                                   <div>
-                                    {#if ref.app_name}<span class="font-medium">{ref.app_name}</span> · {/if}
+                                    {#if ref.appName}<span class="font-medium">{ref.appName}</span> · {/if}
                                     <span>{ref.title}</span>
                                     <span class="ask-tool-reference-date">— {ref.date}</span>
                                   </div>
@@ -1230,7 +1266,7 @@
                     {#if message.streaming}
                       <div class="streaming-content">
                         {#if message.content}
-                          {@html renderStreamingMarkdown(message.content, messageIndex)}
+                          {@html renderStreamingMarkdown(message.content, message.id)}
                         {:else}
                           <p class="ask-thinking-state">{t('ask.thinking')}</p>
                         {/if}
@@ -1419,7 +1455,8 @@
           <div class="ask-history-item group/conv {conv.id === conversationId ? 'ask-history-item-active' : ''}">
             <button
               type="button"
-              class="min-w-0 flex-1 text-start"
+              class="min-w-0 flex-1 text-start disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={sending}
               on:click={() => switchConversation(conv.id)}
             >
               <span class="block truncate text-[13px] font-medium text-slate-700 dark:text-[#c9d1d9]">{displayConversationTitle(conv.title)}</span>

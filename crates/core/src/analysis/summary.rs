@@ -3,9 +3,10 @@ use crate::analysis::report_blocks::{
     merge_ai_order, wrap_block, BLOCK_AI_ANALYSIS,
 };
 use crate::analysis::{
-    append_custom_prompt_for_locale, format_duration_for_locale, generate_activity_timeline,
-    generate_hourly_activity_summary_for_locale, translate_semantic_category_name, Analyzer,
-    AppLocale, GeneratedReport,
+    append_custom_prompt_for_locale, build_analysis_http_client, format_duration_for_locale,
+    generate_activity_timeline, generate_hourly_activity_summary_for_locale,
+    generate_session_timeline, normalize_ollama_base_endpoint, translate_semantic_category_name,
+    Analyzer, AppLocale, GeneratedReport,
 };
 use crate::config::AiProvider;
 use crate::database::{Activity, DailyStats};
@@ -353,11 +354,7 @@ impl SummaryAnalyzer {
         generation_timeout: Duration,
     ) -> Self {
         let ai_budget = summary_request_timeout(generation_timeout);
-        let client = Client::builder()
-            .timeout(ai_budget)
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = build_analysis_http_client(endpoint, ai_budget);
 
         Self {
             provider,
@@ -375,25 +372,72 @@ impl SummaryAnalyzer {
     }
 
     async fn generate_with_ollama(&self, prompt: &str) -> Result<String> {
+        let base = normalize_ollama_base_endpoint(&self.endpoint);
+        if base.is_empty() {
+            return Err(AppError::Analysis("Ollama 端点未配置".to_string()));
+        }
+
+        // 优先走现代 /api/chat（兼容 gemma3/qwen3 等聊天模板模型）；仅 404/405 时回退旧版 /api/generate。
+        let chat_url = format!("{base}/api/chat");
         let response = self
             .client
-            .post(format!("{}/api/generate", self.endpoint))
+            .post(&chat_url)
             .json(&json!({
                 "model": self.model,
-                "prompt": format!("{}\n\n{}", ai_system_prompt(self.locale), prompt),
+                "messages": [
+                    { "role": "system", "content": ai_system_prompt(self.locale) },
+                    { "role": "user", "content": prompt }
+                ],
                 "stream": false,
+                "options": {
+                    "temperature": 0.2,
+                    "seed": 42
+                },
             }))
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            return Err(AppError::Analysis(format!(
-                "Ollama API 错误: {}",
-                response.status()
-            )));
+        if response.status().is_success() {
+            let result: serde_json::Value = response.json().await?;
+            return extract_ai_text(&result, "/message/content", "Ollama");
         }
 
-        let result: serde_json::Value = response.json().await?;
+        let chat_status = response.status();
+        let chat_error_text = response.text().await.unwrap_or_default();
+        if !matches!(
+            chat_status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(api_response_error("Ollama", chat_status, &chat_error_text));
+        }
+
+        log::info!(
+            "Ollama /api/chat 返回 {}，自动回退 /api/generate",
+            chat_status
+        );
+        let gen_url = format!("{base}/api/generate");
+        let gen_response = self
+            .client
+            .post(&gen_url)
+            .json(&json!({
+                "model": self.model,
+                "prompt": format!("{}\n\n{}", ai_system_prompt(self.locale), prompt),
+                "stream": false,
+                "options": {
+                    "temperature": 0.2,
+                    "seed": 42
+                },
+            }))
+            .send()
+            .await?;
+
+        if !gen_response.status().is_success() {
+            let status = gen_response.status();
+            let error_text = gen_response.text().await.unwrap_or_default();
+            return Err(api_response_error("Ollama", status, &error_text));
+        }
+
+        let result: serde_json::Value = gen_response.json().await?;
         extract_ai_text(&result, "/response", "Ollama")
     }
     fn openai_retry_token_budgets(&self) -> (u32, u32, u32) {
@@ -719,7 +763,13 @@ impl SummaryAnalyzer {
                 AppLocale::Ar => "لا تتوفر بيانات نشاط بالساعة".to_string(),
             });
 
-        let timeline = generate_activity_timeline(activities, self.locale);
+        // Prompt 使用按工作段聚合的紧凑摘要（通常 2-5KB），避免全天上千条明细撑爆本地模型上下文窗口。
+        let timeline = generate_session_timeline(activities, self.locale);
+        let timeline = if timeline.is_empty() {
+            empty_value(self.locale).to_string()
+        } else {
+            timeline
+        };
         let focus_metrics = crate::work_intelligence::compute_focus_metrics(activities);
         let focus_line =
             crate::work_intelligence::format_focus_metrics_for_prompt(&focus_metrics, self.locale);
@@ -1149,22 +1199,30 @@ impl Analyzer for SummaryAnalyzer {
         let ai_deadline = tokio::time::Instant::now() + self.ai_budget;
 
         // 统计区块：AI 编排顺序 + 用户偏好
-        // 有缓存顺序时直接用（记忆性），否则调 LLM 排序。
+        // 有缓存顺序时直接用（记忆性），否则调 LLM 排序（限制短超时，绝不挤占正文分析预算；
+        // 总预算过短时直接跳过排序，把全部预算留给正文分析）。
         let default_order = default_summary_order();
+        let order_budget = Duration::from_secs(20).min(self.ai_budget / 4);
+        let order_deadline = (tokio::time::Instant::now() + order_budget).min(ai_deadline);
         let (ai_order, order_to_cache) = if let Some(ref cached) = self.cached_ai_order {
             if !cached.is_empty() {
                 (Some(cached.clone()), None) // 用缓存，不需要存
-            } else {
-                let decided = tokio::time::timeout_at(ai_deadline, self.decide_block_order(stats))
-                    .await
-                    .unwrap_or(None);
+            } else if self.ai_budget >= Duration::from_secs(20) {
+                let decided =
+                    tokio::time::timeout_at(order_deadline, self.decide_block_order(stats))
+                        .await
+                        .unwrap_or(None);
                 (decided.clone(), decided) // 新排序，需要存
+            } else {
+                (None, None)
             }
-        } else {
-            let decided = tokio::time::timeout_at(ai_deadline, self.decide_block_order(stats))
+        } else if self.ai_budget >= Duration::from_secs(20) {
+            let decided = tokio::time::timeout_at(order_deadline, self.decide_block_order(stats))
                 .await
                 .unwrap_or(None);
             (decided.clone(), decided)
+        } else {
+            (None, None)
         };
         let ordered = match &ai_order {
             Some(order) => merge_ai_order(order, &default_order),
@@ -1210,21 +1268,43 @@ impl Analyzer for SummaryAnalyzer {
         .await
         {
             Ok(Ok(content)) if !content.is_empty() => (content, true, None),
-            Ok(Ok(_)) => (
-                self.generate_fallback_ai_content(&apps_list),
-                false,
-                Some(empty_ai_fallback_reason(locale)),
-            ),
-            Ok(Err(error)) => (
-                self.generate_fallback_ai_content(&apps_list),
-                false,
-                Some(request_ai_fallback_reason(locale, &error.to_string())),
-            ),
-            Err(_) => (
-                self.generate_fallback_ai_content(&apps_list),
-                false,
-                Some(request_ai_fallback_reason(locale, "request timeout")),
-            ),
+            Ok(Ok(_)) => {
+                log::warn!(
+                    "日报 AI 分析返回空内容，回退到基础模板 (provider={:?}, model={})",
+                    self.provider,
+                    self.model
+                );
+                (
+                    self.generate_fallback_ai_content(&apps_list),
+                    false,
+                    Some(empty_ai_fallback_reason(locale)),
+                )
+            }
+            Ok(Err(error)) => {
+                log::warn!(
+                    "日报 AI 分析失败，回退到基础模板 (provider={:?}, model={}): {error}",
+                    self.provider,
+                    self.model
+                );
+                (
+                    self.generate_fallback_ai_content(&apps_list),
+                    false,
+                    Some(request_ai_fallback_reason(locale, &error.to_string())),
+                )
+            }
+            Err(_) => {
+                log::warn!(
+                    "日报 AI 分析超时 ({:?})，回退到基础模板 (provider={:?}, model={})",
+                    self.ai_budget,
+                    self.provider,
+                    self.model
+                );
+                (
+                    self.generate_fallback_ai_content(&apps_list),
+                    false,
+                    Some(request_ai_fallback_reason(locale, "request timeout")),
+                )
+            }
         };
 
         let mut ai_section = format_section_heading(locale, section_count + 1, ai_analysis_title);
@@ -1549,5 +1629,83 @@ mod tests {
             .contains("<!-- WR_BLOCK_START:AI_ANALYSIS -->"));
         assert!(report.content.contains("## 四、AI 分析"));
         assert!(report.content.contains("<!-- WR_BLOCK_END:AI_ANALYSIS -->"));
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for (status_line, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("").to_string();
+                paths.push(first_line);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            paths
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn ollama日报优先走_api_chat_并支持尾斜杠与_404回退_api_generate() {
+        let (base_chat, handle_chat) = spawn_mock_http_server(vec![(
+            "200 OK",
+            r####"{"message":{"role":"assistant","content":"### 观察\n一切正常"}}"####,
+        )])
+        .await;
+        let mut analyzer = test_analyzer(AppLocale::ZhCn);
+        analyzer.provider = AiProvider::Ollama;
+        analyzer.endpoint = format!("{base_chat}/v1/");
+        analyzer.model = "gemma3".to_string();
+
+        let text = analyzer.generate_with_ollama("test prompt").await.unwrap();
+        assert_eq!(text, "### 观察\n一切正常");
+        let chat_paths = handle_chat.await.unwrap();
+        assert_eq!(chat_paths.len(), 1);
+        assert!(chat_paths[0].starts_with("POST /api/chat "));
+
+        // 404 时应自动回退 /api/generate
+        let (base_fb, handle_fb) = spawn_mock_http_server(vec![
+            ("404 Not Found", r#"{"error":"not found"}"#),
+            ("200 OK", r#"{"response":"回退成功"}"#),
+        ])
+        .await;
+        analyzer.endpoint = format!("{base_fb}/");
+        let fallback_text = analyzer.generate_with_ollama("test prompt").await.unwrap();
+        assert_eq!(fallback_text, "回退成功");
+        let fb_paths = handle_fb.await.unwrap();
+        assert!(fb_paths[0].starts_with("POST /api/chat "));
+        assert!(fb_paths[1].starts_with("POST /api/generate "));
+
+        // 非 404/405 服务端错误应保留错误正文用于诊断，并映射为服务返回错误
+        let (base_err, _handle_err) = spawn_mock_http_server(vec![(
+            "500 Internal Server Error",
+            r#"{"error":"model requires more system memory"}"#,
+        )])
+        .await;
+        analyzer.endpoint = base_err;
+        let err = analyzer
+            .generate_with_ollama("test prompt")
+            .await
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("HTTP 500"));
+        assert!(err_msg.contains("more system memory"));
+        assert_eq!(
+            request_ai_fallback_reason(AppLocale::ZhCn, &err_msg),
+            "服务返回错误，已回退到基础模板"
+        );
     }
 }

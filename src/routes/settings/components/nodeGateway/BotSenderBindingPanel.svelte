@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import { t } from '$lib/i18n/index.ts';
   import { invoke } from '@tauri-apps/api/core';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
 
   type BotSenderPlatform = 'feishu' | 'dingtalk' | 'wecom';
 
@@ -70,7 +71,9 @@
     } catch (e) {
       if (destroyed || seq !== loadSeq) return;
       messageType = 'error';
-      message = t('nodeGatewayPage.senderBindingFailed', { error: String(e) });
+      message = t('nodeGatewayPage.senderBindingFailed', {
+        error: formatUserError(e, t('common.loadFailedRetry')),
+      });
     }
   }
 
@@ -86,7 +89,9 @@
     } catch (e) {
       if (destroyed) return;
       messageType = 'error';
-      message = t('nodeGatewayPage.senderBindingFailed', { error: String(e) });
+      message = t('nodeGatewayPage.senderBindingFailed', {
+        error: formatUserError(e, t('common.loadFailedRetry')),
+      });
     } finally {
       busy = false;
     }
@@ -113,7 +118,9 @@
     } catch (e) {
       if (destroyed) return;
       messageType = 'error';
-      message = t('nodeGatewayPage.senderBindingFailed', { error: String(e) });
+      message = t('nodeGatewayPage.senderBindingFailed', {
+        error: formatUserError(e, t('common.loadFailedRetry')),
+      });
     } finally {
       busy = false;
       resetConfirmClear();

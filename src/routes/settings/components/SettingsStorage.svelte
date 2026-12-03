@@ -2,6 +2,7 @@
   import { createEventDispatcher, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
+  import { relaunch } from '@tauri-apps/plugin-process';
   import { cache } from '../../../lib/stores/cache.ts';
   import { locale, t } from '$lib/i18n/index.ts';
   import { showToast } from '$lib/stores/toast.ts';
@@ -206,6 +207,23 @@
   let isCreatingBackup = false;
   let isRestoringBackup = false;
   let restoreRestartPending = false;
+  let relaunchingAfterRestore = false;
+
+  async function relaunchAfterRestore() {
+    if (relaunchingAfterRestore) return;
+    relaunchingAfterRestore = true;
+    try {
+      await relaunch();
+    } catch (e) {
+      relaunchingAfterRestore = false;
+      showToast(
+        t('settingsGeneral.permissionsRelaunchFailed', {
+          error: formatUserError(e, t('common.loadFailedRetry')),
+        }),
+        'error',
+      );
+    }
+  }
 
   async function runExportActivities() {
     if (isExportingData) return;
@@ -436,7 +454,7 @@
       cache.clear();
       dispatch('clearCache');
     } catch (e) {
-      showToast(t('settingsStorage.clearFailed', { error: e }), 'error');
+      showToast(t('settingsStorage.clearFailed', { error: formatUserError(e, t('common.loadFailedRetry')) }), 'error');
     } finally {
       isClearing = false;
     }
@@ -472,7 +490,7 @@
       showToast(t('settingsStorage.migrated'), 'success');
       dispatch('dataDirChanged', result);
     } catch (e) {
-      showToast(t('settingsStorage.migrateFailed', { error: e }), 'error');
+      showToast(t('settingsStorage.migrateFailed', { error: formatUserError(e, t('common.loadFailedRetry')) }), 'error');
     } finally {
       isMigrating = false;
     }
@@ -500,7 +518,7 @@
     try {
       await invoke<void>('open_data_dir');
     } catch (e) {
-      showToast(t('settingsStorage.openDirFailed', { error: e }), 'error');
+      showToast(t('settingsStorage.openDirFailed', { error: formatUserError(e, t('common.loadFailedRetry')) }), 'error');
     }
   }
 
@@ -528,7 +546,7 @@
       cleanupCandidateDir = '';
       showToast(t('settingsStorage.oldDirCleaned'), 'success');
     } catch (e) {
-      showToast(t('settingsStorage.cleanupOldFailed', { error: e }), 'error');
+      showToast(t('settingsStorage.cleanupOldFailed', { error: formatUserError(e, t('common.loadFailedRetry')) }), 'error');
     } finally {
       isCleaningPreviousDir = false;
     }
@@ -655,7 +673,7 @@
               if (!destroyed) {
                 handleChange();
               }
-              showToast(String(e), 'error');
+              showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
             }
           } finally {
             inFlightPollingInterval = null;
@@ -824,6 +842,7 @@
 
   function clearDailyReportExportDir() {
     config.daily_report_export_dir = null;
+    config.daily_report_auto_export = false;
     handleChange();
   }
 
@@ -875,7 +894,7 @@
       gitPreviewLoaded = true;
     } catch (e) {
       if (reqId !== gitPreviewRequestId) return;
-      gitPreviewError = String(e);
+      gitPreviewError = formatUserError(e, t('common.loadFailedRetry'));
       gitPreviewResults = [];
       gitPreviewLoaded = false;
     } finally {
@@ -897,15 +916,15 @@
       });
       showToast(result, 'success');
     } catch (e) {
-      showToast(t('settingsStorage.testConnectionFailed', { error: e }), 'error');
+      showToast(t('settingsStorage.testConnectionFailed', { error: formatUserError(e, t('common.loadFailedRetry')) }), 'error');
     } finally {
       isTestingRemote = false;
     }
   }
 
-  // 计算存储使用百分比
-  $: usagePercent = storageStats 
-    ? Math.min(Math.round((storageStats.total_size_mb / storageStats.storage_limit_mb) * 100), 100) 
+  // 计算存储使用百分比（配额为 0 或异常值时安全回落为 0，避免出现 NaN / Infinity）
+  $: usagePercent = storageStats && storageStats.storage_limit_mb > 0
+    ? Math.min(Math.round((storageStats.total_size_mb / storageStats.storage_limit_mb) * 100), 100)
     : 0;
 
   // 使用量颜色
@@ -1483,6 +1502,7 @@
             <input
               type="text"
               bind:value={config.remote_storage.s3.endpoint}
+              on:input={handleChange}
               on:blur={handleChange}
               class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
               placeholder={t('settingsStorage.s3EndpointHint')}
@@ -1493,6 +1513,7 @@
             <input
               type="text"
               bind:value={config.remote_storage.s3.bucket}
+              on:input={handleChange}
               on:blur={handleChange}
               class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
               placeholder="my-bucket"
@@ -1508,6 +1529,7 @@
                 <input
                   type="text"
                   bind:value={config.remote_storage.s3.access_key}
+                  on:input={handleChange}
                   on:blur={handleChange}
                   class="w-full rounded-md bg-white/80 px-3 py-1.5 pr-8 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
                   placeholder="Access Key"
@@ -1517,6 +1539,7 @@
                 <input
                   type="password"
                   bind:value={config.remote_storage.s3.access_key}
+                  on:input={handleChange}
                   on:blur={handleChange}
                   class="w-full rounded-md bg-white/80 px-3 py-1.5 pr-8 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
                   placeholder="Access Key"
@@ -1544,6 +1567,7 @@
                 <input
                   type="text"
                   bind:value={config.remote_storage.s3.secret_key}
+                  on:input={handleChange}
                   on:blur={handleChange}
                   class="w-full rounded-md bg-white/80 px-3 py-1.5 pr-8 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
                   placeholder="Secret Key"
@@ -1553,6 +1577,7 @@
                 <input
                   type="password"
                   bind:value={config.remote_storage.s3.secret_key}
+                  on:input={handleChange}
                   on:blur={handleChange}
                   class="w-full rounded-md bg-white/80 px-3 py-1.5 pr-8 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
                   placeholder="Secret Key"
@@ -1581,6 +1606,7 @@
             <input
               type="text"
               bind:value={config.remote_storage.s3.region}
+              on:input={handleChange}
               on:blur={handleChange}
               class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
               placeholder="us-east-1"
@@ -1591,6 +1617,7 @@
             <input
               type="text"
               bind:value={config.remote_storage.s3.path_prefix}
+              on:input={handleChange}
               on:blur={handleChange}
               class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
               placeholder={t('settingsStorage.s3PathPrefixHint')}
@@ -1603,6 +1630,7 @@
           <input
             type="text"
             bind:value={config.remote_storage.s3.public_url_base}
+            on:input={handleChange}
             on:blur={handleChange}
             class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
             placeholder={t('settingsStorage.s3PublicUrlBaseHint')}
@@ -1640,6 +1668,7 @@
           <input
             type="text"
             bind:value={config.remote_storage.webdav.url}
+            on:input={handleChange}
             on:blur={handleChange}
             class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
             placeholder={t('settingsStorage.webdavUrlHint')}
@@ -1652,6 +1681,7 @@
             <input
               type="text"
               bind:value={config.remote_storage.webdav.username}
+              on:input={handleChange}
               on:blur={handleChange}
               class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
               placeholder="username"
@@ -1664,6 +1694,7 @@
                 <input
                   type="text"
                   bind:value={config.remote_storage.webdav.password}
+                  on:input={handleChange}
                   on:blur={handleChange}
                   class="w-full rounded-md bg-white/80 px-3 py-1.5 pr-8 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
                   placeholder="password"
@@ -1673,6 +1704,7 @@
                 <input
                   type="password"
                   bind:value={config.remote_storage.webdav.password}
+                  on:input={handleChange}
                   on:blur={handleChange}
                   class="w-full rounded-md bg-white/80 px-3 py-1.5 pr-8 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
                   placeholder="password"
@@ -1700,6 +1732,7 @@
           <input
             type="text"
             bind:value={config.remote_storage.webdav.path_prefix}
+            on:input={handleChange}
             on:blur={handleChange}
             class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
             placeholder={t('settingsStorage.webdavPathPrefixHint')}
@@ -1711,6 +1744,7 @@
           <input
             type="text"
             bind:value={config.remote_storage.webdav.public_url_base}
+            on:input={handleChange}
             on:blur={handleChange}
             class="mt-0.5 w-full rounded-md bg-white/80 px-3 py-1.5 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
             placeholder={t('settingsStorage.webdavPublicUrlBaseHint')}
@@ -1862,9 +1896,24 @@
           disabled={isCreatingBackup || isRestoringBackup || restoreRestartPending || restoreLocked}
           class="settings-action-secondary disabled:opacity-50"
         >
-          {isRestoringBackup || restoreRestartPending || restoreLocked ? t('settingsStorage.restoringBackup') : t('settingsStorage.restoreBackupBtn')}
+          {isRestoringBackup ? t('settingsStorage.restoringBackup') : t('settingsStorage.restoreBackupBtn')}
         </button>
+        {#if restoreRestartPending}
+          <button
+            type="button"
+            on:click={relaunchAfterRestore}
+            disabled={relaunchingAfterRestore}
+            class="settings-action-primary disabled:opacity-50"
+          >
+            {relaunchingAfterRestore ? t('settingsGeneral.permissionsRestarting') : t('settingsGeneral.permissionsRestart')}
+          </button>
+        {/if}
       </div>
+      {#if restoreRestartPending}
+        <p class="text-xs text-amber-600 dark:text-amber-400" role="status">
+          {t('settingsStorage.restoreRestartNotice')}
+        </p>
+      {/if}
     </div>
   </div>
 </div>

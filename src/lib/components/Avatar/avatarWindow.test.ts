@@ -117,9 +117,9 @@ test('设置页应在顶部单独展示权限区，并将背景外观放入独�
   assert.match(settingsSource, /invoke(?:<[^>]+>)?\('get_runtime_platform'\)/);
   assert.match(settingsSource, /activeTab === 'avatar'/);
   assert.match(settingsSource, /activeTab === 'appearance'/);
-  assert.match(settingsSource, /<SettingsAvatar bind:config on:change=\{\(\) => dirty = true\} \/>/);
+  assert.match(settingsSource, /<SettingsAvatar bind:config on:change=\{handleSettingsChange\} \/>/);
   assert.match(settingsSource, /<SettingsAppearance bind:config mode="background-only" on:change=\{handleSettingsChange\} \/>/);
-  assert.match(settingsSource, /\{#if settingsRuntimePlatform === 'macos'\}/);
+  assert.match(settingsSource, /\{#if settingsRuntimePlatform === 'macos' \|\| settingsRuntimePlatform === 'linux'\}/);
   assert.match(settingsSource, /<SettingsSystem \/>/);
   assert.match(settingsSource, /settings-top-status-zone/);
   assert.doesNotMatch(generalSource, /import SettingsAppearance/);
@@ -416,7 +416,7 @@ test('Linux 外观设置页应展示桌宠联动能力，并区分完整联动�
   assert.match(i18nSource, /avatarGnomeExtensionRelogin/);
 });
 
-test('设置页顶部权限区仅在 macOS 显示，并提供 mac 权限跳转', () => {
+test('设置页顶部权限区应在 macOS 与 Linux 显示，并提供 mac 权限跳转与 Linux 扩展引导', () => {
   const settingsSource = readFileSync(new URL('../../../routes/settings/Settings.svelte', import.meta.url), 'utf8');
   const systemSource = readFileSync(new URL('../../../routes/settings/components/SettingsSystem.svelte', import.meta.url), 'utf8');
   const i18nSource = readFileSync(new URL('../../../lib/i18n/locales/zh-CN.ts', import.meta.url), 'utf8');
@@ -425,7 +425,7 @@ test('设置页顶部权限区仅在 macOS 显示，并提供 mac 权限跳转',
   const mainSource = readFileSync(new URL('../../../../src-tauri/src/main.rs', import.meta.url), 'utf8');
   const handlerSource = readFileSync(new URL('../../../../src-tauri/src/commands/mod.rs', import.meta.url), 'utf8');
 
-  assert.match(settingsSource, /\{#if settingsRuntimePlatform === 'macos'\}/);
+  assert.match(settingsSource, /\{#if settingsRuntimePlatform === 'macos' \|\| settingsRuntimePlatform === 'linux'\}/);
   assert.match(settingsSource, /<SettingsSystem \/>/);
   assert.match(settingsSource, /settings-top-status-zone/);
   assert.match(systemSource, /invoke(?:<[^>]+>)?\('check_permissions'\)/);

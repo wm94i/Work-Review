@@ -128,6 +128,7 @@
   let restoringBackup = false;
   let saveConfigPromise: Promise<void> | null = null;
   let error: string | null = null;
+  let saveError: string | null = null;
   let success = false;
   let providers: AiProvider[] = [];
   let runningApps: string[] = [];
@@ -703,7 +704,7 @@
     if (saveConfigPromise) return saveConfigPromise;
     const currentConfig = config;
     saving = true;
-    error = null;
+    saveError = null;
     success = false;
 
     const run = (async () => {
@@ -725,7 +726,8 @@
           successTimer = null;
         }, 3000);
       } catch (e) {
-        error = formatUserError(e, t('common.loadFailedRetry'));
+        saveError = formatUserError(e, t('common.saveFailedRetry'));
+        showToast(saveError, 'error');
       } finally {
         saving = false;
       }
@@ -758,12 +760,23 @@
       && detail !== null
       && 'autosaved' in detail
       && detail.autosaved === true;
+    const fullConfigSaved = typeof detail === 'object'
+      && detail !== null
+      && 'fullConfigSaved' in detail
+      && detail.fullConfigSaved === true;
     if (autosaved) {
-      if (config && !dirty) {
+      if (fullConfigSaved) {
+        dirty = false;
+        saveError = null;
+        if (config) {
+          cache.setConfig({ ...config });
+        }
+      } else if (config && !dirty) {
         cache.setConfig({ ...config });
       }
     } else {
       dirty = true;
+      saveError = null;
     }
   }
 
@@ -776,6 +789,7 @@
       config = freshConfig;
       dirty = false;
       error = null;
+      saveError = null;
       cache.setConfig(freshConfig);
     } catch (e) {
       console.error('恢复已保存配置失败:', e);
@@ -913,7 +927,20 @@
     </div>
   {:else if config}
     <div class="w-full settings-editorial-board page-axis-operation">
-      {#if settingsRuntimePlatform === 'macos'}
+      {#if saveError}
+        <div class="page-banner-error mb-4" role="alert">
+          <div>
+            <p class="font-semibold">{t('settings.saveError')}</p>
+            <p class="text-sm mt-1">{saveError}</p>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" on:click={saveConfig} disabled={saving || restoringBackup} class="page-action-brand">{t('settings.retry')}</button>
+            <button type="button" on:click={() => (saveError = null)} class="page-control-btn" aria-label={t('window.close')}>×</button>
+          </div>
+        </div>
+      {/if}
+
+      {#if settingsRuntimePlatform === 'macos' || settingsRuntimePlatform === 'linux'}
         <div class="settings-card settings-top-status-zone">
           <SettingsSystem />
         </div>
@@ -971,7 +998,7 @@
               <span class="settings-scroll-section-title">{t('settings.tabs.general')}</span>
               <span class="settings-scroll-section-line" aria-hidden="true"></span>
             </div>
-            <SettingsGeneral bind:config on:change={() => dirty = true} />
+            <SettingsGeneral bind:config runtimePlatform={settingsRuntimePlatform} on:change={handleSettingsChange} />
           </section>
 
           <section
@@ -1014,7 +1041,7 @@
               <span class="settings-scroll-section-title">{t('settings.tabs.avatar')}</span>
               <span class="settings-scroll-section-line" aria-hidden="true"></span>
             </div>
-            <SettingsAvatar bind:config on:change={() => dirty = true} />
+            <SettingsAvatar bind:config on:change={handleSettingsChange} />
           </section>
 
           <section
@@ -1045,6 +1072,7 @@
               {runningApps}
               {recentApps}
               on:change={handleSettingsChange}
+              on:toast={handleChildToast}
               on:refresh-apps={() => { loadRunningApps(); loadRecentApps(); }}
             />
           </section>

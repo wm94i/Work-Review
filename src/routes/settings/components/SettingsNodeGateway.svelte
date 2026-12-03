@@ -2,6 +2,7 @@
   import { createEventDispatcher, onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { locale, t } from '$lib/i18n/index.ts';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
   import CollapsibleSection from '../../../lib/components/CollapsibleSection.svelte';
 
   import McpServerPanel from './nodeGateway/McpServerPanel.svelte';
@@ -90,7 +91,7 @@
   export let dataDir: string;
 
   const dispatch = createEventDispatcher<{
-    change: NodeGatewayConfig | { autosaved: true };
+    change: NodeGatewayConfig | { autosaved: true; fullConfigSaved?: boolean };
     toast: ToastDetail;
   }>();
   $: currentLocale = $locale;
@@ -101,6 +102,7 @@
   let wecomBotStatus: WecomBotStatus | null = null;
   let loading = true;
   let saving = false;
+  let saveQueued = false;
   let tgStatusPollId: ReturnType<typeof setInterval> | null = null;
   let wecomStatusPollId: ReturnType<typeof setInterval> | null = null;
 
@@ -255,42 +257,71 @@
   }
 
   async function persistConfig() {
-    saving = true;
-    normalizeConfig();
-    try {
-      await invoke<void>('save_config', { config });
-      if (destroyed) return;
-      dispatch('change', { autosaved: true });
-      // Reload status after save
-      const [node, local, tg, wecom] = await Promise.all([
-        invoke<NodeGatewayStatus>('get_node_gateway_status'),
-        invoke<LocalApiStatus>('get_localhost_api_status'),
-        invoke<TelegramBotStatus>('get_telegram_bot_status'),
-        invoke<WecomBotStatus>('get_wecom_bot_status'),
-      ]);
-      if (destroyed) return;
-      nodeStatus = node;
-      localStatus = local;
-      tgBotStatus = tg;
-      wecomBotStatus = wecom;
-      if (config.wecom_bot_enabled) {
-        startWecomStatusPolling();
-      }
-    } catch (e) {
-      if (!destroyed) {
-        dispatch('toast', { message: t('nodeGatewayPage.saveFailed', { error: e }), type: 'error' });
-      }
+    if (saving) {
+      saveQueued = true;
+      return;
     }
-    if (!destroyed) {
-      saving = false;
+    saving = true;
+    try {
+      do {
+        saveQueued = false;
+        normalizeConfig();
+        const snapshot = JSON.stringify(config);
+        try {
+          await invoke<void>('save_config', { config });
+          if (destroyed) return;
+          if (!saveQueued && JSON.stringify(config) === snapshot) {
+            dispatch('change', { autosaved: true, fullConfigSaved: true });
+          } else if (!saveQueued) {
+            dispatch('change', config);
+          }
+        } catch (e) {
+          if (!destroyed) {
+            dispatch('change', config);
+            dispatch('toast', {
+              message: t('nodeGatewayPage.saveFailed', {
+                error: formatUserError(e, t('common.saveFailedRetry')),
+              }),
+              type: 'error',
+            });
+          }
+          continue;
+        }
+        // Reload status after save（状态查询失败不再误报保存失败或回退 dirty 状态）
+        try {
+          const [node, local, tg, wecom] = await Promise.all([
+            invoke<NodeGatewayStatus>('get_node_gateway_status'),
+            invoke<LocalApiStatus>('get_localhost_api_status'),
+            invoke<TelegramBotStatus>('get_telegram_bot_status'),
+            invoke<WecomBotStatus>('get_wecom_bot_status'),
+          ]);
+          if (destroyed) return;
+          nodeStatus = node;
+          localStatus = local;
+          tgBotStatus = tg;
+          wecomBotStatus = wecom;
+          if (config.wecom_bot_enabled) {
+            startWecomStatusPolling();
+          }
+        } catch (e) {
+          console.error('保存后刷新接入管理状态失败:', e);
+        }
+      } while (saveQueued && !destroyed);
+    } finally {
+      if (!destroyed) {
+        saving = false;
+      }
     }
   }
 
   function handleToast(e: CustomEvent<ToastDetail>) {
     dispatch('toast', e.detail);
   }
+  function handleDirty() {
+    dispatch('change', config);
+  }
   function handleSave() {
-    persistConfig();
+    void persistConfig();
   }
   function handleReloadStatus() {
     loadStatus();
@@ -340,6 +371,7 @@
             {config}
             {localStatus}
             {saving}
+            on:change={handleDirty}
             on:save={handleSave}
             on:reloadStatus={handleReloadStatus}
             on:toast={handleToast}
@@ -434,9 +466,9 @@
       <!-- 分组 3：高级（默认收起） -->
       <CollapsibleSection title={t('nodeGatewayPage.groupAdvanced')} storageKey="settings.node.advanced">
         <div class="space-y-4">
-          <DeviceIdentityPanel {config} {nodeStatus} />
+          <DeviceIdentityPanel {config} {nodeStatus} on:change={handleDirty} on:save={handleSave} />
           {#if config.telegram_bot_enabled || config.feishu_bot_enabled || config.wecom_bot_enabled || config.dingtalk_bot_enabled}
-            <DeviceRegistryPanel {config} {localStatus} on:save={handleSave} />
+            <DeviceRegistryPanel {config} {localStatus} on:change={handleDirty} on:save={handleSave} />
           {/if}
           {#if config.localhost_api_enabled}
             <ApiExamplesPanel {localStatus} on:toast={handleToast} />

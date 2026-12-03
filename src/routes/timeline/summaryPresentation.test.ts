@@ -70,6 +70,17 @@ test('时段摘要应拆出主摘要和副摘要', () => {
   assert.equal(getSecondarySummary(source), '并完成了回归验证。');
 });
 
+test('英文时段摘要应保留域名并使用英文逗号与句号拼接', () => {
+  const source = 'Used VS Code for 30m, visited github.com, topics: rust, svelte';
+
+  assert.equal(getPrimarySummary(source), 'Used VS Code for 30m, visited github.com');
+  assert.equal(getSecondarySummary(source), 'topics: rust, svelte.');
+
+  const multiSentence = 'Reviewed pull requests on github.com. Updated release notes and verified builds.';
+  assert.equal(getPrimarySummary(multiSentence), 'Reviewed pull requests on github.com');
+  assert.equal(getSecondarySummary(multiSentence), 'Updated release notes and verified builds.');
+});
+
 test('展开时段摘要时应只展示完整正文，不重复已经展示的主摘要', () => {
   const source = '上午主要处理日报生成逻辑，补齐了状态提示，并完成了回归验证。';
 

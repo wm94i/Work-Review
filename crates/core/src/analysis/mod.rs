@@ -109,6 +109,70 @@ pub fn append_custom_prompt_for_locale(
     }
 }
 
+/// 判断端点主机名是否为本机回环地址（localhost / *.localhost / 127.x / ::1）。
+pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".localhost") {
+        return true;
+    }
+    clean.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
+}
+
+/// 构造日报/模型分析 HTTP 客户端：本机回环端点禁用系统代理，避免 Clash/v2ray 等拦截 localhost 返回 502/504。
+pub fn build_analysis_http_client(endpoint: &str, timeout: Duration) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10));
+    if is_loopback_endpoint(endpoint) {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// 规范化 Ollama 基础端点：去除首尾空白、末尾 `/` 以及误粘贴的 `/api/chat`、`/api/generate`、
+/// `/api/tags`、`/api/show`、`/api/version`、`/v1/chat/completions`、`/chat/completions`、`/v1` 后缀。
+pub fn normalize_ollama_base_endpoint(endpoint: &str) -> String {
+    let mut base = endpoint.trim().trim_end_matches('/');
+    loop {
+        let mut changed = false;
+        for suffix in [
+            "/api/chat",
+            "/api/generate",
+            "/api/tags",
+            "/api/show",
+            "/api/version",
+            "/v1/chat/completions",
+            "/chat/completions",
+            "/v1",
+        ] {
+            if let Some(stripped) = base.strip_suffix(suffix) {
+                base = stripped.trim_end_matches('/');
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    base.to_string()
+}
+
 /// 创建分析器
 #[allow(clippy::too_many_arguments)]
 pub fn create_analyzer(
@@ -645,16 +709,32 @@ pub fn generate_session_timeline(
     // 按时间正序排列（build_work_sessions 默认倒序）
     sessions.sort_by_key(|s| s.start_timestamp);
 
+    // 限制传入 LLM 的工作段上限，避免长天/高频切换时超过本地模型上下文窗口。
+    const MAX_PROMPT_SESSIONS: usize = 60;
+    let total_sessions = sessions.len();
+    let truncated = total_sessions > MAX_PROMPT_SESSIONS;
+    let selected_sessions: Vec<&crate::work_intelligence::WorkSession> = if truncated {
+        let mut indexed: Vec<(usize, &crate::work_intelligence::WorkSession)> =
+            sessions.iter().enumerate().collect();
+        // 保留时长最长的 60 个工作段，再按原始时间顺序恢复，兼顾重点与全天节奏。
+        indexed.sort_by(|a, b| b.1.duration.cmp(&a.1.duration).then_with(|| a.0.cmp(&b.0)));
+        indexed.truncate(MAX_PROMPT_SESSIONS);
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, s)| s).collect()
+    } else {
+        sessions.iter().collect()
+    };
+
     let header_label = match locale {
-        AppLocale::ZhCn => format!("### 工作段（{}段）", sessions.len()),
-        AppLocale::ZhTw => format!("### 工作段（{}段）", sessions.len()),
-        AppLocale::En => format!("### Work Sessions ({})", sessions.len()),
-        AppLocale::Ar => format!("### جلسات العمل ({})", sessions.len()),
+        AppLocale::ZhCn => format!("### 工作段（{}段）", total_sessions),
+        AppLocale::ZhTw => format!("### 工作段（{}段）", total_sessions),
+        AppLocale::En => format!("### Work Sessions ({})", total_sessions),
+        AppLocale::Ar => format!("### جلسات العمل ({})", total_sessions),
     };
 
     let mut lines = vec![header_label];
 
-    for session in &sessions {
+    for session in selected_sessions {
         let start = format_hhmm(session.start_timestamp);
         let end = format_hhmm(session.end_timestamp);
         let dur = format_duration_for_locale(session.duration, locale);
@@ -685,6 +765,23 @@ pub fn generate_session_timeline(
             "{}-{} ({}) {} | {} | {}",
             start, end, dur, session.intent_label, apps, context
         ));
+    }
+
+    if truncated {
+        lines.push(match locale {
+            AppLocale::ZhCn => {
+                format!("（注：全天共 {total_sessions} 个工作段，已精选最主要的 {MAX_PROMPT_SESSIONS} 段用于分析）")
+            }
+            AppLocale::ZhTw => {
+                format!("（註：全天共 {total_sessions} 個工作段，已精選最主要的 {MAX_PROMPT_SESSIONS} 段用於分析）")
+            }
+            AppLocale::En => {
+                format!("(Note: {total_sessions} sessions recorded; top {MAX_PROMPT_SESSIONS} shown in chronological order)")
+            }
+            AppLocale::Ar => {
+                format!("(ملاحظة: تم تسجيل {total_sessions} جلسة؛ تم عرض أهم {MAX_PROMPT_SESSIONS} جلسة بترتيب زمني)")
+            }
+        });
     }
 
     lines.join("\n")
@@ -775,5 +872,40 @@ mod tests {
             translate_semantic_category_name("未知活动", AppLocale::En, &empty),
             "Unknown"
         );
+    }
+
+    #[test]
+    fn ollama端点规范化与回环识别应兼容尾斜杠与常见后缀() {
+        assert_eq!(
+            super::normalize_ollama_base_endpoint("http://localhost:11434/"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            super::normalize_ollama_base_endpoint("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            super::normalize_ollama_base_endpoint("http://localhost:11434/api/chat"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            super::normalize_ollama_base_endpoint("http://localhost:11434/api/generate"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            super::normalize_ollama_base_endpoint("http://localhost:11434/v1/api/chat"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            super::normalize_ollama_base_endpoint("http://localhost:11434/api/tags"),
+            "http://localhost:11434"
+        );
+        assert!(super::is_loopback_endpoint("http://localhost:11434"));
+        assert!(super::is_loopback_endpoint("http://localhost.:11434"));
+        assert!(super::is_loopback_endpoint(
+            "http://127.0.0.1:11434/api/chat"
+        ));
+        assert!(super::is_loopback_endpoint("http://[::1]:11434"));
+        assert!(!super::is_loopback_endpoint("https://api.openai.com/v1"));
     }
 }

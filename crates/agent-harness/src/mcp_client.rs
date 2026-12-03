@@ -385,7 +385,10 @@ fn validate_endpoint_config(endpoint: &str, allow_localhost: bool) -> Result<Str
     }
     let host = extract_authority_host(authority)
         .ok_or_else(|| "MCP Endpoint 缺少有效主机名".to_string())?;
-    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.ends_with('.') {
+        return Err("MCP Endpoint 主机名禁止包含末尾点（防 DNS 固定解析绕过）".to_string());
+    }
+    let host_clean = host.to_ascii_lowercase();
 
     // 拒绝纯数字/十六进制短写 IPv4（防 2130706433 / 0x7f000001 等字面量绕过）
     if host_clean.starts_with("0x") || host_clean.chars().all(|c| c.is_ascii_digit()) {
@@ -754,5 +757,12 @@ mod tests {
         assert!(left.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp端点校验应拒绝尾点域名防止固定解析绕过() {
+        let err = validate_endpoint_config("https://rebind.example.com./mcp", false)
+            .expect_err("尾点域名必须被拒绝");
+        assert!(err.contains("末尾点"));
     }
 }

@@ -39,7 +39,7 @@ fn format_duration_compact(seconds: i64) -> String {
 /// 中文分类名 → 英文 key（支持部分匹配）
 ///
 /// "开发" → "development", "通讯" → "communication", "browser" → "browser"
-fn resolve_category_key(input: &str) -> Option<String> {
+pub(crate) fn resolve_category_key(input: &str) -> Option<String> {
     let input = input.trim();
     if input.is_empty() {
         return None;
@@ -268,12 +268,23 @@ pub struct ActionBridge {
     pub run: Arc<dyn Fn(AssistantAction) -> ActionFuture + Send + Sync>,
 }
 
+/// 优先读取活动记录已持久化的分类（保留用户自定义分类规则与历史重算结果），空值时回退静态推断。
+fn effective_activity_category(activity: &work_review_core::database::Activity) -> String {
+    let stored = activity.category.trim();
+    if !stored.is_empty() {
+        stored.to_string()
+    } else {
+        categorize_app(&activity.app_name, &activity.window_title)
+    }
+}
+
 /// 用户确认结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmDecision {
     Approved,
     Denied,
     TimedOut,
+    Cancelled,
 }
 
 pub type ConfirmFuture =
@@ -1078,13 +1089,13 @@ fn search_memory_execute(ctx: &ToolContext, args: Value) -> Result<String, Strin
     let date_from = args["date_from"].as_str();
     let date_to = args["date_to"].as_str();
 
-    // 调用你项目里真实的数据库搜索函数
+    // 调用你项目里真实的数据库搜索函数：先超采再隐私过滤，避免被忽略/脱敏记录挤占有效命中数。
     let results = ctx
         .database
-        .search_memory(query, date_from, date_to, 8)
+        .search_memory(query, date_from, date_to, 24)
         .map_err(|e| format!("搜索失败: {e}"))?;
-    // 隐私过滤：剔除被忽略应用/排除域名的搜索结果——窗口标题会作为工具结果
-    // 发给云端 LLM，必须与其它工具一样遵守用户的隐私设置。
+    // 隐私过滤：剔除被忽略应用/排除域名/命中脱敏规则或摘要含受限内容的搜索结果——
+    // 窗口标题与摘要会作为工具结果发给云端 LLM，必须严格遵守当前隐私设置。
     let results: Vec<_> = results
         .into_iter()
         .filter(|r| {
@@ -1106,11 +1117,11 @@ fn search_memory_execute(ctx: &ToolContext, args: Value) -> Result<String, Strin
                     }
                 }
                 let title_lower = r.title.to_lowercase();
-                if ctx
-                    .excluded_domains
-                    .iter()
-                    .any(|ex| !ex.trim().is_empty() && title_lower.contains(&ex.to_lowercase()))
-                {
+                let excerpt_lower = r.excerpt.to_lowercase();
+                if ctx.excluded_domains.iter().any(|ex| {
+                    let ex = ex.trim().to_lowercase();
+                    !ex.is_empty() && (title_lower.contains(&ex) || excerpt_lower.contains(&ex))
+                }) {
                     return false;
                 }
             }
@@ -1128,10 +1139,22 @@ fn search_memory_execute(ctx: &ToolContext, args: Value) -> Result<String, Strin
                     // 命中脱敏/忽略规则的活动直接剔除，避免成为关键词探测预言机
                     return None;
                 }
+                if filter.text_mentions_restricted_content(
+                    &r.title,
+                    &ctx.ignored_apps,
+                    &ctx.excluded_domains,
+                ) || filter.text_mentions_restricted_content(
+                    &r.excerpt,
+                    &ctx.ignored_apps,
+                    &ctx.excluded_domains,
+                ) {
+                    return None;
+                }
                 work_review_core::privacy::sanitize_memory_item_for_external(filter, &mut r);
             }
             Some(r)
         })
+        .take(8)
         .collect();
 
     // 收集引用供前端展示"依据"（空结果无害，collect_references 内部去重）。
@@ -1249,7 +1272,7 @@ fn aggregate_stats_execute(ctx: &ToolContext, args: Value) -> Result<String, Str
     let mut category_durations: HashMap<String, i64> = HashMap::new();
 
     for activity in &activities {
-        let cat_key = categorize_app(&activity.app_name, &activity.window_title);
+        let cat_key = effective_activity_category(activity);
 
         // 应用分类过滤
         if let Some(ref filter) = category_filter {
@@ -1364,10 +1387,10 @@ fn category_search_execute(ctx: &ToolContext, args: Value) -> Result<String, Str
         .map_err(|e| format!("获取活动记录失败: {e}"))?;
     let activities = ctx.filter_activities(activities);
 
-    // 按分类过滤
+    // 按分类过滤（尊重已保存的自定义分类规则）
     let filtered: Vec<_> = activities
         .iter()
-        .filter(|a| categorize_app(&a.app_name, &a.window_title) == cat_key)
+        .filter(|a| effective_activity_category(a) == cat_key)
         .collect();
 
     let cn_name = get_category_name(&cat_key);
@@ -1446,11 +1469,11 @@ fn trend_comparison_execute(ctx: &ToolContext, args: Value) -> Result<String, St
         .map_err(|e| format!("获取时段B数据失败: {e}"))?;
     let activities_b = ctx.filter_activities(activities_b);
 
-    // 按分类聚合
+    // 按分类聚合（尊重已保存的自定义分类规则）
     let compute_cats = |acts: &[work_review_core::database::Activity]| -> HashMap<String, i64> {
         let mut map: HashMap<String, i64> = HashMap::new();
         for a in acts {
-            let cat = categorize_app(&a.app_name, &a.window_title);
+            let cat = effective_activity_category(a);
             *map.entry(cat).or_insert(0) += a.duration;
         }
         map
@@ -2388,17 +2411,42 @@ fn get_work_sessions_parameters() -> Value {
     })
 }
 
-/// get_insights — 读取系统夜间合成的工作洞察
+/// get_insights — 读取系统夜间合成的工作洞察（按当前隐私规则过滤并脱敏）
 fn get_insights_execute(ctx: &ToolContext, _args: Value) -> Result<String, String> {
     let insights = ctx
         .database
-        .get_active_insights(10)
+        .get_active_insights(20)
         .map_err(|e| format!("读取洞察失败: {e}"))?;
-    if insights.is_empty() {
+    let filtered: Vec<_> = insights
+        .into_iter()
+        .filter_map(|mut ins| {
+            if let Some(filter) = &ctx.runtime.privacy_filter {
+                if filter.text_mentions_restricted_content(
+                    &ins.content,
+                    &ctx.ignored_apps,
+                    &ctx.excluded_domains,
+                ) {
+                    return None;
+                }
+                ins.content = filter.filter_embedding_text(&ins.content);
+            } else {
+                let lower = ins.content.to_lowercase();
+                if ctx.excluded_domains.iter().any(|ex| {
+                    let ex = ex.trim().to_lowercase();
+                    !ex.is_empty() && lower.contains(&ex)
+                }) {
+                    return None;
+                }
+            }
+            Some(ins)
+        })
+        .take(10)
+        .collect();
+    if filtered.is_empty() {
         return Ok("暂无已合成的工作洞察（系统每晚在工作结束后自动合成）。".to_string());
     }
-    let mut lines = vec![format!("已合成的工作洞察（{} 条）：", insights.len())];
-    for ins in &insights {
+    let mut lines = vec![format!("已合成的工作洞察（{} 条）：", filtered.len())];
+    for ins in &filtered {
         lines.push(format!(
             "  - [{}] {}（置信度 {:.0}%，👍{} 👎{}，{}）",
             ins.insight_type,
@@ -2647,7 +2695,11 @@ fn get_daily_report_execute(ctx: &ToolContext, args: Value) -> Result<String, St
     {
         Some(report) => {
             let content = match &ctx.runtime.privacy_filter {
-                Some(filter) => filter.filter_text(&report.content),
+                Some(filter) => filter.sanitize_report_or_summary_text(
+                    &report.content,
+                    &ctx.ignored_apps,
+                    &ctx.excluded_domains,
+                ),
                 None => report.content,
             };
             Ok(format!(
@@ -2752,23 +2804,34 @@ fn get_hourly_summaries_execute(ctx: &ToolContext, args: Value) -> Result<String
         return Ok(format!("{date} 暂无已生成的小时摘要。"));
     }
 
-    let mut lines = vec![format!("{date} 按小时摘要（共 {} 条）：", summaries.len())];
+    let mut item_lines = Vec::new();
     for item in summaries {
-        let mut summary_text = item.summary;
-        let mut main_apps = item.main_apps;
-        if let Some(filter) = &ctx.runtime.privacy_filter {
-            summary_text = filter.filter_text(&summary_text);
-            main_apps = filter.filter_text(&main_apps);
-        }
-        // 若主要应用命中忽略应用名单，跳过该小时条目避免暴露敏感应用名
+        // 先基于原始 main_apps 检查忽略应用名单，再按当前隐私规则过滤关键词/域名并脱敏
         if !ctx.ignored_apps.is_empty()
-            && main_apps.split([',', '、']).any(|app| {
+            && item.main_apps.split([',', '、']).any(|app| {
                 work_review_core::privacy::matches_ignored_app(app.trim(), &ctx.ignored_apps)
             })
         {
             continue;
         }
-        lines.push(format!(
+        let mut summary_text = item.summary;
+        let mut main_apps = item.main_apps;
+        if let Some(filter) = &ctx.runtime.privacy_filter {
+            if filter.text_mentions_restricted_content(
+                &summary_text,
+                &ctx.ignored_apps,
+                &ctx.excluded_domains,
+            ) || filter.text_mentions_restricted_content(
+                &main_apps,
+                &ctx.ignored_apps,
+                &ctx.excluded_domains,
+            ) {
+                continue;
+            }
+            summary_text = filter.filter_embedding_text(&summary_text);
+            main_apps = filter.filter_text(&main_apps);
+        }
+        item_lines.push(format!(
             "  - {:02}:00 ({} | 主要应用: {}): {}",
             item.hour,
             format_duration_compact(item.total_duration),
@@ -2776,6 +2839,11 @@ fn get_hourly_summaries_execute(ctx: &ToolContext, args: Value) -> Result<String
             truncate_chars(&summary_text, 240)
         ));
     }
+    if item_lines.is_empty() {
+        return Ok(format!("{date} 暂无可展示的小时摘要。"));
+    }
+    let mut lines = vec![format!("{date} 按小时摘要（共 {} 条）：", item_lines.len())];
+    lines.extend(item_lines);
     Ok(lines.join("\n"))
 }
 
@@ -2832,7 +2900,11 @@ fn get_reports_in_range_execute(ctx: &ToolContext, args: Value) -> Result<String
     )];
     for report in reports {
         let content = match &ctx.runtime.privacy_filter {
-            Some(filter) => filter.filter_text(&report.content),
+            Some(filter) => filter.sanitize_report_or_summary_text(
+                &report.content,
+                &ctx.ignored_apps,
+                &ctx.excluded_domains,
+            ),
             None => report.content,
         };
         blocks.push(format!(

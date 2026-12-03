@@ -112,12 +112,15 @@
     });
 
   // 获取本地日期（避免 UTC 时区问题）
-  function getLocalDateString(): string {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = String(now.getMonth() + 1).padStart(2, '0');
-    const day = String(now.getDate()).padStart(2, '0');
+  function formatLocalDateString(date: Date): string {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
     return `${year}-${month}-${day}`;
+  }
+
+  function getLocalDateString(): string {
+    return formatLocalDateString(new Date());
   }
 
   let activities: TimelineActivity[] = [];
@@ -286,7 +289,7 @@
       showRenameCategory = false;
       showToast(t('timeline.categoryRenamed'), 'success');
     } catch (e) {
-      showToast(String(e), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       categorySaving = false;
     }
@@ -404,7 +407,7 @@
       showToast(
         t('timeline.categoryUpdateFailed', {
           appName: activity.app_name,
-          error: e,
+          error: formatUserError(e, t('common.saveFailedRetry')),
         }),
         'error'
       );
@@ -615,7 +618,9 @@
     } catch (e) {
       console.error('设置记录策略失败:', e);
       showToast(
-        t('timeline.detail.privacySetFailed', { error: e }),
+        t('timeline.detail.privacySetFailed', {
+          error: formatUserError(e, t('common.saveFailedRetry')),
+        }),
         'error'
       );
     } finally {
@@ -688,7 +693,7 @@
         pendingApplyCategory = { key, name };
       }
     } catch (e) {
-      showToast(String(e), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     }
   }
 
@@ -1229,7 +1234,7 @@
   let exportingTimeline = false;
 
   // 导出当前日期的时间线为 JSON
-  // OCR 文本可能含屏幕内容，弹一个确认让用户选择是否一并导出
+  // 先选择导出文件（便于直接取消），再确认是否一并导出 OCR 文本
   async function exportTimelineJson() {
     if (exportingTimeline) return;
     if (!activities.length) {
@@ -1237,18 +1242,18 @@
       return;
     }
 
+    const targetPath = await saveDialog({
+      defaultPath: `timeline-${selectedDate}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (!targetPath) return;
+
     const includeOcr = await ask(t('timeline.exportIncludeOcrMessage'), {
       title: t('timeline.exportIncludeOcrTitle'),
       kind: 'info',
       okLabel: t('timeline.exportIncludeOcrYes'),
       cancelLabel: t('timeline.exportIncludeOcrNo'),
     });
-
-    const targetPath = await saveDialog({
-      defaultPath: `timeline-${selectedDate}.json`,
-      filters: [{ name: 'JSON', extensions: ['json'] }],
-    });
-    if (!targetPath) return;
 
     exportingTimeline = true;
     try {
@@ -1259,7 +1264,10 @@
       }) as string;
       showToast(t('timeline.exportSuccess', { path: savedPath }), 'success');
     } catch (e) {
-      showToast(t('timeline.exportFailed', { error: e }), 'error');
+      showToast(
+        t('timeline.exportFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }),
+        'error',
+      );
     } finally {
       exportingTimeline = false;
     }
@@ -1292,7 +1300,7 @@
         'success'
       );
     } catch (e) {
-      showToast(String(e), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       categorySaving = false;
       await restoreCategoryTriggerAfterSaving();
@@ -1342,7 +1350,7 @@
       await loadTimeline();
       showToast(t('timeline.activityDeleted'), 'success');
     } catch (e) {
-      showToast(String(e), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     }
   }
 
@@ -1355,13 +1363,33 @@
   let cleanupRangeEndTime = '';
   let cleanupApp = '';
   let cleanupBusy = false;
+  let recordedCleanupApps: string[] = [];
 
-  // 从已加载活动提取候选应用名（去重排序）
-  $: cleanupAppCandidates = Array.from(
-    new Set(activities.map((a) => getPreferredTimelineAppName(a) || a.app_name)),
-  )
-    .filter(Boolean)
-    .sort();
+  async function openCleanupPanel(): Promise<void> {
+    showCleanupPanel = true;
+    try {
+      const recent = await invoke<unknown>('get_recent_apps');
+      recordedCleanupApps = Array.isArray(recent)
+        ? recent.filter((item): item is string => typeof item === 'string')
+        : [];
+    } catch {
+      recordedCleanupApps = [];
+    }
+  }
+
+  // 合并全库已记录应用与当前页活动原始应用名（不区分大小写去重，优先保留数据库原名以便精准清理）
+  $: cleanupAppCandidates = (() => {
+    const dedup = new Map<string, string>();
+    for (const raw of [...recordedCleanupApps, ...activities.map((a) => a.app_name)]) {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!dedup.has(key)) {
+        dedup.set(key, trimmed);
+      }
+    }
+    return Array.from(dedup.values()).sort((a, b) => a.localeCompare(b));
+  })();
 
   // 本地时区的“日期 + 可选时刻”→ Unix 秒
   function localDateToTs(dateStr: string, timeStr: string): number {
@@ -1370,6 +1398,18 @@
     const hh = timeStr ? Number(timeStr.split(':')[0]) : 0;
     const mm = timeStr ? Number(timeStr.split(':')[1]) : 0;
     return Math.floor(new Date(y, m - 1, d, hh, mm, 0).getTime() / 1000);
+  }
+
+  // 后端按半开区间 [start_ts, end_ts) 清理：结束边界推进到下一分钟 / 次日 00:00（兼顾 DST 与 :59 秒）
+  function localEndDateToExclusiveTs(dateStr: string, timeStr: string): number {
+    if (!dateStr) return 0;
+    const [y, m, d] = dateStr.split('-').map(Number);
+    if (timeStr) {
+      const hh = Number(timeStr.split(':')[0]);
+      const mm = Number(timeStr.split(':')[1]);
+      return Math.floor(new Date(y, m - 1, d, hh, mm + 1, 0).getTime() / 1000);
+    }
+    return Math.floor(new Date(y, m - 1, d + 1, 0, 0, 0).getTime() / 1000);
   }
 
   async function doCleanupByDate() {
@@ -1394,7 +1434,7 @@
         'success',
       );
     } catch (e) {
-      showToast(String(e), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       cleanupBusy = false;
     }
@@ -1407,8 +1447,7 @@
       return;
     }
     const startTs = localDateToTs(cleanupRangeStart, cleanupRangeStartTime);
-    const endBase = localDateToTs(cleanupRangeEnd, cleanupRangeEndTime);
-    const endTs = cleanupRangeEndTime ? endBase + 59 : endBase + 86399;
+    const endTs = localEndDateToExclusiveTs(cleanupRangeEnd, cleanupRangeEndTime);
     if (endTs <= startTs) {
       showToast(t('timeline.noActivitiesToDelete'), 'error');
       return;
@@ -1431,7 +1470,7 @@
       await loadTimeline();
       showToast(t('timeline.deletedByRange', { count: res?.deleted ?? 0 }), 'success');
     } catch (e) {
-      showToast(String(e), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       cleanupBusy = false;
     }
@@ -1459,11 +1498,54 @@
         'success',
       );
     } catch (e) {
-      showToast(String(e), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       cleanupBusy = false;
     }
   }
+
+  // 快捷筛选（按应用 / 窗口标题 / 网址关键词及分类即时过滤已加载记录）
+  let filterQuery = '';
+  let filterCategory = 'all';
+
+  function clearTimelineFilter(): void {
+    filterQuery = '';
+    filterCategory = 'all';
+  }
+
+  $: availableFilterCategories = (() => {
+    currentLocale;
+    const seen = new Set<string>();
+    const list: Array<{ key: string; name: string }> = [];
+    for (const item of activities) {
+      const key = item.category || 'other';
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ key, name: getCategoryMeta(key).name });
+    }
+    return list;
+  })();
+
+  $: if (filterCategory !== 'all' && !availableFilterCategories.some((c) => c.key === filterCategory)) {
+    filterCategory = 'all';
+  }
+
+  $: normalizedFilterQuery = filterQuery.trim().toLowerCase();
+  $: hasActiveFilter = normalizedFilterQuery.length > 0 || filterCategory !== 'all';
+  $: filteredActivities = hasActiveFilter
+    ? activities.filter((item) => {
+        if (filterCategory !== 'all' && (item.category || 'other') !== filterCategory) {
+          return false;
+        }
+        if (!normalizedFilterQuery) return true;
+        return [
+          item.app_name,
+          getTimelineAppName(item),
+          item.window_title,
+          item.browser_url || '',
+        ].some((val) => Boolean(val && val.toLowerCase().includes(normalizedFilterQuery)));
+      })
+    : activities;
 
   // 记录上次加载的日期
   let lastLoadedDate: string | null = null;
@@ -1472,6 +1554,8 @@
   // 日期变化时重新加载，同时让旧日期的静默摘要请求立即失效。
   $: if (selectedDate && selectedDate !== lastLoadedDate) {
     lastLoadedDate = selectedDate;
+    filterQuery = '';
+    filterCategory = 'all';
     summaryRefreshRequestId += 1;
     summaryRefreshing = false;
     summaryRefreshError = null;
@@ -1480,8 +1564,9 @@
 
   $: featuredActivityIds = new Set(selectFeaturedActivityIds(activities));
 
-  // 检查是否是今天
-  $: isToday = selectedDate === getLocalDateString();
+  // 检查是否是今天（随 currentTime 响应跨午夜翻转，避免次日截图混入昨日列表）
+  $: todayDateStr = formatLocalDateString(currentTime);
+  $: isToday = selectedDate === todayDateStr;
   // 圆点绿+脉冲还需要"正在录制"：停止记录后圆点应变灰（issue #131）
   $: recordingState = $recordingStore;
   $: timelineDotActive = isToday && isActiveRecording(recordingState);
@@ -1554,6 +1639,12 @@
             return;
           }
           const newActivity = event.payload;
+          // 跨午夜兜底：仅将属于当前选中本地日期的活动写入列表，但仍使概览缓存失效
+          const activityDate = formatLocalDateString(new Date(newActivity.timestamp * 1000));
+          if (activityDate !== selectedDate) {
+            cache.invalidate('overview');
+            return;
+          }
           if (newActivity.screenshot_path) {
             loadThumbnail(newActivity.screenshot_path);
           }
@@ -1620,7 +1711,7 @@
       {/key}
       <button
         class="page-control-btn-icon text-rose-500 hover:text-rose-600 dark:text-rose-400"
-        on:click={() => (showCleanupPanel = true)}
+        on:click={openCleanupPanel}
         title={t('timeline.cleanupRecords')}
       >
         <svg class="timeline-toolbar-icon h-[1.125rem] w-[1.125rem]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1698,10 +1789,53 @@
         </button>
       </div>
 
+      <!-- 快捷筛选栏 -->
+      <div class="timeline-filter-bar">
+        <input
+          type="search"
+          bind:value={filterQuery}
+          placeholder={t('timeline.filterPlaceholder')}
+          aria-label={t('timeline.filterPlaceholder')}
+          class="timeline-filter-input"
+        />
+        {#if availableFilterCategories.length > 1}
+          <select
+            bind:value={filterCategory}
+            aria-label={t('timeline.filterAllCategories')}
+            class="timeline-filter-select"
+          >
+            <option value="all">{t('timeline.filterAllCategories')}</option>
+            {#each availableFilterCategories as cat (cat.key)}
+              <option value={cat.key}>{cat.name}</option>
+            {/each}
+          </select>
+        {/if}
+        {#if hasActiveFilter}
+          <span class="timeline-filter-meta">
+            {t('timeline.filterCount', { shown: filteredActivities.length, total: activities.length })}
+          </span>
+          <button
+            type="button"
+            class="timeline-filter-clear"
+            on:click={clearTimelineFilter}
+          >
+            {t('timeline.filterClear')}
+          </button>
+        {/if}
+      </div>
+
       <!-- 时间线列表 -->
+      {#if filteredActivities.length === 0 && hasActiveFilter}
+        <div class="timeline-filter-empty">
+          <p>{t('timeline.filterEmpty')}</p>
+          <button type="button" class="page-control-btn" on:click={clearTimelineFilter}>
+            {t('timeline.filterClear')}
+          </button>
+        </div>
+      {:else}
       <div class="timeline-editorial-shell">
         <div class="timeline-rail" aria-hidden="true"></div>
-        {#each activities as activity, i (activity.id ?? `${activity.timestamp}-${i}`)}
+        {#each filteredActivities as activity, i (activity.id ?? `${activity.timestamp}-${i}`)}
           {@const info = getCategoryMeta(activity.category)}
           {@const featured = activity.id !== null && featuredActivityIds.has(activity.id)}
           {@const timelineTitle = getTimelineTitle(activity)}
@@ -1802,6 +1936,7 @@
           </button>
         {/each}
       </div>
+      {/if}
 
       <!-- 加载更多按钮 -->
       {#if hasMore}
@@ -2025,8 +2160,8 @@
                     type="button"
                     class="timeline-detail-url-copy"
                     class:timeline-detail-url-copy-done={copiedDetailUrl}
-                    aria-label={t('settings.localhostApi.copyCurl')}
-                    title={t('settings.localhostApi.copyCurl')}
+                    aria-label={t(copiedDetailUrl ? 'timeline.detail.urlCopied' : 'timeline.detail.copyUrl')}
+                    title={t(copiedDetailUrl ? 'timeline.detail.urlCopied' : 'timeline.detail.copyUrl')}
                     on:click={() => copyDetailUrl(selectedActivity?.browser_url)}
                   >
                     {#if copiedDetailUrl}
@@ -2645,6 +2780,93 @@
   .timeline-summary-action {
     background: rgba(255, 250, 240, 0.74);
     border-color: rgba(217, 119, 6, 0.12);
+  }
+
+  .timeline-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.625rem;
+    padding: 0.7rem 1.25rem;
+    border-bottom: 1px solid rgba(226, 232, 240, 0.72);
+    background: rgba(255, 255, 255, 0.45);
+  }
+
+  .timeline-filter-input {
+    flex: 1 1 14rem;
+    min-width: 10rem;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(203, 213, 225, 0.85);
+    background: rgba(255, 255, 255, 0.9);
+    padding: 0.375rem 0.75rem;
+    font-size: 0.8125rem;
+    color: #1e293b;
+    outline: none;
+  }
+
+  .timeline-filter-input:focus {
+    border-color: var(--color-primary-400, #60a5fa);
+  }
+
+  .timeline-filter-select {
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(203, 213, 225, 0.85);
+    background: rgba(255, 255, 255, 0.9);
+    padding: 0.375rem 0.625rem;
+    font-size: 0.8125rem;
+    color: #334155;
+    outline: none;
+  }
+
+  .timeline-filter-meta {
+    font-size: 0.75rem;
+    color: #64748b;
+  }
+
+  .timeline-filter-clear {
+    border-radius: var(--radius-sm);
+    padding: 0.25rem 0.6rem;
+    font-size: 0.75rem;
+    color: #2563eb;
+    background: rgba(59, 130, 246, 0.08);
+    transition: background-color 150ms ease;
+  }
+
+  .timeline-filter-clear:hover {
+    background: rgba(59, 130, 246, 0.15);
+  }
+
+  .timeline-filter-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.75rem;
+    padding: 2.5rem 1.25rem;
+    color: #64748b;
+    font-size: 0.875rem;
+  }
+
+  :global(.dark) .timeline-filter-bar {
+    border-bottom-color: rgba(48, 54, 61, 0.85);
+    background: rgba(22, 27, 34, 0.5);
+  }
+
+  :global(.dark) .timeline-filter-input,
+  :global(.dark) .timeline-filter-select {
+    border-color: #30363d;
+    background: #161b22;
+    color: #e6edf3;
+  }
+
+  :global(.dark) .timeline-filter-meta,
+  :global(.dark) .timeline-filter-empty {
+    color: #8b949e;
+  }
+
+  :global(.dark) .timeline-filter-clear {
+    color: #79c0ff;
+    background: rgba(56, 139, 253, 0.14);
   }
 
   .timeline-editorial-board {

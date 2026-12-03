@@ -2,7 +2,8 @@ use crate::analysis::report_blocks::{
     apply_preferences, assemble_with_section_count, default_local_order, format_section_heading,
 };
 use crate::analysis::{
-    append_custom_prompt_for_locale, format_duration_for_locale, generate_activity_timeline,
+    append_custom_prompt_for_locale, build_analysis_http_client, format_duration_for_locale,
+    generate_activity_timeline, generate_session_timeline, normalize_ollama_base_endpoint,
     translate_semantic_category_name, Analyzer, AppLocale, GeneratedReport,
 };
 use crate::database::{Activity, DailyStats};
@@ -71,11 +72,7 @@ impl LocalAnalyzer {
         locale: AppLocale,
         pinned_blocks: Vec<String>,
     ) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = build_analysis_http_client(host, Duration::from_secs(120));
 
         Self {
             host: host.to_string(),
@@ -129,7 +126,12 @@ impl LocalAnalyzer {
             .take(20)
             .collect::<Vec<_>>();
 
-        let timeline = generate_activity_timeline(activities, self.locale);
+        let timeline = generate_session_timeline(activities, self.locale);
+        let timeline = if timeline.is_empty() {
+            empty_value(self.locale).to_string()
+        } else {
+            timeline
+        };
         let focus_metrics = crate::work_intelligence::compute_focus_metrics(activities);
         let focus_line =
             crate::work_intelligence::format_focus_metrics_for_prompt(&focus_metrics, self.locale);
@@ -359,13 +361,17 @@ Do not add any extra preface or explanation."#,
         activities: &[Activity],
     ) -> Result<String> {
         let prompt = self.generation_prompt(date, stats, activities);
+        let base = normalize_ollama_base_endpoint(&self.host);
+        if base.is_empty() {
+            return Err(AppError::Analysis("Ollama 端点未配置".to_string()));
+        }
 
-        let response = self
+        let chat_response = self
             .client
-            .post(format!("{}/api/generate", self.host))
+            .post(format!("{base}/api/chat"))
             .json(&json!({
                 "model": self.model,
-                "prompt": prompt,
+                "messages": [{ "role": "user", "content": prompt }],
                 "stream": false,
                 "options": {
                     "temperature": 0.2,
@@ -375,15 +381,54 @@ Do not add any extra preface or explanation."#,
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            return Err(AppError::Analysis(format!(
-                "Ollama API 错误: {}",
-                response.status()
-            )));
-        }
-
-        let result: serde_json::Value = response.json().await?;
-        let ai_content = result["response"].as_str().unwrap_or("").trim().to_string();
+        let ai_content = if chat_response.status().is_success() {
+            let result: serde_json::Value = chat_response.json().await?;
+            result["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        } else {
+            let status = chat_response.status();
+            let err_body = chat_response.text().await.unwrap_or_default();
+            if !matches!(
+                status,
+                reqwest::StatusCode::NOT_FOUND
+                    | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    | reqwest::StatusCode::NOT_IMPLEMENTED
+            ) {
+                return Err(AppError::Analysis(format!(
+                    "Ollama API 错误 (HTTP {}): {}",
+                    status.as_u16(),
+                    err_body.trim()
+                )));
+            }
+            let gen_response = self
+                .client
+                .post(format!("{base}/api/generate"))
+                .json(&json!({
+                    "model": self.model,
+                    "prompt": prompt,
+                    "stream": false,
+                    "options": {
+                        "temperature": 0.2,
+                        "seed": 42
+                    }
+                }))
+                .send()
+                .await?;
+            if !gen_response.status().is_success() {
+                let gen_status = gen_response.status();
+                let gen_err = gen_response.text().await.unwrap_or_default();
+                return Err(AppError::Analysis(format!(
+                    "Ollama API 错误 (HTTP {}): {}",
+                    gen_status.as_u16(),
+                    gen_err.trim()
+                )));
+            }
+            let result: serde_json::Value = gen_response.json().await?;
+            result["response"].as_str().unwrap_or("").trim().to_string()
+        };
 
         if ai_content.is_empty() {
             return Err(AppError::Analysis("Ollama 返回空内容".to_string()));

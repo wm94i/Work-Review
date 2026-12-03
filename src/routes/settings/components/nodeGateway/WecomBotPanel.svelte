@@ -32,7 +32,10 @@
   let secretVisible = false;
   let tokenVisible = false;
   let aesVisible = false;
-  let showCallback = false;
+  let showCallback = Boolean(
+    config.wecom_corp_id || config.wecom_token || config.wecom_encoding_aes_key,
+  );
+  let callbackAutoExpanded = showCallback;
 
   function toggle() {
     config.wecom_bot_enabled = !config.wecom_bot_enabled;
@@ -42,10 +45,14 @@
     }
   }
 
-  $: callbackOpen = showCallback
-    || Boolean(config.wecom_corp_id)
-    || Boolean(config.wecom_token)
-    || Boolean(config.wecom_encoding_aes_key);
+  // 仅在首次加载到已配置回调字段时自动展开一次，随后允许用户自由收起/展开。
+  $: if (
+    !callbackAutoExpanded
+    && (Boolean(config.wecom_corp_id) || Boolean(config.wecom_token) || Boolean(config.wecom_encoding_aes_key))
+  ) {
+    showCallback = true;
+    callbackAutoExpanded = true;
+  }
 </script>
 
 <div class="settings-subsection">
@@ -146,11 +153,15 @@
       <button
         type="button"
         class="text-[11px] text-slate-500 underline-offset-2 hover:underline dark:text-[#7d8590]"
-        on:click={() => (showCallback = !showCallback)}
+        aria-expanded={showCallback}
+        on:click={() => {
+          callbackAutoExpanded = true;
+          showCallback = !showCallback;
+        }}
       >
         {t('nodeGatewayPage.wecomCallbackSection')}
       </button>
-      {#if callbackOpen}
+      {#if showCallback}
         <div class="settings-responsive-field-grid grid gap-2">
           <label class="block">
             <span class="text-[11px] text-slate-500 dark:text-[#7d8590]">{t('nodeGatewayPage.wecomCorpId')}</span>

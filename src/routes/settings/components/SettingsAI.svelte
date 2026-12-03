@@ -5,6 +5,7 @@
   import type { AiTestStatus } from '$lib/stores/ai.ts';
   import { locale, t } from '$lib/i18n/index.ts';
   import type { Locale } from '$lib/i18n/index.ts';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
   import AssistantMemoryManager from './AssistantMemoryManager.svelte';
   import ModelRoutingPanel from './ModelRoutingPanel.svelte';
   import {
@@ -536,7 +537,7 @@
       });
     } catch (e) {
       webTestStatus = 'error';
-      webTestMessage = String(e);
+      webTestMessage = formatUserError(e, t('common.loadFailedRetry'));
     }
   }
 
@@ -558,7 +559,7 @@
       });
     } catch (e) {
       memTestStatus = 'error';
-      memTestMessage = String(e);
+      memTestMessage = formatUserError(e, t('common.loadFailedRetry'));
     }
   }
 
@@ -617,10 +618,8 @@
   }
 
   function handleChange() {
-    if (config.ai_mode === 'summary' && !isTextModelConfigured) {
-      aiStore.setError(t('settingsAI.saveRequiresVerifiedModel'));
-      return;
-    }
+    // 不再用 `!isTextModelConfigured` 拦截整页变更：否则用户修改超时/联网/语义记忆/长期记忆等
+    // 子配置时会因文本模型尚未填写完毕或本地端点未预检而被静默吞掉变更。
     dispatch('change', config);
   }
 
@@ -1054,8 +1053,12 @@
           value={config.assistant_timeout_secs ?? 120}
           on:change={(e) => {
             const next = Number.parseInt(e.currentTarget.value, 10);
-            config.assistant_timeout_secs = Number.isFinite(next) ? next : 120;
-            handleChange();
+            const clamped = Number.isFinite(next) ? Math.min(900, Math.max(30, next)) : (config.assistant_timeout_secs ?? 120);
+            e.currentTarget.value = String(clamped);
+            if (config.assistant_timeout_secs !== clamped) {
+              config.assistant_timeout_secs = clamped;
+              handleChange();
+            }
           }}
         />
         <p class="settings-note mt-1">{t('settingsAI.assistantTimeoutHint')}</p>
@@ -1070,8 +1073,12 @@
           value={config.report_generation_timeout_secs ?? 300}
           on:change={(e) => {
             const next = Number.parseInt(e.currentTarget.value, 10);
-            config.report_generation_timeout_secs = Number.isFinite(next) ? next : 300;
-            handleChange();
+            const clamped = Number.isFinite(next) ? Math.min(1800, Math.max(60, next)) : (config.report_generation_timeout_secs ?? 300);
+            e.currentTarget.value = String(clamped);
+            if (config.report_generation_timeout_secs !== clamped) {
+              config.report_generation_timeout_secs = clamped;
+              handleChange();
+            }
           }}
         />
         <p class="settings-note mt-1">{t('settingsAI.reportTimeoutHint')}</p>

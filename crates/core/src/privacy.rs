@@ -474,10 +474,110 @@ impl PrivacyFilter {
         self.filter_text(&scrubbed)
     }
 
+    /// 判断自由文本（日报、小时摘要、工作洞察、检索摘要）是否提及当前隐私规则禁止暴露的
+    /// 敏感关键词、忽略应用或排除域名。
+    pub fn text_mentions_restricted_content(
+        &self,
+        text: &str,
+        ignored_apps: &[String],
+        excluded_domains: &[String],
+    ) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        if self.config.should_anonymize_by_keyword(text) {
+            return true;
+        }
+        let lower = text.to_lowercase();
+        for app in ignored_apps {
+            for candidate in [
+                app.trim().to_lowercase(),
+                crate::categorize::normalize_display_app_name(app)
+                    .trim()
+                    .to_lowercase(),
+            ] {
+                if candidate.is_empty() {
+                    continue;
+                }
+                if contains_restricted_term(&lower, &candidate, false) {
+                    return true;
+                }
+            }
+        }
+        for domain in excluded_domains {
+            let norm = PrivacyConfig::extract_domain(domain);
+            if norm.is_empty() {
+                continue;
+            }
+            if contains_restricted_term(&lower, &norm, true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 对历史日报/摘要等自由文本按当前隐私规则逐行脱敏：移除提及忽略应用、排除域名或
+    /// 敏感关键词的行，并对保留行清洗出站 URL 参数与敏感信息。
+    pub fn sanitize_report_or_summary_text(
+        &self,
+        text: &str,
+        ignored_apps: &[String],
+        excluded_domains: &[String],
+    ) -> String {
+        let mut kept_lines = Vec::new();
+        let mut had_non_empty = false;
+        for line in text.lines() {
+            if !line.trim().is_empty() {
+                had_non_empty = true;
+            }
+            if self.text_mentions_restricted_content(line, ignored_apps, excluded_domains) {
+                continue;
+            }
+            kept_lines.push(self.filter_embedding_text(line));
+        }
+        let joined = kept_lines.join("\n").trim().to_string();
+        if joined.is_empty() && had_non_empty {
+            ANONYMIZED_TITLE_PLACEHOLDER.to_string()
+        } else {
+            joined
+        }
+    }
+
     /// 更新配置
     pub fn update_config(&mut self, config: &PrivacyConfig) {
         self.config = config.clone();
     }
+}
+
+fn contains_restricted_term(haystack_lower: &str, needle_lower: &str, is_domain: bool) -> bool {
+    let require_ascii_boundary = needle_lower.is_ascii() && (is_domain || needle_lower.len() <= 3);
+    if !require_ascii_boundary {
+        return haystack_lower.contains(needle_lower);
+    }
+    let mut start = 0;
+    while let Some(offset) = haystack_lower[start..].find(needle_lower) {
+        let idx = start + offset;
+        let end = idx + needle_lower.len();
+        let prev_ok = haystack_lower[..idx].chars().next_back().is_none_or(|c| {
+            if is_domain {
+                !c.is_ascii_alphanumeric() && c != '-'
+            } else {
+                !c.is_ascii_alphanumeric()
+            }
+        });
+        let next_ok = haystack_lower[end..].chars().next().is_none_or(|c| {
+            if is_domain {
+                !c.is_ascii_alphanumeric() && c != '-'
+            } else {
+                !c.is_ascii_alphanumeric()
+            }
+        });
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx + needle_lower.chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// 拆出 URL 末尾紧邻的非 URL 标点（如句末句号、未配对的闭合括号），
@@ -674,25 +774,27 @@ pub fn sanitize_activity_for_external(
 }
 
 /// 对外输出记忆检索结果前按当前脱敏规则处理：脱敏记录清空标题、网址与摘要（摘要可能来自 OCR），
-/// 普通记录对标题与摘要执行敏感信息过滤，并对 `browser_url` 剥离用户信息、查询参数与片段。
+/// 普通记录对标题与摘要执行敏感信息过滤及出站 URL 清洗，并对 `browser_url` 剥离用户信息、查询参数与片段。
 pub fn sanitize_memory_item_for_external(filter: &PrivacyFilter, item: &mut MemorySearchItem) {
     let action = filter.check_privacy_full(
         item.app_name.as_deref().unwrap_or(""),
         &item.title,
         item.browser_url.as_deref(),
     );
-    if action != PrivacyAction::Record {
+    let excerpt_hit_keyword =
+        !item.excerpt.is_empty() && filter.config.should_anonymize_by_keyword(&item.excerpt);
+    if action != PrivacyAction::Record || excerpt_hit_keyword {
         item.title = ANONYMIZED_TITLE_PLACEHOLDER.to_string();
         item.browser_url = None;
         item.excerpt = String::new();
     } else {
-        item.title = filter.filter_text(&item.title);
+        item.title = filter.filter_embedding_text(&item.title);
         item.browser_url = item
             .browser_url
             .as_deref()
             .and_then(sanitize_url_for_external);
         if !item.excerpt.is_empty() {
-            item.excerpt = filter.filter_text(&item.excerpt);
+            item.excerpt = filter.filter_embedding_text(&item.excerpt);
         }
     }
 }
@@ -1190,5 +1292,67 @@ mod tests {
             ),
             "打开[链接已过滤]查看，本地[链接已过滤]，本地服务http://[::1]:8080/api"
         );
+    }
+
+    #[test]
+    fn sanitize_report_text_drops_restricted_lines_and_redacts_excerpt_keywords() {
+        let config = PrivacyConfig {
+            excluded_keywords: vec!["工资单".to_string()],
+            excluded_domains: vec!["secret.bank.invalid".to_string()],
+            ..PrivacyConfig::default()
+        };
+        let filter = PrivacyFilter::from_config(&config);
+        let ignored_apps = vec!["1Password".to_string()];
+        let excluded_domains = vec!["secret.bank.invalid".to_string()];
+
+        let report = "\
+- 编码开发 2 小时 https://github.com/wm94i/Work-Review?token=LEAK\n\
+- 使用 1Password 查看凭据\n\
+- 浏览 secret.bank.invalid 账户明细\n\
+- 整理工资单表格\n\
+- 完成 PR 评审";
+        let sanitized =
+            filter.sanitize_report_or_summary_text(report, &ignored_apps, &excluded_domains);
+        assert!(sanitized.contains("https://github.com/wm94i/Work-Review"));
+        assert!(!sanitized.contains("LEAK"));
+        assert!(!sanitized.contains("1Password"));
+        assert!(!sanitized.contains("secret.bank.invalid"));
+        assert!(!sanitized.contains("工资单"));
+        assert!(sanitized.contains("完成 PR 评审"));
+
+        let mut item = MemorySearchItem {
+            source_type: "activity".to_string(),
+            source_id: Some(1),
+            date: "2026-12-03".to_string(),
+            timestamp: 1,
+            title: "日常文档".to_string(),
+            excerpt: "OCR 识别到工资单明细".to_string(),
+            app_name: Some("Preview".to_string()),
+            browser_url: Some("https://example.invalid/doc?a=1".to_string()),
+            duration: Some(30),
+            score: 100,
+        };
+        sanitize_memory_item_for_external(&filter, &mut item);
+        assert_eq!(item.title, ANONYMIZED_TITLE_PLACEHOLDER);
+        assert!(item.excerpt.is_empty());
+        assert!(item.browser_url.is_none());
+
+        // 短 ASCII 敏感词与域名应尊重词边界，避免 `go` 误伤 `google`、`hr` 误伤 `chrome`
+        let short_filter = PrivacyFilter::from_config(&PrivacyConfig::default());
+        assert!(short_filter.text_mentions_restricted_content(
+            "使用 go 编写脚本",
+            &["go".to_string()],
+            &[],
+        ));
+        assert!(!short_filter.text_mentions_restricted_content(
+            "使用 Google Chrome 浏览文档",
+            &["go".to_string(), "hr".to_string()],
+            &["bank.invalid".to_string()],
+        ));
+        assert!(short_filter.text_mentions_restricted_content(
+            "打开 sub.bank.invalid/login",
+            &[],
+            &["bank.invalid".to_string()],
+        ));
     }
 }

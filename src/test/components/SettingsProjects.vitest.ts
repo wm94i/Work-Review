@@ -3,8 +3,8 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { setLocale } from '$lib/i18n/index.ts';
 
-vi.mock('@tauri-apps/plugin-dialog', () => ({
-  ask: vi.fn(async () => true),
+vi.mock('$lib/stores/confirm.ts', () => ({
+  confirm: vi.fn(async () => true),
 }));
 
 import SettingsProjects from '../../routes/settings/components/SettingsProjects.svelte';
@@ -69,6 +69,14 @@ describe('SettingsProjects (mockIPC CRUD + rule preview behavioral tests)', () =
         ];
         return structuredClone(projectStore);
       }
+      if (cmd === 'reorder_projects') {
+        const { orderedKeys } = args as { orderedKeys: string[] };
+        const byKey = new Map(projectStore.map((p) => [p.key, p]));
+        projectStore = orderedKeys
+          .map((k) => byKey.get(k))
+          .filter((p): p is MockProject => Boolean(p));
+        return structuredClone(projectStore);
+      }
       if (cmd === 'delete_project') {
         const { key } = args as { key: string };
         projectStore = projectStore.filter((p) => p.key !== key);
@@ -102,9 +110,17 @@ describe('SettingsProjects (mockIPC CRUD + rule preview behavioral tests)', () =
     await screen.findByText('Client Portal');
     expect(config.projects?.map((p) => p.name)).toContain('Client Portal');
 
-    // 4. 删除新创建的项目
+    // 4. 调整优先级：将新建项目上移至首位，验证 reorder_projects IPC 与顺序同步
+    const moveUpButtons = screen.getAllByRole('button', { name: '上移' });
+    await fireEvent.click(moveUpButtons[moveUpButtons.length - 1]);
+    await waitFor(() => {
+      expect(ipcLog.some((entry) => entry.cmd === 'reorder_projects')).toBe(true);
+      expect(config.projects?.[0]?.key).toBe('client-portal');
+    });
+
+    // 5. 删除新创建的项目（现在位于首位）
     const deleteButtons = screen.getAllByRole('button', { name: /删除/ });
-    await fireEvent.click(deleteButtons[deleteButtons.length - 1]);
+    await fireEvent.click(deleteButtons[0]);
     await waitFor(() => {
       expect(ipcLog.some((entry) => entry.cmd === 'delete_project')).toBe(true);
       expect(screen.queryByText('Client Portal')).toBeNull();

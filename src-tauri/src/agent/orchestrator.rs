@@ -170,7 +170,13 @@ impl Orchestrator {
 
             QueryPath::Fast => {
                 // FastPath：用规则查数据 + 简单格式化
-                let answer = fast_answer(question, database, ignored_apps, excluded_domains)?;
+                let answer = fast_answer(
+                    question,
+                    database,
+                    ignored_apps,
+                    excluded_domains,
+                    runtime.privacy_filter.as_deref(),
+                )?;
                 let tool_labels = vec!["rule-based".to_string()];
                 emit_done(&event_tx, &answer, &[], &tool_labels).await?;
                 Ok(OrchestratorResult {
@@ -184,6 +190,7 @@ impl Orchestrator {
             QueryPath::Agent => {
                 let config = model_config
                     .ok_or_else(|| AppError::Analysis("Agent 路径需要模型配置".to_string()))?;
+                let privacy_filter_for_fallback = runtime.privacy_filter.clone();
 
                 // AgentPath：调用 Stage 3 的 AgentExecutor（透传事件通道）
                 match AgentExecutor::run(
@@ -228,6 +235,7 @@ impl Orchestrator {
                                 database,
                                 ignored_apps,
                                 excluded_domains,
+                                privacy_filter_for_fallback.as_deref(),
                             )?)
                         } else {
                             None
@@ -420,6 +428,7 @@ pub fn fast_answer(
     database: &Database,
     ignored_apps: &[String],
     excluded_domains: &[String],
+    privacy_filter: Option<&work_review_core::privacy::PrivacyFilter>,
 ) -> Result<String, AppError> {
     use work_review_core::categorize::{
         categorize_app, get_category_name, normalize_display_app_name,
@@ -444,10 +453,20 @@ pub fn fast_answer(
     let activities = database
         .get_activities_in_range_without_ocr(date_from.as_deref(), date_to.as_deref(), 10000)
         .map_err(|e| AppError::Analysis(format!("查询失败: {e}")))?;
-    // 应用隐私过滤：fast_answer 结果会直接展示给用户，不应出现被"忽略应用"/
-    // "排除域名"的窗口标题（与其它统计命令保持一致）。
+    // 应用完整隐私过滤：忽略应用/排除域名/无痕窗口均跳过（与其它统计和 Agent 工具一致）。
     let activities =
         crate::commands::filter_activities_by_privacy(activities, ignored_apps, excluded_domains);
+    let activities: Vec<_> = if let Some(filter) = privacy_filter {
+        activities
+            .into_iter()
+            .filter(|a| {
+                filter.check_privacy_full(&a.app_name, &a.window_title, a.browser_url.as_deref())
+                    != work_review_core::privacy::PrivacyAction::Skip
+            })
+            .collect()
+    } else {
+        activities
+    };
 
     if activities.is_empty() {
         let is_chinese = prefers_chinese_answer(question);
@@ -466,14 +485,18 @@ pub fn fast_answer(
         });
     }
 
-    // 按分类聚合
+    // 按分类聚合（优先读取已保存的自定义分类）
     let mut category_durations: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
     let mut app_durations: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
 
     for a in &activities {
-        let cat = categorize_app(&a.app_name, &a.window_title);
+        let cat = if !a.category.trim().is_empty() {
+            a.category.trim().to_string()
+        } else {
+            categorize_app(&a.app_name, &a.window_title)
+        };
         *category_durations.entry(cat).or_insert(0) += a.duration;
         let display = normalize_display_app_name(&a.app_name);
         *app_durations.entry(display).or_insert(0) += a.duration;
@@ -571,9 +594,15 @@ pub fn fast_answer(
         lines.push(format!("  - {app}: {}", fmt_dur(*dur)));
     }
 
-    // 如果有 FTS 关键词命中的结果，按隐私规则过滤后再附上（且不通过 OCR 文本命中）
+    // 如果有 FTS 关键词命中的结果，按完整隐私规则过滤脱敏后再附上（且不通过 OCR 文本命中）
     let fts_results: Vec<_> = database
-        .search_memory_with_options(question, date_from.as_deref(), date_to.as_deref(), 8, false)
+        .search_memory_with_options(
+            question,
+            date_from.as_deref(),
+            date_to.as_deref(),
+            16,
+            false,
+        )
         .unwrap_or_default()
         .into_iter()
         .filter(|r| {
@@ -599,6 +628,30 @@ pub fn fast_answer(
                 }
             }
             true
+        })
+        .filter_map(|mut r| {
+            if let Some(filter) = privacy_filter {
+                if r.source_type == "activity"
+                    && filter.check_privacy_full(
+                        r.app_name.as_deref().unwrap_or(""),
+                        &r.title,
+                        r.browser_url.as_deref(),
+                    ) != work_review_core::privacy::PrivacyAction::Record
+                {
+                    return None;
+                }
+                if filter.text_mentions_restricted_content(&r.title, ignored_apps, excluded_domains)
+                    || filter.text_mentions_restricted_content(
+                        &r.excerpt,
+                        ignored_apps,
+                        excluded_domains,
+                    )
+                {
+                    return None;
+                }
+                work_review_core::privacy::sanitize_memory_item_for_external(filter, &mut r);
+            }
+            Some(r)
         })
         .take(3)
         .collect();

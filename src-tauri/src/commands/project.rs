@@ -76,6 +76,26 @@ fn upsert_project_in_list(
     Ok(())
 }
 
+fn reorder_projects_in_list(projects: &mut Vec<ProjectDefinition>, ordered_keys: &[String]) {
+    if projects.len() <= 1 || ordered_keys.is_empty() {
+        return;
+    }
+    let mut remaining = std::mem::take(projects);
+    let mut reordered = Vec::with_capacity(remaining.len());
+    for raw_key in ordered_keys {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(pos) = remaining.iter().position(|p| p.key == key) {
+            reordered.push(remaining.remove(pos));
+        }
+    }
+    // 保留未出现在请求序列中的项目（例如并发新建的项目），避免静默丢失。
+    reordered.extend(remaining);
+    *projects = reordered;
+}
+
 fn is_duplicate_project_rule(existing: &ProjectRule, candidate: &ProjectRule) -> bool {
     existing.field == candidate.field
         && existing.op == candidate.op
@@ -223,6 +243,26 @@ pub async fn delete_project(
         move |previous| {
             let mut config = previous.clone();
             config.projects.retain(|p| p.key != trimmed);
+            Ok(config)
+        },
+    )?;
+    Ok(updated.projects)
+}
+
+/// 调整项目匹配优先级顺序（按 ordered_keys 重排；并发新增且不在列表内的项目自动保留在末尾）
+#[tauri::command]
+pub async fn reorder_projects(
+    ordered_keys: Vec<String>,
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<AppState>>>,
+) -> Result<Vec<ProjectDefinition>, AppError> {
+    let updated = update_app_config_with_source(
+        app,
+        state.inner(),
+        ConfigWriteSource::Local,
+        move |previous| {
+            let mut config = previous.clone();
+            reorder_projects_in_list(&mut config.projects, &ordered_keys);
             Ok(config)
         },
     )?;
@@ -645,5 +685,45 @@ mod tests {
             value: "github.com".to_string(),
         };
         assert!(is_duplicate_project_rule(&contains_upper, &contains_lower));
+    }
+
+    #[test]
+    fn 项目重排应遵循指定顺序并保留未列出的并发新增项目() {
+        let mut projects = vec![
+            ProjectDefinition {
+                key: "alpha".to_string(),
+                name: "Alpha".to_string(),
+                color: "#3B82F6".to_string(),
+                archived: false,
+                rules: vec![],
+            },
+            ProjectDefinition {
+                key: "beta".to_string(),
+                name: "Beta".to_string(),
+                color: "#10B981".to_string(),
+                archived: false,
+                rules: vec![],
+            },
+            ProjectDefinition {
+                key: "gamma".to_string(),
+                name: "Gamma".to_string(),
+                color: "#F59E0B".to_string(),
+                archived: false,
+                rules: vec![],
+            },
+        ];
+
+        reorder_projects_in_list(
+            &mut projects,
+            &[
+                "beta".to_string(),
+                "unknown".to_string(),
+                "beta".to_string(),
+                "alpha".to_string(),
+            ],
+        );
+
+        let keys: Vec<&str> = projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["beta", "alpha", "gamma"]);
     }
 }

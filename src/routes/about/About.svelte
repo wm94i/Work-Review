@@ -4,6 +4,8 @@
   import { open } from '@tauri-apps/plugin-shell';
   import { getVersion } from '@tauri-apps/api/app';
   import { locale, t } from '$lib/i18n/index.ts';
+  import { showToast } from '$lib/stores/toast.ts';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
   import { openUpdateModal, setAvailableUpdate, updaterStore } from '$lib/stores/updater.ts';
   import { runUpdateFlow } from '$lib/utils/updater.ts';
 
@@ -76,7 +78,12 @@
   }
 
   async function openGitHub() {
-    await open('https://github.com/wm94i/Work-Review');
+    try {
+      await open('https://github.com/wm94i/Work-Review');
+    } catch (e) {
+      console.error('打开项目主页失败:', e);
+      showToast(formatUserError(e, t('common.loadFailedRetry')), 'error');
+    }
   }
 
   async function openDataDir() {
@@ -84,6 +91,7 @@
       await invoke('open_data_dir');
     } catch (e) {
       console.error('打开目录失败:', e);
+      showToast(formatUserError(e, t('common.loadFailedRetry')), 'error');
     }
   }
 
@@ -92,6 +100,7 @@
   }
 
   function closeSponsorshipModal() {
+    zoomedQr = null;
     isSponsorshipOpen = false;
   }
 
@@ -144,6 +153,10 @@
 
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;
+    if (zoomedQr) {
+      zoomedQr = null;
+      return;
+    }
     if (isSponsorshipOpen) {
       closeSponsorshipModal();
     }

@@ -1,6 +1,6 @@
 const CJK_NUMBERS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 const BLOCK_START_RE = /^<!--\s*WR_BLOCK_START:(\w+)\s*-->/;
-const NUMBERED_TITLE_RE = /^(?:[一二三四五六七八九十百千万]+、|\d+[.)]\s*)/;
+const NUMBERED_TITLE_RE = /^(?:[一二三四五六七八九十百千万]+、|\d+(?:[.)]\s+|、))/;
 
 export interface ReportSectionText {
   readonly title?: string | null;
@@ -134,7 +134,7 @@ export function getVisibleReportSections(
 }
 
 function sectionNumberPrefix(visibleIndex: number, localeCode: string): string {
-  if (localeCode === 'en') {
+  if (localeCode === 'en' || localeCode === 'ar') {
     return `${visibleIndex + 1}. `;
   }
 
@@ -146,6 +146,21 @@ function renumberTitle(title: string | null | undefined, visibleIndex: number, l
 
   const titleText = title.slice(3).replace(NUMBERED_TITLE_RE, '');
   return `## ${sectionNumberPrefix(visibleIndex, localeCode)}${titleText}`;
+}
+
+/** 生成与正文一致的目录/锚点标题（带动态序号，不含 `## ` 前缀）。 */
+export function formatSectionDisplayTitle(
+  section: VisibleReportSection | null | undefined,
+  localeCode: string,
+): string {
+  const rawTitle = section?.title || '';
+  if (!rawTitle) return '';
+  if (rawTitle.startsWith('## ') && section?.displaySectionIndex != null) {
+    return renumberTitle(rawTitle, section.displaySectionIndex, localeCode)
+      .replace(/^#+\s*/, '')
+      .trim();
+  }
+  return rawTitle.replace(/^#+\s*/, '').trim();
 }
 
 export function reportSectionMarkdownForDisplay(

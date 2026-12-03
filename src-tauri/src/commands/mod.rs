@@ -93,6 +93,7 @@ pub(crate) fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         save_project,
         add_project_rule,
         delete_project,
+        reorder_projects,
         preview_project_rule,
         resolve_activity_project,
         get_localhost_api_status,

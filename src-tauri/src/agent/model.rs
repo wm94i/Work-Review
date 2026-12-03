@@ -233,6 +233,24 @@ impl Message {
             if let Some(blocks) = &self.claude_content_blocks {
                 value["claude_content_blocks"] = json!(blocks);
             }
+        } else if provider == AiProvider::Ollama {
+            // 原生 Ollama `/api/chat` 要求 assistant 历史消息中的 `tool_calls[].function.arguments` 为 JSON 对象而非字符串。
+            if let Some(calls) = value
+                .get_mut("tool_calls")
+                .and_then(|item| item.as_array_mut())
+            {
+                for call in calls {
+                    if let Some(func) = call.get_mut("function") {
+                        if let Some(raw_args) = func.get("arguments").and_then(|v| v.as_str()) {
+                            let parsed = serde_json::from_str::<Value>(raw_args)
+                                .ok()
+                                .filter(|v| v.is_object())
+                                .unwrap_or_else(|| json!({}));
+                            func["arguments"] = parsed;
+                        }
+                    }
+                }
+            }
         }
         value
     }
@@ -381,66 +399,102 @@ async fn chat_ollama(
     }
 
     let result: Value = response.json().await?;
-    // Ollama 的响应格式和 OpenAI 类似
-    parse_openai_response(&result)
+    parse_ollama_response(&result)
+}
+
+/// 解析原生 Ollama `/api/chat` 非流式响应；若代理返回 OpenAI `choices` 格式则兼容回退。
+fn parse_ollama_response(result: &Value) -> Result<LlmResponse, AppError> {
+    if result.get("message").is_none() && result.get("choices").is_some() {
+        return parse_openai_response(result);
+    }
+    let mut assembler = OllamaStreamAssembler::default();
+    assembler.ingest(result);
+    Ok(assembler.finish())
+}
+
+fn claude_content_blocks_from_value(content: &Value) -> Vec<Value> {
+    match content {
+        Value::Array(arr) => arr.clone(),
+        Value::String(text) if !text.is_empty() => vec![json!({ "type": "text", "text": text })],
+        _ => Vec::new(),
+    }
 }
 
 /// Claude 请求格式转换：统一 messages → (claude_messages, system, claude_tools)。
-/// 流式与非流式共用，保证两条路径的格式永远一致。
+/// 流式与非流式共用，保证两条路径的格式永远一致；连续 `user` 消息（如多工具 `tool_result` 或 `wrap_up` 提示）
+/// 合并为单条带内容块数组的 `user` 消息，避免 Anthropic Messages API 返回 HTTP 400。
 fn build_claude_request_parts(
     messages: &[Value],
     tools: &[Value],
 ) -> (Vec<Value>, String, Vec<Value>) {
     // Claude 的消息格式：去掉 system（放在顶层），转换 tool 消息格式
-    let claude_messages: Vec<Value> = messages
+    let mut claude_messages: Vec<Value> = Vec::new();
+    for m in messages
         .iter()
         .filter(|m| m["role"].as_str() != Some("system"))
-        .map(|m| {
-            match m["role"].as_str() {
-                // 原样回传 Claude 内容块，不能重建或丢弃已签名的思考块。
-                Some("assistant") if m["claude_content_blocks"].is_array() => {
-                    json!({"role": "assistant", "content": m["claude_content_blocks"]})
-                }
-                // assistant + tool_calls → Claude content blocks with tool_use
-                Some("assistant") if m["tool_calls"].is_array() => {
-                    let mut content_blocks: Vec<Value> = vec![];
-                    // 如果有文字内容，先加文字 block
-                    if let Some(text) = m["content"].as_str() {
-                        if !text.is_empty() {
-                            content_blocks.push(json!({"type": "text", "text": text}));
-                        }
-                    }
-                    // 加 tool_use blocks
-                    if let Some(calls) = m["tool_calls"].as_array() {
-                        for call in calls {
-                            content_blocks.push(json!({
-                                "type": "tool_use",
-                                "id": call["id"],
-                                "name": call["function"]["name"],
-                                "input": serde_json::from_str::<Value>(
-                                    call["function"]["arguments"].as_str().unwrap_or("{}")
-                                ).unwrap_or(json!({}))
-                            }));
-                        }
-                    }
-                    json!({"role": "assistant", "content": content_blocks})
-                }
-                // tool result → Claude user message with tool_result content block
-                Some("tool") => {
-                    json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": m["tool_call_id"],
-                            "content": m["content"]
-                        }]
-                    })
-                }
-                // user / plain assistant → 直接传
-                _ => m.clone(),
+    {
+        let converted = match m["role"].as_str() {
+            // 原样回传 Claude 内容块，不能重建或丢弃已签名的思考块。
+            Some("assistant") if m["claude_content_blocks"].is_array() => {
+                json!({"role": "assistant", "content": m["claude_content_blocks"]})
             }
-        })
-        .collect();
+            // assistant + tool_calls → Claude content blocks with tool_use
+            Some("assistant") if m["tool_calls"].is_array() => {
+                let mut content_blocks: Vec<Value> = vec![];
+                // 如果有文字内容，先加文字 block
+                if let Some(text) = m["content"].as_str() {
+                    if !text.is_empty() {
+                        content_blocks.push(json!({"type": "text", "text": text}));
+                    }
+                }
+                // 加 tool_use blocks
+                if let Some(calls) = m["tool_calls"].as_array() {
+                    for call in calls {
+                        content_blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call["id"],
+                            "name": call["function"]["name"],
+                            "input": serde_json::from_str::<Value>(
+                                call["function"]["arguments"].as_str().unwrap_or("{}")
+                            ).unwrap_or(json!({}))
+                        }));
+                    }
+                }
+                json!({"role": "assistant", "content": content_blocks})
+            }
+            // tool result → Claude user message with tool_result content block
+            Some("tool") => {
+                json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": m["tool_call_id"],
+                        "content": m["content"]
+                    }]
+                })
+            }
+            // user / plain assistant → 直接传
+            _ => m.clone(),
+        };
+
+        let is_user = converted["role"].as_str() == Some("user");
+        if is_user
+            && claude_messages
+                .last()
+                .and_then(|prev| prev["role"].as_str())
+                == Some("user")
+        {
+            if let Some(prev) = claude_messages.last_mut() {
+                let mut merged = claude_content_blocks_from_value(&prev["content"]);
+                merged.extend(claude_content_blocks_from_value(&converted["content"]));
+                if !merged.is_empty() {
+                    prev["content"] = Value::Array(merged);
+                }
+                continue;
+            }
+        }
+        claude_messages.push(converted);
+    }
 
     let system_content = messages
         .iter()
@@ -568,21 +622,31 @@ fn build_gemini_request_body(messages: &[Value], tools: &[Value]) -> Value {
                 }));
             }
             Some("tool") => {
-                // tool result → Gemini functionResponse
+                // tool result → Gemini functionResponse；同轮多个工具结果合并到同一条 function 消息中。
                 let fn_name = msg
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
+                let response_part = json!({
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": {
+                            "result": msg["content"]
+                        }
+                    }
+                });
+                if contents.last().and_then(|prev| prev["role"].as_str()) == Some("function") {
+                    if let Some(parts) = contents
+                        .last_mut()
+                        .and_then(|prev| prev["parts"].as_array_mut())
+                    {
+                        parts.push(response_part);
+                        continue;
+                    }
+                }
                 contents.push(json!({
                     "role": "function",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": fn_name,
-                            "response": {
-                                "result": msg["content"]
-                            }
-                        }
-                    }]
+                    "parts": [response_part]
                 }));
             }
             _ => {}
@@ -776,15 +840,19 @@ pub(crate) fn parse_claude_response(result: &Value) -> Result<LlmResponse, AppEr
     })
 }
 
-/// 解析 Gemini 格式的响应
-fn parse_gemini_response(result: &Value) -> Result<LlmResponse, AppError> {
-    let parts = result["candidates"][0]["content"]["parts"].as_array();
+/// 解析 Gemini 格式的响应（跳过思考模型 `thought: true` 内部推理块，保留 `MAX_TOKENS` 终止原因）
+pub(crate) fn parse_gemini_response(result: &Value) -> Result<LlmResponse, AppError> {
+    let candidate = &result["candidates"][0];
+    let parts = candidate["content"]["parts"].as_array();
 
     let mut text_content = String::new();
     let mut tool_calls = Vec::new();
 
     if let Some(parts_arr) = parts {
         for part in parts_arr {
+            if part["thought"].as_bool() == Some(true) {
+                continue;
+            }
             if let Some(text) = part["text"].as_str() {
                 text_content.push_str(text);
             }
@@ -800,6 +868,8 @@ fn parse_gemini_response(result: &Value) -> Result<LlmResponse, AppError> {
 
     let stop_reason = if !tool_calls.is_empty() {
         StopReason::ToolCall
+    } else if candidate["finishReason"].as_str() == Some("MAX_TOKENS") {
+        StopReason::MaxTokens
     } else {
         StopReason::Stop
     };
@@ -1565,6 +1635,9 @@ impl GeminiStreamAssembler {
         let mut delta = String::new();
         if let Some(parts) = candidate["content"]["parts"].as_array() {
             for part in parts {
+                if part["thought"].as_bool() == Some(true) {
+                    continue;
+                }
                 if let Some(text) = part["text"].as_str() {
                     delta.push_str(text);
                 }
@@ -2390,5 +2463,131 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, "call_valid");
         assert_eq!(calls[0].name, "aggregate_stats");
+    }
+
+    #[test]
+    fn ollama非流式应解析原生message字段且多轮工具参数须为json对象() {
+        let resp = parse_ollama_response(&json!({
+            "message": {
+                "role": "assistant",
+                "content": "今日已完成 3 小时开发。",
+                "tool_calls": [{
+                    "function": {
+                        "name": "aggregate_stats",
+                        "arguments": { "date_from": "2026-12-03" }
+                    }
+                }]
+            },
+            "done": true,
+            "done_reason": "stop"
+        }))
+        .unwrap();
+        assert_eq!(resp.content.as_deref(), Some("今日已完成 3 小时开发。"));
+        assert_eq!(resp.stop_reason, StopReason::ToolCall);
+        let calls = resp.tool_calls.expect("应解析出 Ollama 工具调用");
+        assert_eq!(calls[0].name, "aggregate_stats");
+        assert_eq!(calls[0].arguments["date_from"], "2026-12-03");
+
+        let max_tok = parse_ollama_response(&json!({
+            "message": { "role": "assistant", "content": "截断正文" },
+            "done": true,
+            "done_reason": "length"
+        }))
+        .unwrap();
+        assert_eq!(max_tok.stop_reason, StopReason::MaxTokens);
+
+        let assistant_msg = Message::assistant_with_tool_calls(&calls);
+        let ollama_val = assistant_msg.to_provider_value(AiProvider::Ollama);
+        assert!(
+            ollama_val["tool_calls"][0]["function"]["arguments"].is_object(),
+            "Ollama 多轮历史消息的 arguments 必须为 JSON 对象而非字符串: {ollama_val}"
+        );
+        assert_eq!(
+            ollama_val["tool_calls"][0]["function"]["arguments"]["date_from"],
+            "2026-12-03"
+        );
+    }
+
+    #[test]
+    fn claude与gemini应合并连续工具结果与收束用户提示() {
+        let msgs = vec![
+            Message::user("帮我看今天汇总").to_provider_value(AiProvider::Claude),
+            Message::assistant_with_tool_calls(&[
+                ToolCall {
+                    id: "c1".into(),
+                    name: "aggregate_stats".into(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "get_daily_report".into(),
+                    arguments: json!({}),
+                },
+            ])
+            .to_provider_value(AiProvider::Claude),
+            Message::tool_result_named("c1", "结果1", Some("aggregate_stats"))
+                .to_provider_value(AiProvider::Claude),
+            Message::tool_result_named("c2", "结果2", Some("get_daily_report"))
+                .to_provider_value(AiProvider::Claude),
+            Message::user("（系统提示）时间预算已用完").to_provider_value(AiProvider::Claude),
+        ];
+
+        let (claude_msgs, _, _) = build_claude_request_parts(&msgs, &[]);
+        assert_eq!(
+            claude_msgs.len(),
+            3,
+            "连续 tool_result + wrap_up 必须合并为单条 user: {claude_msgs:?}"
+        );
+        assert_eq!(claude_msgs[2]["role"], "user");
+        let blocks = claude_msgs[2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks[1]["type"], "tool_result");
+        assert_eq!(blocks[2]["type"], "text");
+
+        let gemini_body = build_gemini_request_body(&msgs, &[]);
+        let contents = gemini_body["contents"].as_array().unwrap();
+        assert_eq!(
+            contents.len(),
+            4,
+            "两个 tool 结果应合并为单条 function 消息: {contents:?}"
+        );
+        assert_eq!(contents[2]["role"], "function");
+        assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(contents[3]["role"], "user");
+    }
+
+    #[test]
+    fn gemini思考块不得混入回答正文且非流式应识别max_tokens() {
+        let payload = json!({
+            "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "内部推理不应泄露" },
+                        { "text": "正式结论正文" }
+                    ]
+                }
+            }]
+        });
+        let resp = parse_gemini_response(&payload).unwrap();
+        assert_eq!(resp.content.as_deref(), Some("正式结论正文"));
+        assert_eq!(resp.stop_reason, StopReason::MaxTokens);
+
+        let mut asm = GeminiStreamAssembler::default();
+        assert_eq!(
+            asm.ingest(&json!({
+                "candidates": [{ "content": { "parts": [{ "thought": true, "text": "思考中" }] } }]
+            })),
+            None
+        );
+        assert_eq!(
+            asm.ingest(&json!({
+                "candidates": [{ "content": { "parts": [{ "text": "可见回答" }] }, "finishReason": "STOP" }]
+            }))
+            .as_deref(),
+            Some("可见回答")
+        );
+        assert_eq!(asm.finish().content.as_deref(), Some("可见回答"));
     }
 }

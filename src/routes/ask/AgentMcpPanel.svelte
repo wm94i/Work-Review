@@ -99,7 +99,7 @@
     error = null;
     const id = (editingExistingId ?? formId).trim();
     if (!isValidMcpServerIdInput(id)) {
-      error = t('ask.harness.skillNameInvalid');
+      error = t('ask.harness.mcpIdInvalid');
       return;
     }
     if (!isValidMcpEndpointInput(formEndpoint, formAllowLocalhost)) {
@@ -107,7 +107,7 @@
       return;
     }
     if (!formName.trim()) {
-      error = t('ask.harness.mcpNameLabel');
+      error = t('ask.harness.mcpNameRequired');
       return;
     }
     saving = true;

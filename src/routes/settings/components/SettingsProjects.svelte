@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher, onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { ask } from '@tauri-apps/plugin-dialog';
+  import { confirm } from '$lib/stores/confirm.ts';
   import { cache } from '../../../lib/stores/cache.ts';
   import { formatDurationLocalized, locale, t } from '$lib/i18n/index.ts';
   import { showToast } from '$lib/stores/toast.ts';
@@ -237,7 +237,7 @@
       clearPreview();
       showToast(t('settingsProjects.saved'), 'success');
     } catch (e) {
-      showToast(formatUserError(e, t('common.loadFailedRetry')), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       saving = false;
     }
@@ -256,7 +256,27 @@
       syncProjectsToConfig(updated);
       showToast(t('settingsProjects.saved'), 'success');
     } catch (e) {
-      showToast(formatUserError(e, t('common.loadFailedRetry')), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function moveProject(index: number, delta: -1 | 1) {
+    if (saving) return;
+    const targetIndex = index + delta;
+    if (index < 0 || targetIndex < 0 || targetIndex >= projects.length) return;
+    const nextOrder = projects.map((p) => p.key);
+    const [moved] = nextOrder.splice(index, 1);
+    nextOrder.splice(targetIndex, 0, moved);
+    saving = true;
+    try {
+      const updated = await invoke<ProjectDefinition[]>('reorder_projects', {
+        orderedKeys: nextOrder,
+      });
+      syncProjectsToConfig(updated);
+    } catch (e) {
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       saving = false;
     }
@@ -264,13 +284,13 @@
 
   async function removeProject(project: ProjectDefinition) {
     if (saving) return;
-    const confirmed = await ask(
-      t('settingsProjects.deleteConfirmMessage', { name: project.name }),
-      {
-        title: t('settingsProjects.deleteConfirmTitle'),
-        kind: 'warning',
-      },
-    );
+    const confirmed = await confirm({
+      tone: 'warning',
+      title: t('settingsProjects.deleteConfirmTitle'),
+      message: t('settingsProjects.deleteConfirmMessage', { name: project.name }),
+      confirmText: t('settingsProjects.delete'),
+      cancelText: t('common.cancel'),
+    });
     if (!confirmed) return;
 
     saving = true;
@@ -285,7 +305,7 @@
       }
       showToast(t('settingsProjects.deleted'), 'success');
     } catch (e) {
-      showToast(formatUserError(e, t('common.loadFailedRetry')), 'error');
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       saving = false;
     }
@@ -539,7 +559,7 @@
     </div>
   {:else}
     <ul class="divide-y divide-slate-200/70 dark:divide-[#30363d]/70">
-      {#each projects as project (project.key)}
+      {#each projects as project, index (project.key)}
         <li class="py-3 flex flex-wrap items-start justify-between gap-3">
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
@@ -572,6 +592,28 @@
           </div>
 
           <div class="flex shrink-0 items-center gap-2">
+            {#if projects.length > 1}
+              <button
+                type="button"
+                on:click={() => moveProject(index, -1)}
+                disabled={saving || index === 0}
+                aria-label={t('settingsProjects.moveUp')}
+                title={t('settingsProjects.moveUp')}
+                class="settings-link-action disabled:opacity-35 disabled:cursor-not-allowed"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                on:click={() => moveProject(index, 1)}
+                disabled={saving || index === projects.length - 1}
+                aria-label={t('settingsProjects.moveDown')}
+                title={t('settingsProjects.moveDown')}
+                class="settings-link-action disabled:opacity-35 disabled:cursor-not-allowed"
+              >
+                ↓
+              </button>
+            {/if}
             <button
               type="button"
               on:click={() => startEdit(project)}

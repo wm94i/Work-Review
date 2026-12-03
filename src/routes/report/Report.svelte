@@ -17,6 +17,7 @@
   import { resolveReportMeta, type ResolvedReportMeta } from './reportMeta.ts';
   import {
     extractReportBlockName,
+    formatSectionDisplayTitle,
     getVisibleReportSections,
     parseReportSections,
     reportSectionMarkdownForDisplay,
@@ -129,10 +130,6 @@
   function getLocalDateString() {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  }
-
-  function getYesterdayDateString() {
-    return shiftIsoDate(getLocalDateString(), -1);
   }
 
   // ===== 周报 / 月报周期复盘（M3-6） =====
@@ -298,11 +295,22 @@
     }
   }
 
+  let todayDateStr = getLocalDateString();
+  $: yesterdayDateStr = shiftIsoDate(todayDateStr, -1);
+
+  function syncTodayDate() {
+    const nextToday = getLocalDateString();
+    if (nextToday !== todayDateStr) {
+      todayDateStr = nextToday;
+      weekStatusLocale = '';
+    }
+  }
+
   let report: DailyReport | null = null;
   let loading = false;
   let generating = false;
   let error: string | null = null;
-  let selectedDate = getLocalDateString();
+  let selectedDate = todayDateStr;
   let freshStats: DailyStats | null = null;
   let lastWeekStats: DailyStats | null = null; // 上周同日基线（KPI 参照系;加载失败保持 null,不显示 delta）
   let isYesterdayReport = false; // 标记是否显示的是昨日日报
@@ -318,6 +326,8 @@
   const reportGenerationOwnership = createReportGenerationOwnership();
   let exportInProgress = false;
   let promptSaving = false;
+  let promptSaveQueued = false;
+  let promptSavePromise: Promise<void> | null = null;
   let cacheData: CacheState | null = null;
   // ── 2026-07 日报改版：页头动作收敛为「导出 ▾」菜单 + 生成设置抽屉 ──
   let showExportMenu = false;
@@ -533,24 +543,49 @@
     }
   }
 
-  async function persistReportPrompt() {
-    if (!config || config.ai_mode !== 'summary' || promptSaving) {
+  async function persistReportPrompt(): Promise<void> {
+    if (!config || config.ai_mode !== 'summary') {
       return;
+    }
+    if (promptSavePromise) {
+      promptSaveQueued = true;
+      return promptSavePromise;
     }
 
     promptSaving = true;
-    try {
-      config.daily_report_custom_prompt = (config.daily_report_custom_prompt || '').trim();
-      // 只提交本页负责的字段：页面持有的旧配置整份写回会覆盖托盘 / 段落偏好等刚做的修改
-      await invoke('patch_config', {
-        patch: {
-          daily_report_custom_prompt: config.daily_report_custom_prompt,
-          daily_report_system_prompt_override: config.daily_report_system_prompt_override ?? null,
-        },
-      });
-    } finally {
-      promptSaving = false;
-    }
+    let run: Promise<void> | null = null;
+    run = (async () => {
+      try {
+        do {
+          promptSaveQueued = false;
+          if (!config || config.ai_mode !== 'summary') break;
+          config.daily_report_custom_prompt = (config.daily_report_custom_prompt || '').trim();
+          const override = config.daily_report_system_prompt_override?.trim()
+            ? config.daily_report_system_prompt_override
+            : null;
+          config.daily_report_system_prompt_override = override;
+          // 只提交本页负责的字段：页面持有的旧配置整份写回会覆盖托盘 / 段落偏好等刚做的修改
+          await invoke('patch_config', {
+            patch: {
+              daily_report_custom_prompt: config.daily_report_custom_prompt,
+              daily_report_system_prompt_override: override,
+            },
+          });
+        } while (promptSaveQueued);
+      } catch (e) {
+        console.error('保存日报提示词失败:', e);
+        showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
+        throw e;
+      } finally {
+        if (promptSavePromise === run) {
+          promptSavePromise = null;
+        }
+        promptSaving = false;
+      }
+    })();
+
+    promptSavePromise = run;
+    await run;
   }
 
   /** 预设数量上限：防止胶片区无界增高（与工作时段 MAX_WORK_SEGMENTS 同类防御）。 */
@@ -567,6 +602,7 @@
       });
     } catch (e) {
       console.error('保存预设失败:', e);
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     }
   }
 
@@ -594,11 +630,12 @@
         date: report.date || selectedDate,
         content: report.content,
         exportDir,
+        locale: currentLocale,
       });
       showToast(t('report.exportSuccess', { path: exportPath }), 'success');
     } catch (e) {
       showToast(
-        t('report.exportFailed', { error: formatUserError(e, t('common.loadFailedRetry')) }),
+        t('report.exportFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }),
         'error',
       );
     } finally {
@@ -612,12 +649,27 @@
     exportReportMarkdown();
   }
 
-  /** 导出菜单项（新增）：复制全文——喂周报 / IM 的最短路径,不落盘。 */
+  /** 导出菜单项（新增）：复制全文——按当前可见/钉选段落与干净标题导出，过滤隐藏区块与内部注释标记。 */
   async function copyReportContent() {
     if (!report?.content) return;
     showExportMenu = false;
+    const rawMarkdown = visibleSections.length > 0
+      ? visibleSections
+          .map((section) =>
+            reportSectionMarkdownForDisplay(
+              section,
+              section.displaySectionIndex ?? 0,
+              currentLocale,
+            )
+          )
+          .join('\n\n')
+      : report.content;
+    const cleanMarkdown = rawMarkdown
+      .replace(HTML_COMMENT_RE, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
     try {
-      await navigator.clipboard.writeText(report.content);
+      await navigator.clipboard.writeText(cleanMarkdown);
       showToast(t('report.copySuccess'), 'success');
     } catch (e) {
       showToast(t('report.copyFailed'), 'error');
@@ -638,23 +690,33 @@
     return `${y}-${m}-${d}`;
   }
 
-  // 计算"本周/上周"的范围，约定周一为一周开始
+  // 计算"本周/上周"的范围，约定周一为一周开始（结束日期不超过今日）
   // 注：getDay() 周日=0，周一=1，所以 (day + 6) % 7 是距离本周一的天数
   function weekRange(offsetWeeks: number): { start: string; end: string } {
     const today = new Date();
+    const todayIso = toIsoDate(today);
     const dayFromMonday = (today.getDay() + 6) % 7;
     const monday = new Date(today);
     monday.setDate(today.getDate() - dayFromMonday + offsetWeeks * 7);
     const sunday = new Date(monday);
     sunday.setDate(monday.getDate() + 6);
-    return { start: toIsoDate(monday), end: toIsoDate(sunday) };
+    const endIso = toIsoDate(sunday);
+    return {
+      start: toIsoDate(monday),
+      end: endIso > todayIso ? todayIso : endIso,
+    };
   }
 
   function monthRange(offsetMonths: number): { start: string; end: string } {
     const today = new Date();
+    const todayIso = toIsoDate(today);
     const start = new Date(today.getFullYear(), today.getMonth() + offsetMonths, 1);
     const end = new Date(today.getFullYear(), today.getMonth() + offsetMonths + 1, 0);
-    return { start: toIsoDate(start), end: toIsoDate(end) };
+    const endIso = toIsoDate(end);
+    return {
+      start: toIsoDate(start),
+      end: endIso > todayIso ? todayIso : endIso,
+    };
   }
 
   function applyBatchPreset(preset: BatchPreset) {
@@ -715,7 +777,10 @@
       );
       showBatchExportModal = false;
     } catch (e) {
-      showToast(t('report.batchExportFailed', { error: e }), 'error');
+      showToast(
+        t('report.batchExportFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }),
+        'error',
+      );
     } finally {
       batchExporting = false;
     }
@@ -759,7 +824,6 @@
     currentConfig.daily_report_prompt_presets = currentConfig.daily_report_prompt_presets.filter((_, j) => j !== index);
     if (wasActive) {
       currentConfig.daily_report_custom_prompt = '';
-      persistReportPrompt();
     }
     await savePresets();
   }
@@ -767,11 +831,17 @@
   function selectPromptPreset(preset: PromptPreset, active: boolean) {
     if (!config) return;
     config.daily_report_custom_prompt = active ? '' : preset.prompt;
-    void persistReportPrompt();
+    void persistReportPrompt().catch(() => {});
   }
 
-  function resetSystemPromptOverride() {
-    if (config) config.daily_report_system_prompt_override = null;
+  async function resetSystemPromptOverride() {
+    if (!config) return;
+    config.daily_report_system_prompt_override = null;
+    try {
+      await persistReportPrompt();
+    } catch {
+      // 错误提示已在 persistReportPrompt 内展示
+    }
   }
 
   async function savePresetEditor() {
@@ -801,16 +871,22 @@
   let savingSection = false;
   async function saveEditSection(sections: readonly ReportSection[], index: number) {
     if (savingSection || !report) return;
-    savingSection = true;
     const newContent = editingContent.trim();
+    if (!newContent) {
+      showToast(t('report.editSectionEmpty'), 'error');
+      return;
+    }
+    const parsed = parseReportSections(newContent);
+    if (parsed.length === 0) {
+      showToast(t('report.editSectionEmpty'), 'error');
+      return;
+    }
+    savingSection = true;
     const newSections = [...sections];
-    const parsed = parseReportSections(newContent || '');
-    if (parsed.length > 0) {
-      newSections[index] = parsed[0];
-      // If user added more ## headers, merge them in
-      if (parsed.length > 1) {
-        newSections.splice(index + 1, 0, ...parsed.slice(1));
-      }
+    newSections[index] = parsed[0];
+    // If user added more ## headers, merge them in
+    if (parsed.length > 1) {
+      newSections.splice(index + 1, 0, ...parsed.slice(1));
     }
 
     const fullContent = newSections.map(reportSectionMarkdownForStorage).join('\n');
@@ -824,7 +900,7 @@
       editingSection = -1;
       editingContent = '';
     } catch (e) {
-      showToast(t('report.editSectionFailed') + ': ' + e, 'error');
+      showToast(t('report.editSectionFailed') + ': ' + formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
       savingSection = false;
     }
@@ -970,10 +1046,11 @@
   }
 
   async function loadWeekStripStatus() {
-    if (weekStatusLocale === currentLocale) return;
-    weekStatusLocale = currentLocale;
+    const cacheKey = `${currentLocale}:${todayDateStr}`;
+    if (weekStatusLocale === cacheKey) return;
+    weekStatusLocale = cacheKey;
     const requestId = ++weekStatusRequestId;
-    const todayStr = getLocalDateString();
+    const todayStr = todayDateStr;
     const dates = getCurrentWeekDates().filter((date) => date <= todayStr);
     const entries = await Promise.all(
       dates.map(async (date) => {
@@ -989,12 +1066,12 @@
     weekReportStatus = Object.fromEntries(entries);
   }
 
-  $: { currentLocale; loadWeekStripStatus(); }
+  $: { currentLocale; todayDateStr; loadWeekStripStatus(); }
 
   $: weekStripDays = (() => {
-    // currentLocale 依赖:星期短标签随语言切换
+    // currentLocale / todayDateStr 依赖:星期短标签随语言切换，跨午夜时刷新今日高亮
     currentLocale;
-    const todayStr = getLocalDateString();
+    const todayStr = todayDateStr;
     return getCurrentWeekDates().map((date) => {
       const parsed = new Date(`${date}T12:00:00`);
       return {
@@ -1098,8 +1175,8 @@
   let activeSectionIndex = 0;
   let sectionObserver: IntersectionObserver | null = null;
 
-  function tocTitle(section: VisibleReportSection): string {
-    return (section?.title || '').replace(/^#+\s*/, '').trim();
+  function tocTitle(section: VisibleReportSection, localeCode = currentLocale): string {
+    return formatSectionDisplayTitle(section, localeCode);
   }
 
   /** 段落锚点 action:注册到 IntersectionObserver,滚动时高亮当前段。 */
@@ -1157,7 +1234,9 @@
     invoke<CategoryDefinition[]>('get_categories')
       .then((cats) => { categoryList = cats || []; })
       .catch(() => { categoryList = []; });
+    const todayRolloverTimer = setInterval(syncTodayDate, 60_000);
     return () => {
+      clearInterval(todayRolloverTimer);
       if (typeof window !== 'undefined') {
         window.removeEventListener('hashchange', handleHashChange);
       }
@@ -1166,9 +1245,10 @@
     };
   });
 
-  // 页面重新获得焦点时刷新配置，确保 AI 增强状态为最新
+  // 页面重新获得焦点时刷新配置，确保 AI 增强状态与跨午夜日期为最新
   let configRefreshTimer = 0;
   function refreshConfigOnFocus() {
+    syncTodayDate();
     const now = Date.now();
     if (now - configRefreshTimer < 2000) return;
     configRefreshTimer = now;
@@ -1220,21 +1300,21 @@
             {t('report.previousDay')}
           </button>
           <button
-            class="page-control-btn {selectedDate === getLocalDateString() ? 'page-control-btn-active' : ''}"
-            on:click={() => selectDate(getLocalDateString())}
+            class="page-control-btn {selectedDate === todayDateStr ? 'page-control-btn-active' : ''}"
+            on:click={() => { syncTodayDate(); selectDate(todayDateStr); }}
           >
             {t('report.today')}
           </button>
           <button
-            class="page-control-btn {selectedDate === getYesterdayDateString() ? 'page-control-btn-active' : ''}"
-            on:click={() => selectDate(getYesterdayDateString())}
+            class="page-control-btn {selectedDate === yesterdayDateStr ? 'page-control-btn-active' : ''}"
+            on:click={() => { syncTodayDate(); selectDate(yesterdayDateStr); }}
           >
             {t('report.yesterday')}
           </button>
           {#key `report-date-${currentLocale}`}
             <LocalizedDatePicker
               bind:value={selectedDate}
-              max={getLocalDateString()}
+              max={todayDateStr}
               localeCode={currentLocale}
               triggerClass="page-control-input w-auto"
             />
@@ -1499,7 +1579,7 @@
           <textarea
             id="daily-report-custom-prompt"
             bind:value={config.daily_report_custom_prompt}
-            on:change={persistReportPrompt}
+            on:change={() => void persistReportPrompt().catch(() => {})}
             rows="3"
             class="control-input resize-y min-h-[80px]"
             placeholder={t('report.promptPlaceholder')}
@@ -1526,7 +1606,7 @@
               rows="6"
               class="control-input resize-y min-h-[100px] font-mono text-xs"
               bind:value={config.daily_report_system_prompt_override}
-              on:change={persistReportPrompt}
+              on:change={() => void persistReportPrompt().catch(() => {})}
               placeholder={t('report.systemPromptOverridePlaceholder')}
             ></textarea>
           </div>
@@ -1639,7 +1719,7 @@
 
         <!-- 文章头（居中）：kicker + 日期大标题 + 元信息行（字数 · 生成时间 · 模式徽章）+ TL;DR lead 段 -->
         <header class="report-article-head">
-          <p class="report-article-kicker">{selectedDate === getLocalDateString() ? t('report.todayReport') : t('report.historyReport')}</p>
+          <p class="report-article-kicker">{!isYesterdayReport && selectedDate === todayDateStr ? t('report.todayReport') : t('report.historyReport')}</p>
           <h1 class="report-article-title">{formatReportDate(isYesterdayReport ? report.date : selectedDate)}</h1>
           <div class="report-hero-meta">
             <div class="report-hero-date-row report-article-metaline">
@@ -1670,7 +1750,7 @@
         {#if visibleSections.length > 1}
           <div class="report-anchor-bar" role="navigation" aria-label={t('report.tocLabel')}>
             {#each visibleSections as section, i}
-              {@const anchorLabel = tocTitle(section)}
+              {@const anchorLabel = tocTitle(section, currentLocale)}
               {#if anchorLabel}
                 <button
                   type="button"
@@ -1766,7 +1846,7 @@
           <p class="report-toc-title">{t('report.tocLabel')}</p>
           <ul>
             {#each visibleSections as section, i}
-              {@const label = tocTitle(section)}
+              {@const label = tocTitle(section, currentLocale)}
               {#if label}
                 <li>
                   <button
@@ -1820,7 +1900,7 @@
         <span class="text-3xl">📝</span>
       </div>
       <h3 class="empty-state-title">
-        {selectedDate === getLocalDateString() ? t('report.noReportToday') : t('report.noReportForDate', { date: selectedDate })}
+        {selectedDate === todayDateStr ? t('report.noReportToday') : t('report.noReportForDate', { date: selectedDate })}
       </h3>
       <p class="empty-state-copy mb-5">
         {t('report.aiWillGenerate')}
@@ -1836,7 +1916,7 @@
             {t('report.generating')}
           </div>
         {:else}
-          ✨ {selectedDate === getLocalDateString() ? t('report.generatingToday') : t('report.generatingSelected')}
+          ✨ {selectedDate === todayDateStr ? t('report.generatingToday') : t('report.generatingSelected')}
         {/if}
       </button>
     </div>
@@ -2064,7 +2144,7 @@
             <input
               type="date"
               bind:value={batchStartDate}
-              max={getLocalDateString()}
+              max={todayDateStr}
               class="mt-1 w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#484f58] bg-white dark:bg-[#21262d] text-slate-900 dark:text-[#c9d1d9] focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             />
           </label>
@@ -2073,7 +2153,7 @@
             <input
               type="date"
               bind:value={batchEndDate}
-              max={getLocalDateString()}
+              max={todayDateStr}
               class="mt-1 w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#484f58] bg-white dark:bg-[#21262d] text-slate-900 dark:text-[#c9d1d9] focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             />
           </label>

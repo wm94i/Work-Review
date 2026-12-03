@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createEventDispatcher } from 'svelte';
   import { t } from '$lib/i18n/index.ts';
 
   interface DeviceIdentityConfig {
@@ -16,6 +17,8 @@
 
   export let config: DeviceIdentityConfig;
   export let nodeStatus: NodeGatewayStatus = { deviceId: '', protocolVersion: '', deviceName: '' };
+
+  const dispatch = createEventDispatcher<{ change: null; save: null }>();
 </script>
 
 <div class="settings-subsection">
@@ -38,6 +41,8 @@
       <input
         type="text"
         bind:value={config.node_gateway.device_name}
+        on:input={() => dispatch('change')}
+        on:change={() => dispatch('save')}
         class="mt-0.5 w-full rounded-lg bg-white/70 px-3 py-1.5 text-sm text-slate-900 ring-1 ring-slate-200/70 focus:ring-primary-300 dark:bg-[#161b22]/20 dark:text-[#e6edf3] dark:ring-[#30363d]/70 dark:focus:ring-primary-600 focus:outline-none"
         placeholder={nodeStatus.deviceName}
       />

@@ -13,8 +13,9 @@ pub(crate) fn build_hourly_summary_from_activities(
     ignored_apps: &[String],
     excluded_domains: &[String],
     privacy_filter: &work_review_core::privacy::PrivacyFilter,
+    locale: work_review_core::analysis::AppLocale,
 ) -> Option<work_review_core::database::HourlySummary> {
-    use work_review_core::analysis::hourly::{generate_fallback_summary, HourlyStats};
+    use work_review_core::analysis::hourly::{generate_fallback_summary_for_locale, HourlyStats};
 
     let filtered =
         commands::filter_activities_by_privacy(raw_activities, ignored_apps, excluded_domains);
@@ -26,7 +27,7 @@ pub(crate) fn build_hourly_summary_from_activities(
     }
 
     let stats = HourlyStats::from_activities(acts);
-    let summary = generate_fallback_summary(&stats);
+    let summary = generate_fallback_summary_for_locale(&stats, locale);
 
     Some(work_review_core::database::HourlySummary {
         id: None,
@@ -48,7 +49,7 @@ pub(crate) fn build_hourly_summary(
     date: &str,
     hour: i32,
 ) -> Option<work_review_core::database::HourlySummary> {
-    let (database, ignored_apps, excluded_domains, privacy_config) = {
+    let (database, ignored_apps, excluded_domains, privacy_config, locale) = {
         let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let (ignored_apps, excluded_domains) = commands::collect_privacy_filters(&state_guard);
         (
@@ -56,6 +57,7 @@ pub(crate) fn build_hourly_summary(
             ignored_apps,
             excluded_domains,
             state_guard.config.privacy.clone(),
+            work_review_core::analysis::AppLocale::from_code(&state_guard.config.locale),
         )
     };
 
@@ -70,6 +72,7 @@ pub(crate) fn build_hourly_summary(
                 &ignored_apps,
                 &excluded_domains,
                 &privacy_filter,
+                locale,
             )
         }
         Err(e) => {
@@ -86,13 +89,14 @@ pub(crate) fn save_hourly_summary_from_activities(
     hour: i32,
     raw_activities: Vec<work_review_core::database::Activity>,
 ) {
-    let (ignored_apps, excluded_domains, privacy_config) = {
+    let (ignored_apps, excluded_domains, privacy_config, locale) = {
         let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let (ignored_apps, excluded_domains) = commands::collect_privacy_filters(&state_guard);
         (
             ignored_apps,
             excluded_domains,
             state_guard.config.privacy.clone(),
+            work_review_core::analysis::AppLocale::from_code(&state_guard.config.locale),
         )
     };
     let privacy_filter = work_review_core::privacy::PrivacyFilter::from_config(&privacy_config);
@@ -103,6 +107,7 @@ pub(crate) fn save_hourly_summary_from_activities(
         &ignored_apps,
         &excluded_domains,
         &privacy_filter,
+        locale,
     ) {
         match database.save_hourly_summary(&hourly_summary) {
             Ok(_) => log::info!("小时摘要保存成功: {date} {hour}:00"),
@@ -144,7 +149,7 @@ pub(crate) async fn hourly_summary_task(state: Arc<Mutex<AppState>>) {
             let state_clone = state.clone();
             let date_clone = date.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let (database, ignored_apps, excluded_domains, privacy_config) = {
+                let (database, ignored_apps, excluded_domains, privacy_config, locale) = {
                     let state_guard = state_clone.lock().unwrap_or_else(|e| e.into_inner());
                     let (ignored_apps, excluded_domains) =
                         commands::collect_privacy_filters(&state_guard);
@@ -153,6 +158,9 @@ pub(crate) async fn hourly_summary_task(state: Arc<Mutex<AppState>>) {
                         ignored_apps,
                         excluded_domains,
                         state_guard.config.privacy.clone(),
+                        work_review_core::analysis::AppLocale::from_code(
+                            &state_guard.config.locale,
+                        ),
                     )
                 };
                 match database.get_all_hourly_activities_for_date_without_ocr(&date_clone) {
@@ -171,6 +179,7 @@ pub(crate) async fn hourly_summary_task(state: Arc<Mutex<AppState>>) {
                                 &ignored_apps,
                                 &excluded_domains,
                                 &privacy_filter,
+                                locale,
                             ) {
                                 if let Err(e) = database.save_hourly_summary(&summary) {
                                     log::error!("保存小时摘要失败: {e}");

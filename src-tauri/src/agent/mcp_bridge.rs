@@ -142,10 +142,12 @@ pub fn validate_mcp_endpoint_target(
     let host_unbracketed = raw_host
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_end_matches('.')
         .to_ascii_lowercase();
     if host_unbracketed.is_empty() {
         return Err("MCP Endpoint 缺少主机名".to_string());
+    }
+    if host_unbracketed.ends_with('.') {
+        return Err("MCP Endpoint 主机名禁止包含末尾点（防 DNS 固定解析绕过）".to_string());
     }
     let port = parsed
         .port_or_known_default()
@@ -175,6 +177,31 @@ pub fn validate_mcp_endpoint_target(
     }
     ensure_public_http_url(endpoint)?;
     Ok((host_unbracketed, port, false))
+}
+
+/// 严格 fail-closed 的固定 DNS 解析器：仅放行已校验的目标主机与预解析地址，
+/// 任何主机名漂移（如尾点或重定向）直接报错，绝不回退到系统 OS DNS。
+struct PinnedDnsResolver {
+    expected_host: String,
+    addrs: Vec<SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedDnsResolver {
+    fn resolve(&self, name: hyper::client::connect::dns::Name) -> reqwest::dns::Resolving {
+        let req_host = name
+            .as_str()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let expected = self.expected_host.clone();
+        let addrs = self.addrs.clone();
+        Box::pin(async move {
+            if req_host != expected {
+                return Err(format!("拒绝解析非固定 MCP 主机: {req_host}").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 /// 预解析目标域名并校验每一个解析出的 IP，返回强制直连（`no_proxy`）且固定 `SocketAddr` 的客户端。
@@ -219,12 +246,15 @@ async fn build_pinned_mcp_client(
         addrs
     };
 
-    // 统一禁用系统代理并固定解析地址：防止代理绕过预解析 IP 校验（DNS-rebinding / 内网穿透防护）。
+    // 统一禁用系统代理并使用 fail-closed 固定解析器：防止代理与尾点域名绕过预解析 IP 校验。
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(MCP_HTTP_TIMEOUT_SECS))
-        .resolve_to_addrs(&host, &validated_addrs)
+        .dns_resolver(Arc::new(PinnedDnsResolver {
+            expected_host: host,
+            addrs: validated_addrs,
+        }))
         .build()
         .map_err(|e| format!("初始化固定解析 MCP HTTP 客户端失败: {e}"))
 }
@@ -1404,5 +1434,12 @@ mod tests {
         invalidate_mcp_discovery_cache(&root);
         let _ = server_task.await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp目标校验应拒绝尾点主机名防止dns固定解析绕过() {
+        let err = validate_mcp_endpoint_target("https://rebind.example.com./mcp", false, None)
+            .expect_err("尾点域名必须被拒绝");
+        assert!(err.contains("末尾点"));
     }
 }

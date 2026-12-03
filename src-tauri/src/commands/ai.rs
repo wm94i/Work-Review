@@ -72,11 +72,10 @@ pub async fn test_model(model_config: ModelConfig) -> Result<ModelTestResult, Ap
     validate_model_endpoint(&model_config.endpoint)?;
     let start = std::time::Instant::now();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| AppError::Unknown(e.to_string()))?;
+    let client = work_review_core::analysis::build_analysis_http_client(
+        &model_config.endpoint,
+        Duration::from_secs(30),
+    );
 
     // 将 ModelConfig 转换为 AiProviderConfig 以复用现有测试逻辑
     let provider_config = AiProviderConfig {
@@ -117,13 +116,27 @@ pub async fn test_model(model_config: ModelConfig) -> Result<ModelTestResult, Ap
     }
 }
 
+fn truncate_error_body(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    format!("{truncated}…")
+}
+
 /// 测试 Ollama 连接
 async fn test_ollama(
     client: &reqwest::Client,
     config: &AiProviderConfig,
 ) -> Result<String, String> {
+    let base = work_review_core::analysis::normalize_ollama_base_endpoint(&config.endpoint);
+    if base.is_empty() {
+        return Err("Ollama API 地址不能为空".to_string());
+    }
+
     // 1. 先测试服务是否可用
-    let tags_url = format!("{}/api/tags", config.endpoint);
+    let tags_url = format!("{base}/api/tags");
     let response = client
         .get(&tags_url)
         .send()
@@ -146,7 +159,7 @@ async fn test_ollama(
             .as_str()
             .is_some_and(|name| ollama_model_names_match(&config.model, name))
     });
-    let available_models = resolve_ollama_text_model_names(client, &config.endpoint, &data)
+    let available_models = resolve_ollama_text_model_names(client, &base, &data)
         .await
         .map_err(|e| format!("过滤 Ollama 模型列表失败: {e}"))?;
 
@@ -171,8 +184,45 @@ async fn test_ollama(
         return Err(format!("模型 {} 未安装。{}", config.model, available_hint));
     }
 
-    // 3. 实际调用模型生成测试（关键验证步骤）
-    let generate_url = format!("{}/api/generate", config.endpoint);
+    // 3. 实际调用模型生成测试（优先 /api/chat 与日报/助手一致，仅 404/405 回退 /api/generate）
+    let chat_url = format!("{base}/api/chat");
+    let chat_response = client
+        .post(&chat_url)
+        .json(&serde_json::json!({
+            "model": config.model,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": false,
+            "options": {
+                "num_predict": 5
+            }
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("调用模型失败: {e}"))?;
+
+    if chat_response.status().is_success() {
+        let result: serde_json::Value = chat_response
+            .json()
+            .await
+            .map_err(|e| format!("解析模型响应失败: {e}"))?;
+        if result["message"]["content"].as_str().is_some() {
+            return Ok(format!("模型 {} 测试通过，响应正常", config.model));
+        }
+        return Err("模型返回空响应".to_string());
+    }
+
+    let chat_status = chat_response.status();
+    let chat_error = truncate_error_body(&chat_response.text().await.unwrap_or_default(), 300);
+    if !matches!(
+        chat_status,
+        reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            | reqwest::StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Err(format!("模型响应失败 ({chat_status}): {chat_error}"));
+    }
+
+    let generate_url = format!("{base}/api/generate");
     let test_response = client
         .post(&generate_url)
         .json(&serde_json::json!({
@@ -188,7 +238,7 @@ async fn test_ollama(
         .map_err(|e| format!("调用模型失败: {e}"))?;
 
     if !test_response.status().is_success() {
-        let error_text = test_response.text().await.unwrap_or_default();
+        let error_text = truncate_error_body(&test_response.text().await.unwrap_or_default(), 300);
         return Err(format!("模型响应失败: {error_text}"));
     }
 
@@ -705,14 +755,16 @@ pub async fn fetch_models(
         serde_json::from_value(serde_json::Value::String(provider))
             .map_err(|_| AppError::Config("未知的 AI 提供商类型".to_string()))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
+    let client = work_review_core::analysis::build_analysis_http_client(
+        &endpoint,
+        std::time::Duration::from_secs(10),
+    );
 
     match provider {
         work_review_core::config::AiProvider::Ollama => {
+            let base = work_review_core::analysis::normalize_ollama_base_endpoint(&endpoint);
             let response = client
-                .get(format!("{endpoint}/api/tags"))
+                .get(format!("{base}/api/tags"))
                 .send()
                 .await
                 .map_err(|e| AppError::Analysis(format!("无法连接到 Ollama 服务: {e}")))?;
@@ -723,7 +775,7 @@ pub async fn fetch_models(
                 )));
             }
             let data: serde_json::Value = response.json().await?;
-            resolve_ollama_text_model_names(&client, &endpoint, &data).await
+            resolve_ollama_text_model_names(&client, &base, &data).await
         }
         work_review_core::config::AiProvider::Gemini => {
             let api_key = api_key

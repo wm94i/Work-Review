@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { t } from '$lib/i18n/index.ts';
-  import { invoke } from '@tauri-apps/api/core';
+  import { locale, t } from '$lib/i18n/index.ts';
   import { createEventDispatcher } from 'svelte';
 
   interface LocalApiStatus {
@@ -20,14 +19,15 @@
   let examplesExpanded = false;
   let activeApiCategory = 'all';
 
+  $: currentLocale = $locale;
   $: curlBase = localStatus.baseUrl || 'http://127.0.0.1:47831';
 
-  function curlCommand(method: string, path: string, body?: Record<string, unknown>): string {
+  function curlCommand(baseUrl: string, method: string, path: string, body?: Record<string, unknown>): string {
     const headers = ['-H', '"Content-Type: application/json"'];
     if (path !== '/health') {
       headers.push('-H', `"Authorization: Bearer ${AUTH_TOKEN_PLACEHOLDER}"`);
     }
-    const parts = ['curl', '-X', method, `"${curlBase}${path}"`, ...headers];
+    const parts = ['curl', '-X', method, `"${baseUrl}${path}"`, ...headers];
     if (body) {
       parts.push('-d', `'${JSON.stringify(body)}'`);
     }
@@ -43,28 +43,32 @@
     }
   }
 
-  const examples = [
-    { cat: 'system', method: 'GET', path: '/health', desc: t('nodeGatewayPage.exampleHealthDesc'), cmd: curlCommand('GET', '/health') },
-    { cat: 'system', method: 'GET', path: '/v1/device', desc: t('nodeGatewayPage.exampleDeviceDesc'), cmd: curlCommand('GET', '/v1/device') },
-    { cat: 'system', method: 'GET', path: '/v1/storage/stats', desc: t('nodeGatewayPage.exampleStorageStatsDesc'), cmd: curlCommand('GET', '/v1/storage/stats') },
-    { cat: 'system', method: 'POST', path: '/v1/screenshots/capture', desc: t('nodeGatewayPage.exampleCaptureScreenshotDesc'), cmd: curlCommand('POST', '/v1/screenshots/capture') },
-    { cat: 'report', method: 'GET', path: '/v1/reports', desc: t('nodeGatewayPage.exampleReportsDesc'), cmd: curlCommand('GET', '/v1/reports') },
-    { cat: 'report', method: 'GET', path: '/v1/reports/:date', desc: t('nodeGatewayPage.exampleReportByDateDesc'), cmd: curlCommand('GET', '/v1/reports/2025-01-15') },
-    { cat: 'report', method: 'GET', path: '/v1/reports/generate', desc: t('nodeGatewayPage.exampleGenerateDesc'), cmd: curlCommand('GET', '/v1/reports/generate?date=2025-01-15') },
-    { cat: 'report', method: 'POST', path: '/v1/reports/export-markdown', desc: t('nodeGatewayPage.exampleExportDesc'), cmd: curlCommand('POST', '/v1/reports/export-markdown', { date: '2025-01-15', content: '# Report', export_dir: '/path/to/dir' }) },
-    { cat: 'report', method: 'GET', path: '/v1/weekly-review', desc: t('nodeGatewayPage.exampleWeeklyReviewDesc'), cmd: curlCommand('GET', '/v1/weekly-review?date_from=2025-01-13&date_to=2025-01-19') },
-    { cat: 'timeline', method: 'GET', path: '/v1/timeline/:date', desc: t('nodeGatewayPage.exampleTimelineDesc'), cmd: curlCommand('GET', '/v1/timeline/2025-01-15') },
-    { cat: 'timeline', method: 'GET', path: '/v1/activities/:date', desc: t('nodeGatewayPage.exampleActivitiesDesc'), cmd: curlCommand('GET', '/v1/activities/2025-01-15') },
-    { cat: 'timeline', method: 'GET', path: '/v1/hourly-summaries/:date', desc: t('nodeGatewayPage.exampleHourlySummariesDesc'), cmd: curlCommand('GET', '/v1/hourly-summaries/2025-01-15') },
-    { cat: 'stats', method: 'GET', path: '/v1/stats/today', desc: t('nodeGatewayPage.exampleStatsTodayDesc'), cmd: curlCommand('GET', '/v1/stats/today') },
-    { cat: 'stats', method: 'GET', path: '/v1/stats/daily/:date', desc: t('nodeGatewayPage.exampleStatsDailyDesc'), cmd: curlCommand('GET', '/v1/stats/daily/2025-01-15') },
-    { cat: 'stats', method: 'GET', path: '/v1/stats/overview', desc: t('nodeGatewayPage.exampleStatsOverviewDesc'), cmd: curlCommand('GET', '/v1/stats/overview?mode=week&date=2025-01-17') },
-    { cat: 'stats', method: 'GET', path: '/v1/hourly-app-breakdown/:date', desc: t('nodeGatewayPage.exampleHourlyBreakdownDesc'), cmd: curlCommand('GET', '/v1/hourly-app-breakdown/2025-01-15') },
-    { cat: 'stats', method: 'GET', path: '/v1/apps/recent', desc: t('nodeGatewayPage.exampleAppsRecentDesc'), cmd: curlCommand('GET', '/v1/apps/recent') },
-    { cat: 'stats', method: 'GET', path: '/v1/apps/category-overview', desc: t('nodeGatewayPage.exampleAppsCategoryDesc'), cmd: curlCommand('GET', '/v1/apps/category-overview') },
-    { cat: 'stats', method: 'GET', path: '/v1/categories', desc: t('nodeGatewayPage.exampleCategoriesDesc'), cmd: curlCommand('GET', '/v1/categories') },
-    { cat: 'stats', method: 'GET', path: '/v1/categories/semantic', desc: t('nodeGatewayPage.exampleSemanticCategoriesDesc'), cmd: curlCommand('GET', '/v1/categories/semantic') },
-  ];
+  $: examples = (() => {
+    currentLocale;
+    const base = curlBase;
+    return [
+      { cat: 'system', method: 'GET', path: '/health', desc: t('nodeGatewayPage.exampleHealthDesc'), cmd: curlCommand(base, 'GET', '/health') },
+      { cat: 'system', method: 'GET', path: '/v1/device', desc: t('nodeGatewayPage.exampleDeviceDesc'), cmd: curlCommand(base, 'GET', '/v1/device') },
+      { cat: 'system', method: 'GET', path: '/v1/storage/stats', desc: t('nodeGatewayPage.exampleStorageStatsDesc'), cmd: curlCommand(base, 'GET', '/v1/storage/stats') },
+      { cat: 'system', method: 'POST', path: '/v1/screenshots/capture', desc: t('nodeGatewayPage.exampleCaptureScreenshotDesc'), cmd: curlCommand(base, 'POST', '/v1/screenshots/capture') },
+      { cat: 'report', method: 'GET', path: '/v1/reports', desc: t('nodeGatewayPage.exampleReportsDesc'), cmd: curlCommand(base, 'GET', '/v1/reports') },
+      { cat: 'report', method: 'GET', path: '/v1/reports/:date', desc: t('nodeGatewayPage.exampleReportByDateDesc'), cmd: curlCommand(base, 'GET', '/v1/reports/2025-01-15') },
+      { cat: 'report', method: 'GET', path: '/v1/reports/generate', desc: t('nodeGatewayPage.exampleGenerateDesc'), cmd: curlCommand(base, 'GET', '/v1/reports/generate?date=2025-01-15') },
+      { cat: 'report', method: 'POST', path: '/v1/reports/export-markdown', desc: t('nodeGatewayPage.exampleExportDesc'), cmd: curlCommand(base, 'POST', '/v1/reports/export-markdown', { date: '2025-01-15', content: '# Report', export_dir: '/path/to/dir' }) },
+      { cat: 'report', method: 'GET', path: '/v1/weekly-review', desc: t('nodeGatewayPage.exampleWeeklyReviewDesc'), cmd: curlCommand(base, 'GET', '/v1/weekly-review?date_from=2025-01-13&date_to=2025-01-19') },
+      { cat: 'timeline', method: 'GET', path: '/v1/timeline/:date', desc: t('nodeGatewayPage.exampleTimelineDesc'), cmd: curlCommand(base, 'GET', '/v1/timeline/2025-01-15') },
+      { cat: 'timeline', method: 'GET', path: '/v1/activities/:date', desc: t('nodeGatewayPage.exampleActivitiesDesc'), cmd: curlCommand(base, 'GET', '/v1/activities/2025-01-15') },
+      { cat: 'timeline', method: 'GET', path: '/v1/hourly-summaries/:date', desc: t('nodeGatewayPage.exampleHourlySummariesDesc'), cmd: curlCommand(base, 'GET', '/v1/hourly-summaries/2025-01-15') },
+      { cat: 'stats', method: 'GET', path: '/v1/stats/today', desc: t('nodeGatewayPage.exampleStatsTodayDesc'), cmd: curlCommand(base, 'GET', '/v1/stats/today') },
+      { cat: 'stats', method: 'GET', path: '/v1/stats/daily/:date', desc: t('nodeGatewayPage.exampleStatsDailyDesc'), cmd: curlCommand(base, 'GET', '/v1/stats/daily/2025-01-15') },
+      { cat: 'stats', method: 'GET', path: '/v1/stats/overview', desc: t('nodeGatewayPage.exampleStatsOverviewDesc'), cmd: curlCommand(base, 'GET', '/v1/stats/overview?mode=week&date=2025-01-17') },
+      { cat: 'stats', method: 'GET', path: '/v1/hourly-app-breakdown/:date', desc: t('nodeGatewayPage.exampleHourlyBreakdownDesc'), cmd: curlCommand(base, 'GET', '/v1/hourly-app-breakdown/2025-01-15') },
+      { cat: 'stats', method: 'GET', path: '/v1/apps/recent', desc: t('nodeGatewayPage.exampleAppsRecentDesc'), cmd: curlCommand(base, 'GET', '/v1/apps/recent') },
+      { cat: 'stats', method: 'GET', path: '/v1/apps/category-overview', desc: t('nodeGatewayPage.exampleAppsCategoryDesc'), cmd: curlCommand(base, 'GET', '/v1/apps/category-overview') },
+      { cat: 'stats', method: 'GET', path: '/v1/categories', desc: t('nodeGatewayPage.exampleCategoriesDesc'), cmd: curlCommand(base, 'GET', '/v1/categories') },
+      { cat: 'stats', method: 'GET', path: '/v1/categories/semantic', desc: t('nodeGatewayPage.exampleSemanticCategoriesDesc'), cmd: curlCommand(base, 'GET', '/v1/categories/semantic') },
+    ];
+  })();
 </script>
 
 <div>
@@ -78,7 +82,7 @@
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" />
       </svg>
       <span class="text-sm font-medium text-slate-700 dark:text-[#c9d1d9]">{t('nodeGatewayPage.apiExamples')}</span>
-      <span class="text-[10px] text-slate-400">20 endpoints</span>
+      <span class="text-[10px] text-slate-400">{t('nodeGatewayPage.endpointCount', { count: examples.length })}</span>
     </div>
     <svg class="w-4 h-4 text-slate-400 transition-transform {examplesExpanded ? 'rotate-180' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24">
       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />

@@ -15,7 +15,7 @@
   export let config: DeviceRegistryConfig;
   export let localStatus: { baseUrl: string } = { baseUrl: '' };
 
-  const dispatch = createEventDispatcher<{ save: null }>();
+  const dispatch = createEventDispatcher<{ change: null; save: null }>();
 </script>
 
 <div class="space-y-2">
@@ -27,6 +27,7 @@
       on:click={() => {
         if (!config.node_devices) config.node_devices = [];
         config.node_devices = [...config.node_devices, { name: '', url: '', token: '' }];
+        dispatch('change');
       }}
     >
       {t('nodeGatewayPage.addDevice')}
@@ -45,6 +46,8 @@
           <input
             type="text"
             bind:value={device.name}
+            on:input={() => dispatch('change')}
+            on:change={() => dispatch('save')}
             class="mt-0.5 w-full rounded-md bg-white/80 px-2 py-1 text-sm text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
             placeholder="Office PC"
           />
@@ -54,6 +57,8 @@
           <input
             type="text"
             bind:value={device.url}
+            on:input={() => dispatch('change')}
+            on:change={() => dispatch('save')}
             class="mt-0.5 w-full rounded-md bg-white/80 px-2 py-1 text-sm font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
             placeholder="http://192.168.1.100:47831"
           />
@@ -63,6 +68,8 @@
           <input
             type="password"
             bind:value={device.token}
+            on:input={() => dispatch('change')}
+            on:change={() => dispatch('save')}
             class="mt-0.5 w-full rounded-md bg-white/80 px-2 py-1 text-xs font-mono text-slate-900 ring-1 ring-slate-200 focus:ring-primary-300 dark:bg-[#30363d]/50 dark:text-[#e6edf3] dark:ring-[#484f58] dark:focus:ring-primary-600 focus:outline-none"
             placeholder="wr-local-..."
           />

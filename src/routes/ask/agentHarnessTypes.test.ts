@@ -82,10 +82,16 @@ test('AgentHarnessDrawer 与 Ask 接入应保持安全渲染且使用最新命�
   assert.equal(isValidMcpServerIdInput('_bar'), false);
   assert.equal(isValidMcpServerIdInput('a__b'), false);
   assert.equal(isValidMcpEndpointInput('https://mcp.example.com/rpc', false), true);
+  assert.equal(isValidMcpEndpointInput('https://mcp.example.com./rpc', false), false);
   assert.equal(isValidMcpEndpointInput('http://mcp.example.com/rpc', false), false);
   assert.equal(isValidMcpEndpointInput('http://127.0.0.1:27124/mcp', false), false);
   assert.equal(isValidMcpEndpointInput('http://127.0.0.1:27124/mcp', true), true);
   assert.equal(isValidMcpEndpointInput('file:///etc/passwd', true), false);
   assert.equal(isValidMcpEndpointInput('https://user:pass@example.com/rpc', false), false);
   assert.equal(formatRoutineSchedule({ kind: 'daily_at', hour: 9, minute: 5 }, 'zh-CN'), '每天 09:05');
+  assert.equal(formatRoutineSchedule({ kind: 'interval_minutes', every_minutes: 30 }, 'zh-TW'), '每 30 分鐘');
+  assert.equal(formatRoutineSchedule({ kind: 'manual_only' }, 'zh-TW'), '僅手動');
+  assert.equal(formatRoutineSchedule({ kind: 'daily_at', hour: 9, minute: 5 }, 'en'), 'Daily 09:05');
+  assert.equal(formatRoutineSchedule({ kind: 'interval_minutes', every_minutes: 30 }, 'ar'), 'كل 30 دقيقة');
+  assert.equal(formatRoutineSchedule({ kind: 'manual_only' }, 'ar'), 'يدوياً فقط');
 });

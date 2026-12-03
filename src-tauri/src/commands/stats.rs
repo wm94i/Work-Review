@@ -51,7 +51,7 @@ fn apply_website_semantic_rules_to_stats(
 
 /// 从 `AppState` 短暂加锁提取的统计查询上下文，允许在释放全局锁后并发执行 SQLite 只读查询与聚合。
 #[derive(Clone)]
-struct OverviewQueryContext {
+pub(crate) struct OverviewQueryContext {
     database: work_review_core::database::Database,
     segments: Vec<work_review_core::config::WorkTimeSegment>,
     ignored_apps: Vec<String>,
@@ -64,7 +64,7 @@ struct OverviewQueryContext {
 }
 
 impl OverviewQueryContext {
-    fn from_state(state: &AppState) -> Self {
+    pub(crate) fn from_state(state: &AppState) -> Self {
         let (ignored_apps, excluded_domains) = collect_privacy_filters(state);
         Self {
             database: state.database.clone(),
@@ -93,7 +93,7 @@ impl OverviewQueryContext {
         apply_website_semantic_rules_to_stats(stats, &self.website_semantic_rules)
     }
 
-    fn load_single_day(&self, date: &str) -> Result<DailyStats, AppError> {
+    pub(crate) fn load_single_day(&self, date: &str) -> Result<DailyStats, AppError> {
         let stats = self.database.get_daily_stats_with_projects_filtered(
             date,
             &self.segments,

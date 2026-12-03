@@ -1,5 +1,4 @@
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 use work_review_core::config::AppConfig;
@@ -11,7 +10,6 @@ use work_review_core::privacy::{
     collect_privacy_filters, matches_excluded_domain, matches_ignored_app,
 };
 use work_review_skills_engine::engine::SkillEngine;
-use work_review_skills_engine::executor::{ExecutionContext, OutputContentType};
 use work_review_skills_engine::model::Permission as SkillPermission;
 
 struct AppState {
@@ -1115,37 +1113,19 @@ fn handle_tool_call(name: &str, args: &Value, state: &Arc<Mutex<AppState>>) -> V
                 }]
             })
         }),
-        "execute_skill" => with_policy_check(state, name, Permission::ExecuteSkill, |s| {
-            let skill_id = args["skill_id"].as_str().unwrap_or("").to_string();
-            let params_map: HashMap<String, Value> = args
-                .get("params")
-                .and_then(|p| serde_json::from_value(p.clone()).ok())
-                .unwrap_or_default();
-
-            let ctx = ExecutionContext {
-                params: params_map,
-                db_path: String::new(),
-                ai_endpoint: Some(s.config.text_model.endpoint.clone()),
-                ai_api_key: s.config.text_model.api_key.clone(),
-                ai_model: Some(s.config.text_model.model.clone()),
-                // MCP 客户端属外部调用方，默认拒绝含 Script 步骤的技能
-                allow_script_skills: false,
-            };
-
-            let result = s.skills.execute(&skill_id, &ctx);
-            let content_type = match result.content_type {
-                OutputContentType::Text => "text",
-                OutputContentType::Markdown => "markdown",
-                OutputContentType::Json => "json",
-            };
+        "execute_skill" => with_policy_check(state, name, Permission::ExecuteSkill, |_s| {
+            let skill_id = args["skill_id"].as_str().unwrap_or("").trim();
+            // skills-engine 当前仅保留声明式原型，未接入真实 SQLite/隐私过滤/AI 执行链路；
+            // 显式 fail-closed 返回错误，避免向外暴露虚假的 `success: true` / `"Report saved"` 占位输出。
             json!({
                 "content": [{
                     "type": "text",
-                    "text": format!("Skill: {} | Type: {} | Duration: {}ms | Success: {}\n\n{}",
-                        result.skill_id, content_type, result.duration_ms, result.success,
-                        result.output)
+                    "text": format!(
+                        "execute_skill 当前不可用（skill_id={}）：声明式 skills-engine 尚未接入真实数据源执行，请改用具体的查询/日报 MCP 工具。",
+                        if skill_id.is_empty() { "<empty>" } else { skill_id }
+                    )
                 }],
-                "isError": !result.success
+                "isError": true
             })
         }),
         "list_skills" => with_policy_check(state, name, Permission::ExecuteSkill, |s| {

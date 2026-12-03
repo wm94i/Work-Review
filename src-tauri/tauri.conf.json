@@ -76,7 +76,7 @@
   },
   "productName": "Work Review",
   "mainBinaryName": "Work_Review",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "identifier": "com.workreview.app",
   "plugins": {
     "updater": {

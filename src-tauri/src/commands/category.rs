@@ -60,6 +60,32 @@ pub(crate) fn get_app_category_overview_inner(
         .collect())
 }
 
+/// 把助手/用户传入的分类参数（支持自定义分类 key/名称、内置英文 key、内置中文名/简称）
+/// 解析为规范分类 key；无法识别时返回明确错误，避免静默落回 `"other"` 并改写历史活动。
+/// 优先匹配精确自定义分类，防止包含内置关键字的自定义分类（如「游戏开发」「AI 设计」）
+/// 被内置部分匹配错误吞并。
+pub(crate) fn resolve_writable_category_key(
+    config: &AppConfig,
+    input: &str,
+) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("分类不能为空".to_string());
+    }
+    let lower = trimmed.to_lowercase();
+    if let Some(custom) = config.custom_categories.iter().find(|c| {
+        c.key.trim().eq_ignore_ascii_case(trimmed) || c.name.trim().to_lowercase() == lower
+    }) {
+        return Ok(custom.key.clone());
+    }
+    if let Some(builtin) = crate::agent::tools::resolve_category_key(trimmed) {
+        return Ok(builtin);
+    }
+    Err(format!(
+        "无法识别的分类「{trimmed}」。可用内置分类：开发(development)、浏览器(browser)、通讯(communication)、办公(office)、设计(design)、娱乐(entertainment)、其他(other)，或已创建的自定义分类名称/key。"
+    ))
+}
+
 pub(crate) fn upsert_app_category_rule(config: &mut AppConfig, app_name: &str, category: &str) {
     let normalized_app_name = work_review_core::categorize::normalize_display_app_name(app_name);
     let custom_keys: Vec<String> = config

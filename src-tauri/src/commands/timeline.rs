@@ -21,19 +21,33 @@ pub(crate) fn get_timeline_inner(
         (guard.database.clone(), ignored_apps, excluded_domains)
     };
     let clamped_limit = limit.map(|l| l.clamp(1, 50_000));
-    let activities = database.get_timeline(&date, clamped_limit, offset)?;
-    let filtered = filter_activities_by_privacy(activities, &ignored_apps, &excluded_domains);
-
-    if !ignored_apps.is_empty() || !excluded_domains.is_empty() {
+    let has_privacy_filters = !ignored_apps.is_empty() || !excluded_domains.is_empty();
+    let paged = if has_privacy_filters {
+        // 先按隐私规则过滤再执行分页切片：避免 SQL LIMIT 先截断后过滤导致单页条数 < PAGE_SIZE，
+        // 从而让前端误判 hasMore = false 并截断当日剩余全部时间线记录。
+        let all_day = database.get_timeline(&date, Some(50_000), Some(0))?;
+        let filtered = filter_activities_by_privacy(all_day, &ignored_apps, &excluded_domains);
+        let offset_val = offset.unwrap_or(0) as usize;
+        let result: Vec<Activity> = match clamped_limit {
+            Some(limit_val) => filtered
+                .into_iter()
+                .skip(offset_val)
+                .take(limit_val as usize)
+                .collect(),
+            None => filtered.into_iter().skip(offset_val).collect(),
+        };
         log::info!(
-            "隐私过滤: 需过滤应用 {:?}, 域名 {:?}，结果 {} 条",
+            "隐私过滤: 需过滤应用 {:?}, 域名 {:?}，本页结果 {} 条",
             ignored_apps,
             excluded_domains,
-            filtered.len()
+            result.len()
         );
-    }
+        result
+    } else {
+        database.get_timeline(&date, clamped_limit, offset)?
+    };
 
-    Ok(filtered)
+    Ok(paged)
 }
 
 /// 获取指定日期的时间线
@@ -210,4 +224,101 @@ pub async fn get_screenshot_full(
     tokio::task::spawn_blocking(move || screenshot_service.generate_full_image_base64(&full_path))
         .await
         .map_err(|e| AppError::Unknown(format!("原图加载任务异常: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use work_review_core::config::{AppConfig, AppPrivacyRule, PrivacyLevel};
+
+    #[test]
+    fn 隐私过滤应在时间线分页切片之前执行避免提前截断() {
+        let mut config = AppConfig::default();
+        config.privacy.app_rules.push(AppPrivacyRule {
+            app_name: "SecretApp".to_string(),
+            level: PrivacyLevel::Ignored,
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("timeline-paging-test-{}", uuid::Uuid::new_v4()));
+        let cleanup_dir = data_dir.clone();
+        let database = work_review_core::database::Database::new(std::path::Path::new(":memory:"))
+            .expect("创建内存数据库失败");
+        let base_ts = chrono::Local
+            .with_ymd_and_hms(2026, 6, 22, 10, 0, 0)
+            .earliest()
+            .expect("构造本地时间失败")
+            .timestamp();
+
+        // 写入 15 条正常活动 + 5 条位于最新位置的忽略应用活动（共 20 条）
+        for idx in 0..20 {
+            let app_name = if idx >= 15 {
+                "SecretApp".to_string()
+            } else {
+                format!("NormalApp{idx}")
+            };
+            database
+                .insert_activity(&Activity {
+                    id: None,
+                    timestamp: base_ts + idx * 60,
+                    app_name,
+                    window_title: format!("Window {idx}"),
+                    screenshot_path: String::new(),
+                    ocr_text: None,
+                    category: "development".to_string(),
+                    duration: 60,
+                    browser_url: None,
+                    executable_path: None,
+                    semantic_category: None,
+                    semantic_confidence: None,
+                    screenshot_url: None,
+                })
+                .expect("写入测试活动失败");
+        }
+
+        let state = Arc::new(Mutex::new(AppState {
+            config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            database,
+            privacy_filter: work_review_core::privacy::PrivacyFilter::from_config(&config.privacy),
+            screenshot_service: crate::screenshot::ScreenshotService::new(
+                &data_dir,
+                &config.storage,
+            ),
+            storage_manager: crate::storage::StorageManager::new(&data_dir, config.storage.clone()),
+            config,
+            config_path: data_dir.join("config.json"),
+            data_dir,
+            is_recording: false,
+            is_paused: false,
+            pause_until: None,
+            avatar_state: crate::avatar_engine::default_avatar_state(),
+            avatar_generating_report: false,
+            generating_report: false,
+            localhost_api_runtime: Default::default(),
+            telegram_bot_runtime: Default::default(),
+            wecom_bot_runtime: Default::default(),
+            cached_active_window: None,
+        }));
+
+        let page1 =
+            get_timeline_inner("2026-06-22".to_string(), Some(12), Some(0), &state).unwrap();
+        let page2 =
+            get_timeline_inner("2026-06-22".to_string(), Some(12), Some(12), &state).unwrap();
+
+        assert_eq!(page1.len(), 12, "第一页应填满 12 条正常记录，不能提前截断");
+        assert_eq!(page2.len(), 3, "第二页应无遗漏返回剩余 3 条记录");
+        assert!(page1.iter().all(|a| a.app_name != "SecretApp"));
+        assert!(page2.iter().all(|a| a.app_name != "SecretApp"));
+        let all_names: std::collections::HashSet<&str> = page1
+            .iter()
+            .chain(page2.iter())
+            .map(|a| a.app_name.as_str())
+            .collect();
+        assert_eq!(
+            all_names.len(),
+            15,
+            "两页合计应覆盖全部 15 条正常记录且无重复"
+        );
+        let _ = std::fs::remove_dir_all(&cleanup_dir);
+    }
 }

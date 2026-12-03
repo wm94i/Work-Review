@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import {
   reduceStreamEvent,
+  settlePendingSteps,
   type StreamMessage,
   type StreamReference,
   type StreamStep,
@@ -331,4 +332,79 @@ test('stepResult 应忽略 references 中的非对象元素', () => {
   assert.deepEqual(step.references, [validReference]);
   assert.deepEqual(result.message.references, [validReference]);
   assert.equal(result.terminal, false);
+});
+
+test('stepResult 到达时应收尾仍处于 pending 的确认状态', () => {
+  const pendingMsg = baseMessage({
+    steps: [
+      {
+        tool: 'create_todo',
+        label: '新建待办',
+        status: 'running',
+        confirmId: 'c-2',
+        confirmStatus: 'pending',
+      },
+    ],
+  });
+
+  const approvedRes = reduceStreamEvent(pendingMsg, {
+    type: 'stepResult',
+    tool: 'create_todo',
+    ok: true,
+    hits: 1,
+    references: [],
+  });
+  assert.equal(messageSteps(approvedRes.message)[0]?.confirmStatus, 'approved');
+  assert.equal(messageSteps(approvedRes.message)[0]?.status, 'done');
+
+  const deniedRes = reduceStreamEvent(pendingMsg, {
+    type: 'stepResult',
+    tool: 'create_todo',
+    ok: false,
+    hits: 0,
+    references: [],
+  });
+  assert.equal(messageSteps(deniedRes.message)[0]?.confirmStatus, 'denied');
+  assert.equal(messageSteps(deniedRes.message)[0]?.status, 'done');
+});
+
+test('done 与 error 应收尾遗留的 running 步骤与 pending 确认', () => {
+  const interrupted = baseMessage({
+    steps: [
+      { tool: 'search_memory', status: 'done', ok: true, hits: 2 },
+      {
+        tool: 'create_todo',
+        status: 'running',
+        confirmId: 'c-3',
+        confirmStatus: 'pending',
+      },
+    ],
+  });
+
+  const doneRes = reduceStreamEvent(interrupted, {
+    type: 'done',
+    answer: '已按你的要求停止。',
+    references: [],
+    toolLabels: [],
+  });
+  const doneSteps = messageSteps(doneRes.message);
+  assert.equal(doneSteps[0]?.ok, true);
+  assert.equal(doneSteps[1]?.status, 'done');
+  assert.equal(doneSteps[1]?.ok, false);
+  assert.equal(doneSteps[1]?.confirmStatus, 'denied');
+
+  const errorRes = reduceStreamEvent(
+    interrupted,
+    { type: 'error', error: '网络超时' },
+    '请求失败',
+  );
+  const errorSteps = messageSteps(errorRes.message);
+  assert.equal(errorSteps[1]?.status, 'done');
+  assert.equal(errorSteps[1]?.ok, false);
+  assert.equal(errorSteps[1]?.confirmStatus, 'denied');
+
+  const alreadySettled: StreamStep[] = [
+    { tool: 'search_memory', status: 'done', ok: true },
+  ];
+  assert.strictEqual(settlePendingSteps(alreadySettled), alreadySettled);
 });

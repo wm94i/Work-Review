@@ -137,18 +137,43 @@ impl HourlyStats {
     }
 }
 
-/// 生成小时摘要（无 AI 时的备选方案）
+/// 生成小时摘要（无 AI 时的备选方案，默认简体中文；多语言路径请使用 `generate_fallback_summary_for_locale`）
 pub fn generate_fallback_summary(stats: &HourlyStats) -> String {
+    generate_fallback_summary_for_locale(stats, super::AppLocale::ZhCn)
+}
+
+/// 按界面语言生成小时摘要（无 AI 时的备选方案）
+pub fn generate_fallback_summary_for_locale(
+    stats: &HourlyStats,
+    locale: super::AppLocale,
+) -> String {
+    use super::AppLocale;
+
     let main_apps = stats.get_main_apps();
     if main_apps.is_empty() {
-        return "无活动记录".to_string();
+        return match locale {
+            AppLocale::ZhCn => "无活动记录".to_string(),
+            AppLocale::ZhTw => "無活動記錄".to_string(),
+            AppLocale::En => "No activity recorded".to_string(),
+            AppLocale::Ar => "لا يوجد نشاط مسجل".to_string(),
+        };
     }
 
-    let apps_str = main_apps.join("、");
+    let list_sep = match locale {
+        AppLocale::ZhCn | AppLocale::ZhTw => "、",
+        AppLocale::En => ", ",
+        AppLocale::Ar => "، ",
+    };
+    let apps_str = main_apps.join(list_sep);
     // 四舍五入，与前端 Math.round() 保持一致，避免 "1分钟" vs "0分钟" 的矛盾
     let duration_min = (stats.total_duration + 30) / 60;
 
-    let mut summary = format!("使用 {apps_str} 等应用 {duration_min}分钟");
+    let mut summary = match locale {
+        AppLocale::ZhCn => format!("使用 {apps_str} 等应用 {duration_min}分钟"),
+        AppLocale::ZhTw => format!("使用 {apps_str} 等應用 {duration_min}分鐘"),
+        AppLocale::En => format!("Used {apps_str} for {duration_min}m"),
+        AppLocale::Ar => format!("تم استخدام {apps_str} لمدة {duration_min} دقيقة"),
+    };
 
     // 添加 URL 信息（提取域名，避免完整 URL 过长导致断句）
     if !stats.urls.is_empty() {
@@ -168,12 +193,40 @@ pub fn generate_fallback_summary(stats: &HourlyStats) -> String {
                     .unwrap_or(url)
             })
             .unwrap_or("");
-        let extra = if stats.urls.len() > 1 {
-            format!(" 等 {} 个网站", stats.urls.len())
-        } else {
-            " 等网站".to_string()
+        let url_count = stats.urls.len();
+        let visited_clause = match locale {
+            AppLocale::ZhCn => {
+                if url_count > 1 {
+                    format!("，访问了 {domain} 等 {url_count} 个网站")
+                } else {
+                    format!("，访问了 {domain} 等网站")
+                }
+            }
+            AppLocale::ZhTw => {
+                if url_count > 1 {
+                    format!("，造訪了 {domain} 等 {url_count} 個網站")
+                } else {
+                    format!("，造訪了 {domain} 等網站")
+                }
+            }
+            AppLocale::En => {
+                if url_count > 1 {
+                    let more = url_count - 1;
+                    let unit = if more == 1 { "site" } else { "sites" };
+                    format!(", visited {domain} and {more} more {unit}")
+                } else {
+                    format!(", visited {domain}")
+                }
+            }
+            AppLocale::Ar => match url_count {
+                0 | 1 => format!("، تمت زيارة {domain}"),
+                2 => format!("، تمت زيارة {domain} وموقع آخر"),
+                3 => format!("، تمت زيارة {domain} وموقعين آخرين"),
+                4..=11 => format!("، تمت زيارة {domain} و{} مواقع أخرى", url_count - 1),
+                _ => format!("، تمت زيارة {domain} و{} موقعاً آخر", url_count - 1),
+            },
         };
-        summary.push_str(&format!("，访问了 {domain}{extra}"));
+        summary.push_str(&visited_clause);
     }
 
     // 添加 OCR 关键词
@@ -184,8 +237,14 @@ pub fn generate_fallback_summary(stats: &HourlyStats) -> String {
             .take(5)
             .cloned()
             .collect::<Vec<_>>()
-            .join("、");
-        summary.push_str(&format!("，涉及: {keywords_str}"));
+            .join(list_sep);
+        let topics_clause = match locale {
+            AppLocale::ZhCn => format!("，涉及: {keywords_str}"),
+            AppLocale::ZhTw => format!("，涉及: {keywords_str}"),
+            AppLocale::En => format!(", topics: {keywords_str}"),
+            AppLocale::Ar => format!("، المواضيع: {keywords_str}"),
+        };
+        summary.push_str(&topics_clause);
     }
 
     summary
@@ -193,7 +252,8 @@ pub fn generate_fallback_summary(stats: &HourlyStats) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_fallback_summary, HourlyStats};
+    use super::{generate_fallback_summary, generate_fallback_summary_for_locale, HourlyStats};
+    use crate::analysis::AppLocale;
     use crate::database::Activity;
 
     fn sample_activity(app_name: &str, timestamp: i64, duration: i64) -> Activity {
@@ -225,5 +285,26 @@ mod tests {
 
         assert_eq!(stats.total_duration, 55 * 60);
         assert!(generate_fallback_summary(&stats).contains("55分钟"));
+    }
+
+    #[test]
+    fn 小时摘要备选文案应按界面语言本地化输出() {
+        let mut act1 = sample_activity("VS Code", 10 * 3600, 20 * 60);
+        act1.browser_url = Some("https://github.com/wm94i/Work-Review".to_string());
+        let mut act2 = sample_activity("Chrome", 10 * 3600 + 20 * 60, 10 * 60);
+        act2.browser_url = Some("https://docs.rs/tauri".to_string());
+        let stats = HourlyStats::from_activities(vec![act1, act2]);
+
+        let en = generate_fallback_summary_for_locale(&stats, AppLocale::En);
+        assert!(en.contains("for 30m"));
+        assert!(en.contains("visited github.com and 1 more site"));
+
+        let zh_tw = generate_fallback_summary_for_locale(&stats, AppLocale::ZhTw);
+        assert!(zh_tw.contains("30分鐘"));
+        assert!(zh_tw.contains("造訪了 github.com 等 2 個網站"));
+
+        let ar = generate_fallback_summary_for_locale(&stats, AppLocale::Ar);
+        assert!(ar.contains("30 دقيقة"));
+        assert!(ar.contains("تمت زيارة github.com وموقع آخر"));
     }
 }

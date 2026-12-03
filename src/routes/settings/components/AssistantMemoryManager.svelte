@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { confirm } from '$lib/stores/confirm.ts';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
 
   type MemoryType = 'preference' | 'workflow' | 'profile' | 'goal' | 'project' | 'constraint';
   type RecallPolicy = 'always' | 'relevant' | 'manual';
@@ -126,7 +128,7 @@
       memories = Array.isArray(result) ? result : [];
     } catch (error) {
       if (requestId !== loadRequestId || !enabled) return;
-      loadError = `${t('settingsAI.assistantMemory.loadFailed')}: ${String(error)}`;
+      loadError = `${t('settingsAI.assistantMemory.loadFailed')}: ${formatUserError(error, t('common.loadFailedRetry'))}`;
     } finally {
       if (requestId === loadRequestId) {
         loading = false;
@@ -185,7 +187,7 @@
       }
       closeEditor();
     } catch (error) {
-      saveError = `${t('settingsAI.assistantMemory.saveFailed')}: ${String(error)}`;
+      saveError = `${t('settingsAI.assistantMemory.saveFailed')}: ${formatUserError(error, t('common.loadFailedRetry'))}`;
     } finally {
       saving = false;
     }
@@ -193,7 +195,13 @@
 
   async function deleteMemory(memory: UserMemory) {
     if (!enabled) return;
-    if (!window.confirm(t('settingsAI.assistantMemory.confirmDelete'))) return;
+    if (deletingId !== null || clearing) return;
+    const confirmed = await confirm({
+      title: t('settingsAI.assistantMemory.delete'),
+      message: t('settingsAI.assistantMemory.confirmDelete'),
+      tone: 'warning',
+    });
+    if (!confirmed || !enabled || deletingId !== null || clearing) return;
 
     deletingId = memory.id;
     actionError = '';
@@ -205,15 +213,23 @@
       memories = memories.filter((item) => item.id !== memory.id);
       if (editingId === memory.id) closeEditor();
     } catch (error) {
-      actionError = `${t('settingsAI.assistantMemory.deleteFailed')}: ${String(error)}`;
+      actionError = `${t('settingsAI.assistantMemory.deleteFailed')}: ${formatUserError(error, t('common.loadFailedRetry'))}`;
     } finally {
-      deletingId = null;
+      if (deletingId === memory.id) {
+        deletingId = null;
+      }
     }
   }
 
   async function clearMemories() {
     if (!enabled) return;
-    if (!window.confirm(t('settingsAI.assistantMemory.confirmClear'))) return;
+    if (deletingId !== null || clearing) return;
+    const confirmed = await confirm({
+      title: t('settingsAI.assistantMemory.clearAll'),
+      message: t('settingsAI.assistantMemory.confirmClear'),
+      tone: 'warning',
+    });
+    if (!confirmed || !enabled || deletingId !== null || clearing) return;
 
     clearing = true;
     actionError = '';
@@ -222,7 +238,7 @@
       memories = [];
       closeEditor();
     } catch (error) {
-      actionError = `${t('settingsAI.assistantMemory.clearFailed')}: ${String(error)}`;
+      actionError = `${t('settingsAI.assistantMemory.clearFailed')}: ${formatUserError(error, t('common.loadFailedRetry'))}`;
     } finally {
       clearing = false;
     }
@@ -465,7 +481,7 @@
                   type="button"
                   class="settings-link-action"
                   on:click={() => openEditForm(memory)}
-                  disabled={deletingId === memory.id || clearing}
+                  disabled={deletingId !== null || clearing}
                 >
                   {t('settingsAI.assistantMemory.edit')}
                 </button>
@@ -473,7 +489,7 @@
                   type="button"
                   class="settings-link-danger"
                   on:click={() => deleteMemory(memory)}
-                  disabled={deletingId === memory.id || clearing}
+                  disabled={deletingId !== null || clearing}
                 >
                   {t('settingsAI.assistantMemory.delete')}
                 </button>

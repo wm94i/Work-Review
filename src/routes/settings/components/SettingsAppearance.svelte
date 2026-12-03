@@ -2,6 +2,7 @@
   import { createEventDispatcher, onDestroy, onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { showToast } from '$lib/stores/toast.ts';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
   import { locale, t } from '$lib/i18n/index.ts';
   import {
     AVATAR_OPACITY_DEFAULT,
@@ -48,6 +49,7 @@
 
   type AppearanceChangeDetail = AppearanceConfig | {
     autosaved: true;
+    fullConfigSaved?: boolean;
     config: AppearanceConfig;
   };
 
@@ -121,6 +123,8 @@
   let bgPreview: string | null = null;
   let bgUploading = false;
   let appearanceDestroyed = false;
+  let quietSaveRevision = 0;
+  let quietSaveQueue: Promise<void> = Promise.resolve();
 
   $: {
     currentLocale;
@@ -169,15 +173,19 @@
         }
       }
 
+      let savedSnapshot = '';
       const enabled = await toggleAvatarSetting(config, async (nextConfig) => {
+        savedSnapshot = JSON.stringify(nextConfig);
         await invoke<void>('save_config', { config: nextConfig });
       });
 
-      dispatch('change', config);
+      if (JSON.stringify(config) === savedSnapshot) {
+        dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+      }
       showToast(getAvatarToggleToast(enabled), enabled ? 'success' : 'info');
     } catch (e) {
       console.error('设置桌宠失败:', e);
-      showToast(t('settingsAppearance.avatarToggleFailed', { error: e }), 'error');
+      showToast(t('settingsAppearance.avatarToggleFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
     } finally {
       avatarSaving = false;
     }
@@ -189,14 +197,19 @@
       avatarScaleSaving = true;
 
       try {
+        let savedSnapshot = '';
         const savedScale = await updateAvatarScaleSetting(config, nextScale, async (nextConfig) => {
+          savedSnapshot = JSON.stringify(nextConfig);
           await invoke<void>('save_config', { config: nextConfig });
         });
         config.avatar_scale = savedScale;
-        dispatch('change', config);
+        if (JSON.stringify(config) === savedSnapshot) {
+          dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+        }
       } catch (e) {
         console.error('保存桌宠缩放失败:', e);
-        showToast(t('settingsAppearance.avatarScaleSaveFailed', { error: e }), 'error');
+        dispatch('change', config);
+        showToast(t('settingsAppearance.avatarScaleSaveFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
       } finally {
         avatarScaleSaving = false;
       }
@@ -208,7 +221,6 @@
     if (!(input instanceof HTMLInputElement)) return;
     const nextScale = clampAvatarScale(Number(input.value));
     config.avatar_scale = nextScale;
-    dispatch('change', config);
     queueAvatarScaleSave(nextScale);
   }
 
@@ -218,18 +230,23 @@
       avatarOpacitySaving = true;
 
       try {
+        let savedSnapshot = '';
         const savedOpacity = await updateAvatarOpacitySetting(
           config,
           nextOpacity,
           async (nextConfig) => {
+            savedSnapshot = JSON.stringify(nextConfig);
             await invoke<void>('save_config', { config: nextConfig });
           }
         );
         config.avatar_opacity = savedOpacity;
-        dispatch('change', config);
+        if (JSON.stringify(config) === savedSnapshot) {
+          dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+        }
       } catch (e) {
         console.error('保存桌宠透明度失败:', e);
-        showToast(t('settingsAppearance.avatarOpacitySaveFailed', { error: e }), 'error');
+        dispatch('change', config);
+        showToast(t('settingsAppearance.avatarOpacitySaveFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
       } finally {
         avatarOpacitySaving = false;
       }
@@ -241,7 +258,6 @@
     if (!(input instanceof HTMLInputElement)) return;
     const nextOpacity = clampAvatarOpacity(Number(input.value));
     config.avatar_opacity = nextOpacity;
-    dispatch('change', config);
     queueAvatarOpacitySave(nextOpacity);
   }
 
@@ -253,15 +269,18 @@
     avatarPresetSaving = true;
     const previousPreset = config.avatar_preset;
     config.avatar_preset = presetId;
-    dispatch('change', config);
+    const snapshot = JSON.stringify(config);
 
     try {
       await invoke<void>('save_config', { config });
+      if (JSON.stringify(config) === snapshot) {
+        dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+      }
     } catch (e) {
       config.avatar_preset = previousPreset;
-      dispatch('change', config);
+      dispatch('change', { autosaved: true, config });
       console.error('保存桌宠预设失败:', e);
-      showToast(t('settingsAppearance.avatarPresetSaveFailed', { error: e }), 'error');
+      showToast(t('settingsAppearance.avatarPresetSaveFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
     } finally {
       avatarPresetSaving = false;
     }
@@ -275,15 +294,18 @@
     avatarPersonaSaving = true;
     const previousPersona = config.avatar_persona;
     config.avatar_persona = personaId;
-    dispatch('change', config);
+    const snapshot = JSON.stringify(config);
 
     try {
       await invoke<void>('save_config', { config });
+      if (JSON.stringify(config) === snapshot) {
+        dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+      }
     } catch (e) {
       config.avatar_persona = previousPersona;
-      dispatch('change', config);
+      dispatch('change', { autosaved: true, config });
       console.error('保存桌宠互动风格失败:', e);
-      showToast(t('settingsAppearance.avatarPersonaSaveFailed', { error: e }), 'error');
+      showToast(t('settingsAppearance.avatarPersonaSaveFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
     } finally {
       avatarPersonaSaving = false;
     }
@@ -298,13 +320,16 @@
     const previousStyle = config.ui_visual_style || 'c';
     uiVisualStyleSaving = true;
     config.ui_visual_style = styleId;
-    dispatch('change', { autosaved: true, config });
+    const snapshot = JSON.stringify(config);
     window.dispatchEvent(new CustomEvent('ui-visual-style-changed', {
       detail: { style: styleId },
     }));
 
     try {
       await invoke<void>('save_config', { config });
+      if (JSON.stringify(config) === snapshot) {
+        dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+      }
     } catch (e) {
       config.ui_visual_style = previousStyle;
       dispatch('change', { autosaved: true, config });
@@ -312,7 +337,7 @@
         detail: { style: previousStyle },
       }));
       console.error('保存界面风格失败:', e);
-      showToast(t('settingsAppearance.uiVisualStyleSaveFailed', { error: e }), 'error');
+      showToast(t('settingsAppearance.uiVisualStyleSaveFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
     } finally {
       uiVisualStyleSaving = false;
     }
@@ -320,7 +345,6 @@
 
   function toggleAvatarClickThrough() {
     config.avatar_click_through = !config.avatar_click_through;
-    dispatch('change', config);
     saveConfigQuietly();
   }
 
@@ -330,7 +354,6 @@
     }
 
     config.avatar_body_hidden = !config.avatar_body_hidden;
-    dispatch('change', config);
     saveConfigQuietly();
   }
 
@@ -340,7 +363,6 @@
     }
 
     config.break_reminder_enabled = !config.break_reminder_enabled;
-    dispatch('change', config);
     saveConfigQuietly();
   }
 
@@ -350,12 +372,10 @@
     }
 
     config.avatar_proactive_ai_enabled = !Boolean(config.avatar_proactive_ai_enabled);
-    dispatch('change', config);
     saveConfigQuietly();
   }
 
   function handleBreakReminderIntervalChange() {
-    dispatch('change', config);
     saveConfigQuietly();
   }
 
@@ -363,6 +383,7 @@
     const input = event.currentTarget;
     if (!(input instanceof HTMLInputElement)) return;
     const file = input.files?.[0];
+    input.value = '';
     if (!file) return;
     if (!file.type.startsWith('image/')) return;
     if (file.size > 10 * 1024 * 1024) {
@@ -372,9 +393,15 @@
 
     bgUploading = true;
     const reader = new FileReader();
+    reader.onerror = () => {
+      if (appearanceDestroyed) return;
+      bgUploading = false;
+      showToast(t('settingsAppearance.imageReadFailed'), 'error');
+    };
     reader.onload = async () => {
       if (appearanceDestroyed) return;
 
+      let configMutated = false;
       try {
         const b64Data = typeof reader.result === 'string' ? reader.result.split(',')[1] : null;
         if (!b64Data) {
@@ -383,7 +410,12 @@
         await invoke<void>('save_background_image', { data: b64Data });
         if (appearanceDestroyed) return;
         config.background_image = 'background.jpg';
+        configMutated = true;
+        const snapshot = JSON.stringify(config);
         await invoke<void>('save_config', { config });
+        if (JSON.stringify(config) === snapshot) {
+          dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+        }
         const freshB64 = await invoke<string | null>('get_background_image');
         if (appearanceDestroyed) return;
         const imageUrl = freshB64 ? `data:image/jpeg;base64,${freshB64}` : null;
@@ -392,7 +424,10 @@
       } catch (e) {
         if (appearanceDestroyed) return;
         console.error('上传背景图失败:', e);
-        showToast(t('settingsAppearance.uploadFailed', { error: e }), 'error');
+        if (configMutated) {
+          dispatch('change', config);
+        }
+        showToast(t('settingsAppearance.uploadFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
       } finally {
         if (!appearanceDestroyed) {
           bgUploading = false;
@@ -403,28 +438,35 @@
   }
 
   async function clearBg() {
+    let configMutated = false;
     try {
       await invoke<void>('clear_background_image');
       bgPreview = null;
       config.background_image = null;
+      configMutated = true;
       dispatchBgEvent(null);
+      const snapshot = JSON.stringify(config);
       await invoke<void>('save_config', { config });
+      if (JSON.stringify(config) === snapshot) {
+        dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+      }
     } catch (e) {
       console.error('清除背景图失败:', e);
-      showToast(t('settingsAppearance.clearFailed', { error: e }), 'error');
+      if (configMutated) {
+        dispatch('change', config);
+      }
+      showToast(t('settingsAppearance.clearFailed', { error: formatUserError(e, t('common.saveFailedRetry')) }), 'error');
     }
   }
 
   function updateBgOpacity(val: string | number) {
     config.background_opacity = parseFloat(String(val));
-    dispatch('change', config);
     dispatchBgEvent(bgPreview);
     saveConfigQuietly();
   }
 
   function updateBgBlur(val: string | number) {
     config.background_blur = parseInt(String(val), 10);
-    dispatch('change', config);
     dispatchBgEvent(bgPreview);
     saveConfigQuietly();
   }
@@ -439,12 +481,24 @@
     }));
   }
 
-  async function saveConfigQuietly() {
-    try {
-      await invoke<void>('save_config', { config });
-    } catch (e) {
-      console.error('自动保存配置失败:', e);
-    }
+  function saveConfigQuietly() {
+    const revision = ++quietSaveRevision;
+    quietSaveQueue = quietSaveQueue
+      .then(async () => {
+        if (revision !== quietSaveRevision) return;
+        const snapshot = JSON.stringify(config);
+        await invoke<void>('save_config', { config: JSON.parse(snapshot) });
+        if (!appearanceDestroyed && revision === quietSaveRevision && JSON.stringify(config) === snapshot) {
+          dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+        }
+      })
+      .catch((e) => {
+        console.error('自动保存配置失败:', e);
+        if (!appearanceDestroyed && revision === quietSaveRevision) {
+          dispatch('change', config);
+          showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
+        }
+      });
   }
 </script>
 

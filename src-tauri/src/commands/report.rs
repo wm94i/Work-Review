@@ -492,7 +492,14 @@ pub(crate) async fn generate_report_inner(
 
     let generated_report = report_result?;
     let git_markdown = format_git_commits_markdown(&git_summaries, report_locale);
-    let report = insert_git_commits_section(&generated_report.content, &git_markdown);
+    let report = {
+        let merged = insert_git_commits_section(&generated_report.content, &git_markdown);
+        if git_markdown.trim().is_empty() {
+            merged
+        } else {
+            work_review_core::analysis::report_blocks::renumber_sections(&merged, report_locale)
+        }
+    };
     let (saved_ai_mode, saved_model_name) = resolve_saved_report_metadata(
         &config.ai_mode,
         &report_model.model,
@@ -967,18 +974,73 @@ pub(crate) fn export_reports_range_inner(
         AppLocale::from_option(locale.as_deref().map(str::trim).filter(|s| !s.is_empty()));
     let locale_code = report_locale.as_code();
 
-    let reports = {
+    // 短暂加锁提取只读查询上下文与隐私/分类快照，随后立即释放全局 AppState 锁，
+    // 避免逐日查询 SQLite 与渲染报表期间阻塞其他命令与后台采集。
+    let (
+        database,
+        overview_ctx,
+        ignored_apps,
+        excluded_domains,
+        privacy_config,
+        category_name_overrides,
+        semantic_name_overrides,
+    ) = {
         let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        state
-            .database
-            .get_reports_in_range(start, end, Some(locale_code))?
+        let (ignored_apps, excluded_domains) = collect_privacy_filters(&state);
+        let category_name_overrides: std::collections::HashMap<String, String> = state
+            .config
+            .custom_categories
+            .iter()
+            .map(|c| (c.key.clone(), c.name.clone()))
+            .collect();
+        let semantic_name_overrides: std::collections::HashMap<String, String> = state
+            .config
+            .custom_semantic_categories
+            .iter()
+            .map(|c| (c.key.clone(), c.name.clone()))
+            .collect();
+        (
+            state.database.clone(),
+            super::stats::OverviewQueryContext::from_state(&state),
+            ignored_apps,
+            excluded_domains,
+            state.config.privacy.clone(),
+            category_name_overrides,
+            semantic_name_overrides,
+        )
     };
 
+    let reports = database.get_reports_in_range(start, end, Some(locale_code))?;
     if reports.is_empty() {
         return Err(AppError::Config(format!(
             "{start} 至 {end} 范围内未找到日报"
         )));
     }
+    let privacy_filter = work_review_core::privacy::PrivacyFilter::from_config(&privacy_config);
+
+    let rendered_reports: Vec<(String, String)> = reports
+        .into_iter()
+        .map(|report| {
+            // 与查看单篇日报保持同口径：重算实时统计区块，并按当前隐私规则净化敏感行
+            let live_rendered = if let Ok(live_stats) = overview_ctx.load_single_day(&report.date) {
+                work_review_core::analysis::report_blocks::render_report_with_live_stats(
+                    &report.content,
+                    &live_stats,
+                    report_locale,
+                    &category_name_overrides,
+                    &semantic_name_overrides,
+                )
+            } else {
+                report.content
+            };
+            let sanitized = privacy_filter.sanitize_report_or_summary_text(
+                &live_rendered,
+                &ignored_apps,
+                &excluded_domains,
+            );
+            (report.date, sanitized)
+        })
+        .collect();
 
     // 脚手架文案随界面语言切换，避免非中文用户导出中文标题/字段名
     let [title, range_label, exported_at_label, count_label, language_label, colon] =
@@ -990,13 +1052,16 @@ pub(crate) fn export_reports_range_inner(
         "- {exported_at_label}{colon}{}\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     ));
-    markdown.push_str(&format!("- {count_label}{colon}{}\n", reports.len()));
+    markdown.push_str(&format!(
+        "- {count_label}{colon}{}\n",
+        rendered_reports.len()
+    ));
     markdown.push_str(&format!("- {language_label}{colon}{locale_code}\n\n"));
     markdown.push_str("---\n\n");
 
-    for report in &reports {
-        markdown.push_str(&format!("## {}\n\n", report.date));
-        markdown.push_str(report.content.trim());
+    for (report_date, report_content) in &rendered_reports {
+        markdown.push_str(&format!("## {report_date}\n\n"));
+        markdown.push_str(report_content.trim());
         markdown.push_str("\n\n---\n\n");
     }
 
@@ -1004,7 +1069,7 @@ pub(crate) fn export_reports_range_inner(
     std::fs::write(&target_path_buf, markdown)?;
     Ok((
         super::config::path_for_display(&target_path_buf),
-        reports.len(),
+        rendered_reports.len(),
     ))
 }
 
@@ -1491,5 +1556,100 @@ mod tests {
             .expect("应保留折叠活动时间线");
         assert!(git_pos < timeline_pos);
         assert!(merged.contains("abc1234"));
+    }
+
+    #[test]
+    fn 批量导出应按实时统计重渲染并按当前隐私规则净化敏感行() {
+        use chrono::TimeZone;
+        use work_review_core::config::{AppPrivacyRule, PrivacyLevel};
+
+        let state = report_test_state();
+        let temp_dir =
+            std::env::temp_dir().join(format!("wr-range-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let target_path = temp_dir.join("merged.md");
+
+        {
+            let mut guard = state.lock().unwrap();
+            guard.config.privacy.app_rules.push(AppPrivacyRule {
+                app_name: "SecretBank".to_string(),
+                level: PrivacyLevel::Ignored,
+            });
+            guard
+                .config
+                .privacy
+                .excluded_keywords
+                .push("工资条".to_string());
+            guard.privacy_filter = PrivacyFilter::from_config(&guard.config.privacy);
+
+            let ts = chrono::Local
+                .with_ymd_and_hms(2026, 6, 22, 10, 0, 0)
+                .earliest()
+                .unwrap()
+                .timestamp();
+            guard
+                .database
+                .insert_activity(&Activity {
+                    id: None,
+                    timestamp: ts,
+                    app_name: "VS Code".to_string(),
+                    window_title: "main.rs".to_string(),
+                    screenshot_path: String::new(),
+                    ocr_text: None,
+                    category: "development".to_string(),
+                    duration: 3600,
+                    browser_url: None,
+                    executable_path: None,
+                    semantic_category: None,
+                    semantic_confidence: None,
+                    screenshot_url: None,
+                })
+                .unwrap();
+
+            let stale_report = format!(
+                "# 工作日报\n\n{}\n{}\n",
+                wrap_block(
+                    work_review_core::analysis::report_blocks::BLOCK_APP_USAGE_TABLE,
+                    "## 一、应用使用明细\n\n- 旧时长：5 分钟",
+                ),
+                wrap_block(
+                    "AI_ANALYSIS",
+                    "## 二、AI 分析\n\n- 使用 VS Code 编码\n- 使用 SecretBank 核对\n- 整理工资条明细",
+                )
+            );
+            guard
+                .database
+                .save_report(&DailyReport {
+                    date: "2026-06-22".to_string(),
+                    locale: "zh-CN".to_string(),
+                    content: stale_report,
+                    ai_mode: "summary".to_string(),
+                    model_name: Some("test".to_string()),
+                    fallback_reason: None,
+                    created_at: ts,
+                })
+                .unwrap();
+        }
+
+        let (_, count) = export_reports_range_inner(
+            "2026-06-22".to_string(),
+            "2026-06-22".to_string(),
+            target_path.to_string_lossy().to_string(),
+            Some("zh-CN".to_string()),
+            &state,
+        )
+        .expect("批量导出应成功");
+        assert_eq!(count, 1);
+
+        let exported = std::fs::read_to_string(&target_path).unwrap();
+        assert!(!exported.contains("旧时长：5 分钟"), "应刷新为实时统计");
+        assert!(exported.contains("VS Code"));
+        assert!(
+            !exported.contains("SecretBank"),
+            "忽略应用行不应泄露到批量导出"
+        );
+        assert!(!exported.contains("工资条"), "敏感词行不应泄露到批量导出");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

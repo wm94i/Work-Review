@@ -1169,6 +1169,24 @@ impl AgentExecutor {
 
                         // ② 逐个执行工具
                         for tc in calls {
+                            if is_cancelled(&cancel_rx) {
+                                let references = tool_context.take_all_references();
+                                ledger
+                                    .finish_async(
+                                        RunStatus::Cancelled,
+                                        Some(CANCELLED_ANSWER),
+                                        taint,
+                                        None,
+                                    )
+                                    .await;
+                                emit_done(&event_tx, CANCELLED_ANSWER, &references, &tool_labels)
+                                    .await?;
+                                return Ok(AgentResult {
+                                    answer: CANCELLED_ANSWER.to_string(),
+                                    tool_labels,
+                                    references,
+                                });
+                            }
                             let trusted_metadata = trusted_event_tool_metadata(&registry, &tc.name);
 
                             if let Some((tool, _)) = &trusted_metadata {
@@ -1248,11 +1266,35 @@ impl AgentExecutor {
                                             deadline,
                                         )
                                         .await?;
+                                        if confirm_outcome == ConfirmDecision::Cancelled {
+                                            let references = tool_context.take_all_references();
+                                            ledger
+                                                .finish_async(
+                                                    RunStatus::Cancelled,
+                                                    Some(CANCELLED_ANSWER),
+                                                    taint,
+                                                    None,
+                                                )
+                                                .await;
+                                            emit_done(
+                                                &event_tx,
+                                                CANCELLED_ANSWER,
+                                                &references,
+                                                &tool_labels,
+                                            )
+                                            .await?;
+                                            return Ok(AgentResult {
+                                                answer: CANCELLED_ANSWER.to_string(),
+                                                tool_labels,
+                                                references,
+                                            });
+                                        }
                                         ledger.set_status_async(RunStatus::Running, taint).await;
                                         let outcome_label = match confirm_outcome {
                                             ConfirmDecision::Approved => "approved",
                                             ConfirmDecision::Denied => "denied",
                                             ConfirmDecision::TimedOut => "timed_out",
+                                            ConfirmDecision::Cancelled => "cancelled",
                                         };
                                         ledger
                                             .event_async(
@@ -1281,6 +1323,11 @@ impl AgentExecutor {
                                                     "确认请求超时，用户未批准该操作。不要重试，直接继续对话。"
                                                         .to_string(),
                                                 );
+                                            }
+                                            ConfirmDecision::Cancelled => {
+                                                policy_decision_label = "cancelled";
+                                                policy_reason = Some("用户取消".to_string());
+                                                denied_result = Some(CANCELLED_ANSWER.to_string());
                                             }
                                         }
                                     }
@@ -1666,8 +1713,8 @@ impl AgentExecutor {
 
         Ok(match outcome {
             AwaitOutcome::Done(decision) => decision,
-            // 用户点了停止：视为拒绝，外层下一轮开始时会统一收束
-            AwaitOutcome::Cancelled => ConfirmDecision::Denied,
+            // 用户点了停止：返回独立 Cancelled 状态，让外层立即以 Cancelled 收尾，不记为拒绝也不继续下个工具。
+            AwaitOutcome::Cancelled => ConfirmDecision::Cancelled,
         })
     }
 }

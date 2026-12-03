@@ -2,6 +2,7 @@
   import { createEventDispatcher } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { locale, t } from '$lib/i18n/index.ts';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
 
   interface AppPrivacyRule {
     app_name: string;
@@ -22,7 +23,13 @@
 
   interface PrivacyChangeDetail {
     autosaved: true;
+    fullConfigSaved?: boolean;
     config: PrivacyConfig;
+  }
+
+  interface PrivacyToastDetail {
+    message: string;
+    type: 'success' | 'error';
   }
 
   interface PrivacyLevelConfig {
@@ -42,6 +49,7 @@
   
   const dispatch = createEventDispatcher<{
     change: PrivacyConfig | PrivacyChangeDetail;
+    toast: PrivacyToastDetail;
     'refresh-apps': void;
   }>();
   $: currentLocale = $locale;
@@ -104,12 +112,18 @@
   }
 
   function addAppRule() {
-    const appsToAdd = new Set(batchSelectedApps);
-    if (selectedApp) appsToAdd.add(selectedApp);
+    const appsToAdd = new Set<string>();
+    for (const item of batchSelectedApps) {
+      const trimmed = item.trim();
+      if (trimmed) appsToAdd.add(trimmed);
+    }
+    const trimmedSelected = selectedApp.trim();
+    if (trimmedSelected) appsToAdd.add(trimmedSelected);
     if (appsToAdd.size === 0) return;
     let rules = [...config.privacy.app_rules];
     for (const appName of appsToAdd) {
-      const existingIndex = rules.findIndex(r => r.app_name === appName);
+      const normalizedKey = appName.toLowerCase();
+      const existingIndex = rules.findIndex(r => r.app_name.trim().toLowerCase() === normalizedKey);
       if (existingIndex >= 0) {
         rules[existingIndex].level = selectedLevel;
       } else {
@@ -139,10 +153,16 @@
         await invoke<void>('save_config', { config: JSON.parse(savedConfig) });
         // 保存期间其他隐私项或标签页的修改仍需保留未保存状态。
         if (revision === keywordRevision && JSON.stringify(config) === savedConfig) {
-          dispatch('change', { autosaved: true, config });
+          dispatch('change', { autosaved: true, fullConfigSaved: true, config });
         }
       })
-      .catch((error) => console.error('保存敏感词失败:', error));
+      .catch((error) => {
+        console.error('保存敏感词失败:', error);
+        const message = typeof formatUserError === 'function'
+          ? formatUserError(error, t('common.saveFailedRetry'))
+          : String(error);
+        dispatch('toast', { message, type: 'error' });
+      });
   }
 
   function addKeyword() {
@@ -168,16 +188,42 @@
     persistKeywordChange();
   }
 
+  function normalizeExcludedDomain(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    // 兼容粘贴完整 URL（如 https://mail.example.com:8443/inbox?a=1 或 ftp://files.example.com），自动提取纯域名；保留通配符域名
+    if (!trimmed.includes('*')) {
+      try {
+        const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+        const parseTarget = hasScheme ? trimmed : `https://${trimmed}`;
+        const host = new URL(parseTarget).hostname.replace(/^\.+|\.+$/g, '').toLowerCase();
+        if (host) return host;
+      } catch {
+        // 回退到基础清洗，兼容非标准通配或内网主机名
+      }
+    }
+    return trimmed
+      .replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
+      .split(/[/?#]/)[0]
+      .replace(/:\d+$/, '')
+      .replace(/^\.+|\.+$/g, '')
+      .toLowerCase();
+  }
+
   // 域名黑名单管理
   function addDomain() {
-    if (!newDomain.trim()) return;
-    const domains = config.privacy.excluded_domains || [];
-    // 避免重复
-    if (domains.includes(newDomain.trim())) {
+    const normalized = normalizeExcludedDomain(newDomain);
+    if (!normalized) {
       newDomain = '';
       return;
     }
-    config.privacy.excluded_domains = [...domains, newDomain.trim()];
+    const domains = config.privacy.excluded_domains || [];
+    // 大小写不敏感去重，避免同时出现 Example.com 与 example.com
+    if (domains.some((item) => item.trim().toLowerCase() === normalized)) {
+      newDomain = '';
+      return;
+    }
+    config.privacy.excluded_domains = [...domains, normalized];
     newDomain = '';
     showDomainInput = false;
     dispatch('change', config);

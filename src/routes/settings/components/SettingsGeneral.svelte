@@ -2,6 +2,8 @@
   import { createEventDispatcher, onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { formatDurationLocalized, locale, t } from '$lib/i18n/index.ts';
+  import { showToast } from '$lib/stores/toast.ts';
+  import { formatUserError } from '$lib/utils/errorDisplay.ts';
   import CollapsibleSection from '../../../lib/components/CollapsibleSection.svelte';
 
   interface WorkTimeSegment {
@@ -32,25 +34,45 @@
 
   type TimePart = number | string | null | undefined;
 
-  export let config: GeneralConfig;
+  type GeneralChangeDetail = GeneralConfig | {
+    autosaved: true;
+    fullConfigSaved?: boolean;
+    config: GeneralConfig;
+  };
 
-  const dispatch = createEventDispatcher<{ change: GeneralConfig }>();
+  export let config: GeneralConfig;
+  export let runtimePlatform = '';
+
+  const dispatch = createEventDispatcher<{ change: GeneralChangeDetail }>();
   $: currentLocale = $locale;
   let workHours = '—';
   let autoStartEnabled = false;
+  let detectedRuntimePlatform = '';
+  $: effectiveRuntimePlatform = runtimePlatform || detectedRuntimePlatform;
   const MAX_WORK_SEGMENTS = 8;
 
   onMount(async () => {
+    if (!runtimePlatform) {
+      try {
+        detectedRuntimePlatform = await invoke<string>('get_runtime_platform');
+      } catch {
+        detectedRuntimePlatform = '';
+      }
+    }
     try {
       autoStartEnabled = await invoke<boolean>('is_autostart_enabled');
       if (config.auto_start !== autoStartEnabled) {
         config.auto_start = autoStartEnabled;
+        const snapshot = JSON.stringify(config);
         try {
           await invoke<void>('save_config', { config });
+          if (JSON.stringify(config) === snapshot) {
+            dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+          }
         } catch (e) {
           console.error('对齐注册表自启状态时写盘失败:', e);
+          dispatch('change', config);
         }
-        dispatch('change', config);
       }
     } catch (e) {
       console.error('查询自启动状态失败:', e);
@@ -200,6 +222,7 @@
 
   async function toggleAutoStart() {
     const targetState = !autoStartEnabled;
+    let toggleError: unknown = null;
     try {
       if (targetState) {
         await invoke<void>('enable_autostart', { silent: !!config.auto_start_silent });
@@ -207,28 +230,42 @@
         await invoke<void>('disable_autostart');
       }
     } catch (e) {
+      toggleError = e;
       console.warn(`切换系统自启失败/警告 (目标状态: ${targetState}):`, e);
     }
     try {
       autoStartEnabled = await invoke<boolean>('is_autostart_enabled');
       config.auto_start = autoStartEnabled;
+      const snapshot = JSON.stringify(config);
       try {
         await invoke<void>('save_config', { config });
+        if (JSON.stringify(config) === snapshot) {
+          dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+        }
       } catch (e) {
         console.error('保存开机自启状态失败:', e);
+        showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
+        dispatch('change', config);
       }
-      dispatch('change', config);
+      if (toggleError !== null && autoStartEnabled !== targetState) {
+        showToast(formatUserError(toggleError, t('common.saveFailedRetry')), 'error');
+      }
     } catch (e) {
       console.error('重新校验开机自启状态失败:', e);
+      showToast(formatUserError(toggleError ?? e, t('common.loadFailedRetry')), 'error');
     }
   }
 
   async function toggleDockIcon() {
-    config.hide_dock_icon = !config.hide_dock_icon;
+    const previous = config.hide_dock_icon;
+    config.hide_dock_icon = !previous;
     try {
       await invoke<void>('set_dock_visibility', { visible: !config.hide_dock_icon });
     } catch (e) {
+      config.hide_dock_icon = previous;
       console.error('设置 Dock 图标失败:', e);
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
+      return;
     }
     dispatch('change', config);
   }
@@ -239,20 +276,30 @@
   }
 
   async function updateAutoStartLaunchMode(silentMode: boolean) {
+    const previousSilent = config.auto_start_silent;
     config.auto_start_silent = silentMode;
+    const snapshot = JSON.stringify(config);
+    let saved = false;
     try {
       await invoke<void>('save_config', { config });
+      saved = true;
     } catch (e) {
+      config.auto_start_silent = previousSilent;
       console.error('保存启动模式失败:', e);
+      showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
+      return;
     }
     if (autoStartEnabled) {
       try {
         await invoke<void>('enable_autostart', { silent: silentMode });
       } catch (e) {
         console.error('更新自启动参数失败:', e);
+        showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
       }
     }
-    dispatch('change', config);
+    if (saved && JSON.stringify(config) === snapshot) {
+      dispatch('change', { autosaved: true, fullConfigSaved: true, config });
+    }
   }
 </script>
 
@@ -416,9 +463,18 @@
             step="0.5"
             value={config.daily_work_goal_minutes ? config.daily_work_goal_minutes / 60 : 0}
             on:change={(e) => {
-              const hours = parseFloat(e.currentTarget.value);
-              config.daily_work_goal_minutes = (!isNaN(hours) && hours > 0) ? Math.round(hours * 60) : null;
-              handleChange();
+              const raw = parseFloat(e.currentTarget.value);
+              if (Number.isNaN(raw)) {
+                e.currentTarget.value = String(config.daily_work_goal_minutes ? config.daily_work_goal_minutes / 60 : 0);
+                return;
+              }
+              const clampedHours = Math.min(16, Math.max(0, raw));
+              e.currentTarget.value = String(clampedHours);
+              const nextMinutes = clampedHours > 0 ? Math.round(clampedHours * 60) : null;
+              if ((config.daily_work_goal_minutes ?? null) !== nextMinutes) {
+                config.daily_work_goal_minutes = nextMinutes;
+                handleChange();
+              }
             }}
             class="w-20 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-center text-sm font-mono text-slate-900 focus:border-primary-400 focus:outline-none dark:border-[#30363d] dark:bg-[#161b22] dark:text-[#e6edf3]"
           />
@@ -513,19 +569,21 @@
           </div>
         {/if}
 
-        <div class="settings-row">
-          <span class="settings-text">{t('settingsGeneral.hideDockIcon')}</span>
-          <button
-            type="button"
-            on:click={toggleDockIcon}
-            class="switch-track {config.hide_dock_icon ? 'bg-primary-500' : 'bg-slate-300 dark:bg-[#484f58]'}"
-            role="switch"
-            aria-label={t('settingsGeneral.hideDockIcon')}
-            aria-checked={config.hide_dock_icon}
-          >
-            <span class="switch-thumb {config.hide_dock_icon ? 'translate-x-5' : 'translate-x-0'}"></span>
-          </button>
-        </div>
+        {#if effectiveRuntimePlatform === 'macos'}
+          <div class="settings-row">
+            <span class="settings-text">{t('settingsGeneral.hideDockIcon')}</span>
+            <button
+              type="button"
+              on:click={toggleDockIcon}
+              class="switch-track {config.hide_dock_icon ? 'bg-primary-500' : 'bg-slate-300 dark:bg-[#484f58]'}"
+              role="switch"
+              aria-label={t('settingsGeneral.hideDockIcon')}
+              aria-checked={config.hide_dock_icon}
+            >
+              <span class="switch-thumb {config.hide_dock_icon ? 'translate-x-5' : 'translate-x-0'}"></span>
+            </button>
+          </div>
+        {/if}
 
         <div class="settings-row">
           <div>
