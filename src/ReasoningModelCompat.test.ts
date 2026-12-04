@@ -2,45 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-test('流式装配器应解析思考型模型的 reasoning_content 增量', async () => {
-  const source = await readFile(
-    new URL('../src-tauri/src/agent/model.rs', import.meta.url),
-    'utf8'
-  );
-
-  // 正文帧缺失/为空时回落到思维链增量
-  assert.match(
-    source,
-    /\.or_else\(\|\| delta\["reasoning_content"\]\.as_str\(\)\)\?/
-  );
-});
-
-test('非流式解析应在正文为空时兜底思维链', async () => {
-  const source = await readFile(
-    new URL('../src-tauri/src/agent/model.rs', import.meta.url),
-    'utf8'
-  );
-
-  assert.match(
-    source,
-    /\.or_else\(\|\| msg\["reasoning_content"\]\.as_str\(\)\.map\(\|s\| s\.to_string\(\)\)\)/
-  );
-});
-
 test('OpenAI 兼容链路的输出上限应为思考模型留足空间', async () => {
   const source = await readFile(
     new URL('../src-tauri/src/agent/model.rs', import.meta.url),
     'utf8'
   );
 
-  assert.match(
-    source,
-    /generation_params::apply_openai_compatible\(&mut body, model_config, false\)/,
-  );
-  assert.match(
-    source,
-    /generation_params::apply_openai_compatible\(&mut body, model_config, true\)/,
-  );
+  assert.match(source, /generation_params::apply_openai_compatible\(&mut body, model_config, streaming\)/);
+  assert.match(source, /build_openai_compatible_body\(model_config, messages, tools, false\)/);
+  assert.match(source, /build_openai_compatible_body\(model_config, messages, tools, true\)/);
   const params = await readFile(
     new URL('../crates/core/src/generation_params.rs', import.meta.url),
     'utf8',

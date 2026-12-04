@@ -47,8 +47,27 @@ fn assistant_empty_question_message(locale: AppLocale) -> &'static str {
     }
 }
 
-fn empty_question_tool_labels() -> Vec<String> {
-    Vec::new()
+fn local_assistant_answer(question: &str, locale: AppLocale) -> Option<AssistantAnswer> {
+    let answer = if question.trim().is_empty() {
+        assistant_empty_question_message(locale)
+    } else {
+        let normalized = normalize_context_utterance(question);
+        match normalized.replace(char::is_whitespace, "").as_str() {
+            "你是谁" | "你是workreview吗" => "我是 Work Review 的内置工作助手。我可以根据本机工作记录帮你复盘，也可以回答普通问题。",
+            "你是誰" | "你是workreview嗎" => "我是 Work Review 的內建工作助手。我可以根據本機工作記錄幫你復盤，也可以回答一般問題。",
+            "whoareyou" | "areyouworkreview" => "I'm the built-in Work Review assistant. I can help review your local work records and answer general questions.",
+            "منأنت" | "هلأنتworkreview" => "أنا المساعد المدمج في Work Review. يمكنني مساعدتك في مراجعة سجلات عملك المحلية والإجابة عن الأسئلة العامة.",
+            _ => return None,
+        }
+    };
+    Some(AssistantAnswer {
+        answer: answer.to_owned(),
+        references: Vec::new(),
+        used_ai: false,
+        model_name: None,
+        tool_labels: Vec::new(),
+        cards: Vec::new(),
+    })
 }
 
 fn build_assistant_system_prompt(locale: AppLocale) -> String {
@@ -640,7 +659,7 @@ fn is_short_follow_up_question(question: &str) -> bool {
 
 fn normalize_context_utterance(text: &str) -> String {
     text.trim()
-        .trim_end_matches(['？', '?', '！', '!', '。', '.', ',', '，'])
+        .trim_end_matches(['？', '?', '؟', '！', '!', '。', '.', ',', '，'])
         .trim()
         .to_lowercase()
 }
@@ -951,6 +970,7 @@ fn classify_standalone_assistant_request(
         "لي ",
         "عملي",
         "أنجزت",
+        "يجدر بي",
     ];
     let has_period = contains_any(&normalized, &period_signals);
     let has_personal_scope = contains_any(&normalized, &personal_signals)
@@ -1477,11 +1497,38 @@ fn classify_standalone_assistant_request(
         && !has_external_topic
         && !is_template_or_concept_request;
 
+    let scoped_work_pattern_review = (has_scoped_period || has_personal_scope)
+        && contains_any(
+            &normalized,
+            &[
+                "工作模式",
+                "工作习惯",
+                "工作習慣",
+                "work pattern",
+                "أنماط العمل",
+            ],
+        )
+        && contains_any(
+            &normalized,
+            &[
+                "值得继续",
+                "值得繼續",
+                "值得保留",
+                "值得保持",
+                "should i continue",
+                "should i keep",
+                "يجدر بي الاستمرار",
+            ],
+        )
+        && !has_external_topic
+        && !is_template_or_concept_request;
+
     if explicit_personal_review
         || scoped_implicit_review
         || explicit_period_work_summary
         || implicit_recent_review
         || bare_local_data_query
+        || scoped_work_pattern_review
     {
         return AssistantRequestClassification::work_review(false);
     }
@@ -1622,10 +1669,10 @@ where
     match mode {
         AssistantRequestMode::GeneralChat => {
             let mut prompt = match locale {
-                AppLocale::ZhCn => "你是一个通用对话助手，当前进行普通聊天。直接回答用户当前问题，并使用与用户相同的语言。问题依赖实时外部信息时，仅在联网能力可用时查询；不可用时明确说明限制。不要虚构事实。".to_string(),
-                AppLocale::ZhTw => "你是一個通用對話助手，目前進行一般聊天。直接回答使用者目前的問題，並使用與使用者相同的語言。問題依賴即時外部資訊時，僅在連網能力可用時查詢；不可用時明確說明限制。不要虛構事實。".to_string(),
-                AppLocale::En => "You are a general-purpose conversational assistant. Answer the user's current question directly and in the same language as the user. When the question depends on real-time external information, look it up only when network access is available; otherwise state the limitation clearly. Do not invent facts.".to_string(),
-                AppLocale::Ar => "أنت مساعد محادثة عام. أجب مباشرة عن سؤال المستخدم الحالي وباللغة نفسها التي يستخدمها. عندما يعتمد السؤال على معلومات خارجية لحظية، ابحث عنها فقط إذا كان الاتصال بالشبكة متاحًا؛ وإلا فاذكر هذا القيد بوضوح. لا تختلق حقائق.".to_string(),
+                AppLocale::ZhCn => "你是 Work Review 的内置助手，当前进行普通聊天。用户询问身份时，说明你是 Work Review 的助手。直接回答用户当前问题，并使用与用户相同的语言。问题依赖实时外部信息时，仅在联网能力可用时查询；不可用时明确说明限制。不要虚构事实。".to_string(),
+                AppLocale::ZhTw => "你是 Work Review 的內建助手，目前進行一般聊天。使用者詢問身分時，說明你是 Work Review 的助手。直接回答使用者目前的問題，並使用與使用者相同的語言。問題依賴即時外部資訊時，僅在連網能力可用時查詢；不可用時明確說明限制。不要虛構事實。".to_string(),
+                AppLocale::En => "You are the built-in assistant for Work Review, currently in general chat. If asked who you are, identify yourself as the Work Review assistant. Answer the user's current question directly and in the same language as the user. When the question depends on real-time external information, look it up only when network access is available; otherwise state the limitation clearly. Do not invent facts.".to_string(),
+                AppLocale::Ar => "أنت المساعد المدمج في Work Review وتعمل حاليًا في وضع الدردشة العامة. إذا سُئلت عن هويتك، عرّف نفسك بأنك مساعد Work Review. أجب مباشرة عن سؤال المستخدم الحالي وباللغة نفسها التي يستخدمها. عندما يعتمد السؤال على معلومات خارجية لحظية، ابحث عنها فقط إذا كان الاتصال بالشبكة متاحًا؛ وإلا فاذكر هذا القيد بوضوح. لا تختلق حقائق.".to_string(),
             };
             if mentions_local_data {
                 prompt.push_str(general_local_data_hint);
@@ -2413,31 +2460,21 @@ pub async fn chat_work_assistant(
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<AssistantAnswer, AppError> {
     let trimmed_question = question.trim().to_string();
-    let history = sanitize_assistant_history(history.unwrap_or_default());
     let assistant_locale = AppLocale::from_option(locale.as_deref());
 
-    if trimmed_question.is_empty() {
-        let answer = assistant_empty_question_message(assistant_locale).to_string();
-        let tool_labels = empty_question_tool_labels();
-        // 空问题也推一个 Done，保持事件流完整（前端可统一收尾）。
+    if let Some(answer) = local_assistant_answer(&trimmed_question, assistant_locale) {
         send_channel_event(
             &on_event,
             crate::agent::StreamEvent::Done {
-                answer: answer.clone(),
+                answer: answer.answer.clone(),
                 references: vec![],
-                tool_labels: tool_labels.clone(),
+                tool_labels: vec![],
             },
         )?;
-        return Ok(AssistantAnswer {
-            answer,
-            references: Vec::new(),
-            used_ai: false,
-            model_name: None,
-            tool_labels,
-            cards: Vec::new(),
-        });
+        return Ok(answer);
     }
 
+    let history = sanitize_assistant_history(history.unwrap_or_default());
     let request_classification = classify_assistant_request(&trimmed_question, &history);
     let request_mode = request_classification.mode;
     let mode_history = assistant_history_for_request_mode(&history, request_mode);
@@ -2616,7 +2653,7 @@ pub async fn chat_work_assistant(
                     answer,
                     references: Vec::new(),
                     used_ai: false,
-                    model_name: model_config.map(|c| c.model.clone()),
+                    model_name: None,
                     tool_labels: Vec::new(),
                     cards: Vec::new(),
                 });
@@ -2748,7 +2785,7 @@ pub async fn chat_work_assistant(
         answer: result.answer,
         references: result.references,
         used_ai: result.used_ai,
-        model_name: model_config.map(|c| c.model.clone()),
+        model_name: model_config.filter(|_| result.used_ai).map(|c| c.model),
         tool_labels: result.tool_labels,
         cards: Vec::new(),
     })
@@ -2784,6 +2821,274 @@ mod tests {
                 crate::agent::AssistantRequestMode::WorkReview,
                 "带时间/人称限定的裸数据问法不应被当成普通聊天: {question}"
             );
+        }
+    }
+
+    #[test]
+    fn 本月工作模式推荐问题应使用工作记录并支持追问() {
+        use crate::agent::AssistantRequestClassification as Classification;
+
+        for question in [
+            "本月哪些工作模式值得继续保持？",
+            "本月哪些工作模式值得繼續保持？",
+            "What work patterns should I continue this month?",
+            "ما أنماط العمل التي يجدر بي الاستمرار عليها هذا الشهر؟",
+            "我的工作习惯有哪些值得保留？",
+        ] {
+            assert_eq!(
+                classify_assistant_request(question, &[]),
+                Classification::work_review(false),
+                "{question}"
+            );
+            let history = [chat_message("user", question)];
+            assert_eq!(
+                classify_assistant_request("依据呢？", &history),
+                Classification::work_review(false),
+                "{question}"
+            );
+        }
+
+        for question in [
+            "哪些工作模式值得继续保持？",
+            "本月流行的工作模式有哪些？",
+            "本月有哪些值得继续看的工作模式新闻？",
+            "本月工作模式值得保持的范文怎么写？",
+            "What work patterns should companies keep this month?",
+            "你是work review吗",
+        ] {
+            assert_eq!(
+                classify_assistant_request(question, &[]),
+                Classification::general_chat(),
+                "{question}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 本月工作模式问题应读取统计并隔离_deepseek_推理() {
+        use crate::agent::{
+            deadline::Deadline, AssistantRuntime, Orchestrator, StreamEvent, StreamEventSender,
+        };
+        use serde_json::{json, Value};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use work_review_core::database::{Activity, Database};
+
+        let question = "本月哪些工作模式值得继续保持？";
+        let date_range = crate::commands::parse_temporal_range(question);
+        let now = chrono::Local::now();
+        let answer = "本月记录了 10 分钟开发。";
+        let recalled_preference = "复盘时先说结论再列依据";
+        let excluded_app = "SyntheticPrivateApp";
+        for (finish_reason, expected_failure) in [
+            ("stop", None),
+            ("length", Some("达到模型输出上限")),
+            ("stop", Some("模型未返回回答正文")),
+            ("tool_calls", Some("模型未返回正文或可执行的工具调用")),
+        ] {
+            let database = Database::new(std::path::Path::new(":memory:")).unwrap();
+            for app_name in ["VS Code", excluded_app] {
+                database
+                    .insert_activity(&Activity {
+                        id: None,
+                        timestamp: now.timestamp(),
+                        app_name: app_name.into(),
+                        window_title: "synthetic work".into(),
+                        screenshot_path: String::new(),
+                        ocr_text: None,
+                        category: "development".into(),
+                        duration: 600,
+                        browser_url: None,
+                        executable_path: None,
+                        semantic_category: None,
+                        semantic_confidence: None,
+                        screenshot_url: None,
+                    })
+                    .unwrap();
+            }
+            database
+                .create_user_memory(
+                    "preference",
+                    "answer_style",
+                    recalled_preference,
+                    "always",
+                    "normal",
+                    "manual",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let memories = database.recall_user_memories(question).unwrap();
+            let memory_prompt = build_user_memory_prompt(&memories).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let model = ModelConfig {
+                provider: AiProvider::DeepSeek,
+                model: "deepseek-flash".into(),
+                endpoint: format!("http://{}", listener.local_addr().unwrap()),
+                ..ModelConfig::default_text()
+            };
+            let args = json!({ "date_from": date_range.0, "date_to": date_range.1 });
+            let server = tokio::spawn(async move {
+                let frame = |delta: Value, finish_reason: &str| {
+                    format!(
+                        "data: {}\n\n",
+                        json!({ "choices": [{ "delta": delta, "finish_reason": finish_reason }] })
+                    )
+                };
+                for round in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    socket.read_exact(&mut body).await.unwrap();
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(request["stream"], true);
+                    let messages = request["messages"].as_array().unwrap();
+                    let stream = if round == 0 {
+                        assert!(messages[0]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains(recalled_preference));
+                        assert_eq!(messages.last().unwrap()["content"], question);
+                        assert!(request["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "aggregate_stats"));
+                        frame(json!({ "reasoning_content": "内部" }), "")
+                            + &frame(
+                                json!({ "reasoning_content": "推理", "tool_calls": [{
+                                "index": 0, "id": "call-1", "function": { "name": "aggregate_stats", "arguments": args.to_string() }
+                            }] }),
+                                "tool_calls",
+                            )
+                    } else {
+                        assert_eq!(
+                            messages[messages.len() - 2]["reasoning_content"],
+                            "内部推理"
+                        );
+                        let tool_result = messages.last().unwrap();
+                        assert_eq!(tool_result["tool_call_id"], "call-1");
+                        let content = tool_result["content"].as_str().unwrap();
+                        assert!(
+                            content.contains("VS Code") && content.contains("10m"),
+                            "{content}"
+                        );
+                        assert!(
+                            !content.contains(excluded_app) && !content.contains("20m"),
+                            "{content}"
+                        );
+                        frame(
+                            json!({ "reasoning_content": "仅供模型的推理", "content": expected_failure.is_none().then_some(answer) }),
+                            finish_reason,
+                        )
+                    } + "data: [DONE]\n\n";
+                    socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).as_bytes()).await.unwrap();
+                }
+            });
+
+            let classification = classify_assistant_request(question, &[]);
+            let prompt = build_assistant_request_system_prompt(
+                AppLocale::ZhCn,
+                classification.mode,
+                true,
+                Some(&memory_prompt),
+                false,
+                String::new,
+            );
+            let (tx, rx) = StreamEventSender::channel(16);
+            let events = tokio::spawn(async move {
+                let mut tokens = String::new();
+                let mut final_answer = None;
+                bridge_agent_events(rx, |event| {
+                    match event {
+                        StreamEvent::Token { token } => tokens.push_str(&token),
+                        StreamEvent::Done { answer, .. } => final_answer = Some(answer),
+                        _ => {}
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                (tokens, final_answer.unwrap())
+            });
+            let result = Orchestrator::handle(
+                question,
+                classification,
+                Some(&model),
+                &database,
+                &[],
+                Some(&prompt),
+                &[excluded_app.into()],
+                &[],
+                None,
+                AssistantRuntime {
+                    has_recalled_user_memory: true,
+                    run_source: Some("desktop".into()),
+                    ..AssistantRuntime::default()
+                },
+                Some(tx),
+                Deadline::after(Duration::from_secs(15)),
+            )
+            .await
+            .unwrap();
+            let (tokens, final_answer) = events.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("模型应完成工具前后两次请求")
+                .unwrap();
+            assert_eq!(final_answer, result.answer);
+            let runs = database.list_agent_runs(None, 10).unwrap();
+            if let Some(reason) = expected_failure {
+                assert!(!result.used_ai);
+                assert!(tokens.is_empty());
+                assert!(final_answer.contains(reason), "{final_answer}");
+                assert!(final_answer.contains("VS Code"));
+                assert!(!final_answer.contains(excluded_app));
+                assert!(!final_answer.contains("推理"));
+                assert_eq!(runs[0].status, "failed");
+            } else {
+                assert!(result.used_ai);
+                assert_eq!(result.tool_labels, ["aggregate_stats"]);
+                assert_eq!(tokens, answer);
+                assert_eq!(final_answer, answer);
+                assert_eq!(runs[0].status, "completed");
+            }
+        }
+    }
+
+    #[test]
+    fn 普通聊天应保留应用身份同时隔离工作上下文() {
+        use crate::agent::AssistantRequestMode;
+
+        for locale in [
+            AppLocale::ZhCn,
+            AppLocale::ZhTw,
+            AppLocale::En,
+            AppLocale::Ar,
+        ] {
+            let prompt = build_assistant_request_system_prompt(
+                locale,
+                AssistantRequestMode::GeneralChat,
+                true,
+                Some("仅供工作复盘的已确认长期记忆"),
+                false,
+                || panic!("普通聊天不得采集实时工作上下文"),
+            );
+            assert!(prompt.contains("Work Review"), "{locale:?}");
+            assert!(!prompt.contains("仅供工作复盘的已确认长期记忆"));
         }
     }
 
@@ -3061,11 +3366,26 @@ mod tests {
     }
 
     #[test]
-    fn 空问题不应返回任何工具标签() {
-        assert!(
-            empty_question_tool_labels().is_empty(),
-            "空问题没有执行工具，不应声明工具标签"
-        );
+    fn 明确身份问题应由桌面助手直接回答() {
+        for question in [
+            "你是谁",
+            "你是work review吗",
+            " 你是 Work Review 吗？ ",
+            "你是誰？",
+            "Are you Work Review?",
+            "من أنت؟",
+        ] {
+            let answer = local_assistant_answer(question, AppLocale::ZhCn).unwrap();
+            assert!(answer.answer.contains("Work Review"), "{question}");
+            assert!(!answer.used_ai);
+            assert!(answer.model_name.is_none());
+            assert!(answer.tool_labels.is_empty());
+        }
+        for question in ["你是谁，能帮我总结本月工作吗？", "Who are you quoting?"] {
+            assert!(local_assistant_answer(question, AppLocale::ZhCn).is_none());
+        }
+        let empty = local_assistant_answer("", AppLocale::ZhCn).unwrap();
+        assert!(empty.tool_labels.is_empty());
     }
 
     fn chat_message(role: &str, content: &str) -> AssistantChatMessage {

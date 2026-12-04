@@ -4969,6 +4969,37 @@ impl Database {
         Ok(id)
     }
 
+    /// 同时保存一轮问答和会话更新时间，避免两轮消息交错或留下半轮。
+    pub fn append_assistant_round(
+        &self,
+        conversation_id: i64,
+        question: &str,
+        answer: &str,
+        tool_digest: Option<&str>,
+        model_name: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().map_err(|e| {
+            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
+        })?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT INTO assistant_messages (conversation_id, role, content, tool_digest, model_name, created_at)
+             VALUES (?1, 'user', ?2, NULL, NULL, ?6),
+                    (?1, 'assistant', ?3, ?4, ?5, ?6)",
+            params![conversation_id, question, answer, tool_digest, model_name, now],
+        )?;
+        let updated = tx.execute(
+            "UPDATE assistant_conversations SET updated_at = ?1 WHERE id = ?2",
+            params![now, conversation_id],
+        )?;
+        if updated == 0 {
+            return Err(AppError::Config("助手会话不存在".to_string()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 删除会话及其全部消息与关联的 Agent Run 记录（原子事务）。
     pub fn delete_assistant_conversation(&self, conversation_id: i64) -> Result<()> {
         let mut conn = self.conn.lock().map_err(|e| {
@@ -11123,6 +11154,50 @@ mod tests {
         db.shrink_memory_and_checkpoint()
             .expect("WAL checkpoint 与 shrink_memory 应成功");
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn assistant_rounds_are_saved_in_order_and_rolled_back_on_error() {
+        let db = Database::new(std::path::Path::new(":memory:")).unwrap();
+        let id = db.create_assistant_conversation("追问").unwrap();
+        db.append_assistant_round(id, "问题一", "回答一", Some("[]"), Some("test-model"))
+            .unwrap();
+        db.append_assistant_round(id, "问题二", "回答二", None, None)
+            .unwrap();
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER deny_assistant_conversation_update
+                 BEFORE UPDATE ON assistant_conversations
+                 BEGIN SELECT RAISE(ABORT, 'test: failed to update conversation'); END;",
+            )
+            .unwrap();
+        assert!(db
+            .append_assistant_round(id, "失败问题", "失败回答", None, None)
+            .is_err());
+        assert!(db
+            .append_assistant_round(id + 1, "孤立问题", "孤立回答", None, None)
+            .is_err());
+        assert!(db.get_assistant_messages(id + 1).unwrap().is_empty());
+
+        let messages = db.get_assistant_messages(id).unwrap();
+        let rounds: Vec<_> = messages
+            .iter()
+            .map(|row| (row.role.as_str(), row.content.as_str()))
+            .collect();
+        assert_eq!(
+            rounds,
+            [
+                ("user", "问题一"),
+                ("assistant", "回答一"),
+                ("user", "问题二"),
+                ("assistant", "回答二")
+            ]
+        );
+        assert_eq!(messages[1].tool_digest.as_deref(), Some("[]"));
+        assert_eq!(messages[1].model_name.as_deref(), Some("test-model"));
     }
 
     #[test]

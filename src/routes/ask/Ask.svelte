@@ -693,20 +693,13 @@
   ): Promise<void> {
     if (convId == null || !assistantMessage) return;
     try {
-      await invoke('append_assistant_message', {
-        conversationId: convId,
-        role: 'user',
-        content: question,
-        toolDigest: null,
-        modelName: null,
-      });
       const digest = (assistantMessage.steps || [])
         .filter((s) => s.status === 'done')
         .map((s) => ({ tool: s.tool, label: s.label, ok: s.ok, hits: s.hits, digest: s.digest }));
-      await invoke('append_assistant_message', {
+      await invoke('append_assistant_round', {
         conversationId: convId,
-        role: 'assistant',
-        content: assistantMessage.content || '',
+        question,
+        answer: assistantMessage.content || '',
         toolDigest: digest.length ? JSON.stringify(digest) : null,
         modelName: assistantMessage.modelName || null,
       });
@@ -899,7 +892,7 @@
       const finalMessage = (get(assistantStore).messages || []).find(
         (m) => m.id === assistantMessageId
       );
-      persistRound(convId, trimmed, finalMessage);
+      await persistRound(convId, trimmed, finalMessage);
     } catch (e) {
       requestGate?.close();
       const displayError = formatUserError(e, t('common.loadFailedRetry'));

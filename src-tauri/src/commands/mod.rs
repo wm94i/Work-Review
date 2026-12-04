@@ -175,6 +175,7 @@ pub(crate) fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         create_assistant_conversation,
         get_assistant_messages,
         append_assistant_message,
+        append_assistant_round,
         delete_assistant_conversation,
         list_user_memories,
         create_user_memory,

@@ -121,8 +121,15 @@ pub fn openai_max_tokens_field(provider: AiProvider, model: &str) -> &'static st
 
 pub fn apply_openai_compatible(body: &mut Value, config: &ModelConfig, streaming: bool) {
     let cap = capabilities_for(config.provider);
-    let max_tokens = resolved_max_tokens(config, 8192);
-    if uses_openai_reasoning_chat_params(config.provider, &config.model) {
+    let model = config.model.trim().to_ascii_lowercase();
+    let kimi_k3 =
+        config.provider == AiProvider::Moonshot && matches_model_family(&model, "kimi-k3");
+    let max_tokens = if kimi_k3 {
+        resolved_max_tokens(config, 16_384)
+    } else {
+        resolved_max_tokens(config, 8192)
+    };
+    if uses_openai_reasoning_chat_params(config.provider, &model) {
         if let Some(object) = body.as_object_mut() {
             object.remove("max_tokens");
             // OpenAI 新一代推理系模型在默认推理状态下拒绝非默认采样参数，交由服务端使用默认值。
@@ -133,6 +140,20 @@ pub fn apply_openai_compatible(body: &mut Value, config: &ModelConfig, streaming
         body["max_completion_tokens"] = json!(max_tokens);
     } else {
         body["max_tokens"] = json!(max_tokens);
+    }
+
+    if kimi_k3 {
+        // Kimi K3 固定采样温度，思考与正文共用输出预算。
+        if let Some(object) = body.as_object_mut() {
+            object.remove("temperature");
+        }
+    }
+    match config.provider {
+        AiProvider::MiniMax => body["reasoning_split"] = json!(true),
+        AiProvider::Groq if matches!(model.as_str(), "qwen/qwen3.8-27b" | "qwen/qwen3-32b") => {
+            body["reasoning_format"] = json!("parsed");
+        }
+        _ => {}
     }
 
     match cap.thinking {
@@ -333,6 +354,36 @@ mod tests {
             AiProvider::OpenRouter,
             "openai/gpt-6.2-sol"
         ));
+    }
+
+    #[test]
+    fn 思考输出格式参数须限制在支持的端点和模型() {
+        for streaming in [false, true] {
+            let mut kimi = model(AiProvider::Moonshot);
+            kimi.model = "kimi-k3.1-pro".into();
+            kimi.max_output_tokens = None;
+            let mut body = json!({"temperature": 0.2});
+            apply_openai_compatible(&mut body, &kimi, streaming);
+            assert!(body.get("temperature").is_none());
+            assert_eq!(body["max_tokens"], 16_384);
+            kimi.max_output_tokens = Some(6000);
+            apply_openai_compatible(&mut body, &kimi, streaming);
+            assert_eq!(body["max_tokens"], 6000);
+
+            let mut body = json!({});
+            apply_openai_compatible(&mut body, &model(AiProvider::MiniMax), streaming);
+            assert_eq!(body["reasoning_split"], true);
+
+            let mut groq = model(AiProvider::Groq);
+            groq.model = "qwen/qwen3.8-27b".into();
+            let mut body = json!({});
+            apply_openai_compatible(&mut body, &groq, streaming);
+            assert_eq!(body["reasoning_format"], "parsed");
+            groq.model = AiProvider::Groq.default_model().into();
+            let mut body = json!({});
+            apply_openai_compatible(&mut body, &groq, streaming);
+            assert!(body.get("reasoning_format").is_none());
+        }
     }
 
     #[test]

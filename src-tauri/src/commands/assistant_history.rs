@@ -1,8 +1,7 @@
 //! 助手会话持久化命令（P3）。
 //!
 //! 会话与消息存 SQLite（`assistant_conversations` / `assistant_messages`），
-//! 替代此前 localStorage 40 条上限的易失存储。前端在每轮问答完成后调用
-//! `append_assistant_message` 存档，打开助手页时按会话加载。
+//! 前端在每轮问答完成后调用 `append_assistant_round` 一次存档，按会话加载。
 
 use crate::AppState;
 use std::sync::{Arc, Mutex};
@@ -65,6 +64,26 @@ pub async fn append_assistant_message(
         conversation_id,
         &role,
         &content,
+        tool_digest.as_deref(),
+        model_name.as_deref(),
+    )
+}
+
+/// 原子追加完整的一轮问答。
+#[tauri::command]
+pub async fn append_assistant_round(
+    conversation_id: i64,
+    question: String,
+    answer: String,
+    tool_digest: Option<String>,
+    model_name: Option<String>,
+    state: State<'_, Arc<Mutex<AppState>>>,
+) -> Result<(), AppError> {
+    let s = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+    s.database.append_assistant_round(
+        conversation_id,
+        &question,
+        &answer,
         tool_digest.as_deref(),
         model_name.as_deref(),
     )

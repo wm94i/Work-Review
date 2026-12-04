@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { get } from 'svelte/store';
 import { assistantStore } from '../../lib/stores/assistant.ts';
+import { buildHistoryPayload } from './historyPayload.ts';
 
 const source = await readFile(new URL('./Ask.svelte', import.meta.url), 'utf8');
 
@@ -51,7 +52,7 @@ for (const initialContent of ['', '部分回答']) {
       assert.equal(assistantState.messages[0].content, initialContent, '卸载后的局部快照确实已过期');
 
       const writes: Array<{ command: string; args: Record<string, unknown> }> = [];
-      await evaluate(`${persistRound}\n(async () => {\n${completion}\nawait Promise.resolve();\n})()`, {
+      await evaluate(`${persistRound}\n(async () => {\n${completion}\n})()`, {
         get, assistantStore, assistantState, assistantMessageId, streamSettled,
         convId: 7,
         trimmed: '问题',
@@ -60,19 +61,54 @@ for (const initialContent of ['', '部分回答']) {
         invoke: async (command: string, args: Record<string, unknown>) => { writes.push({ command, args }); },
       });
 
-      assert.deepEqual(writes.map(({ command }) => command), ['append_assistant_message', 'append_assistant_message']);
-      assert.equal(writes[0].args.role, 'user');
-      assert.equal(writes[0].args.content, '问题');
-      assert.equal(writes[1].args.conversationId, 7);
-      assert.equal(writes[1].args.role, 'assistant');
-      assert.equal(writes[1].args.content, fullContent);
-      assert.equal(writes[1].args.modelName, 'test-model');
-      assert.deepEqual(JSON.parse(String(writes[1].args.toolDigest)), [
+      assert.deepEqual(writes.map(({ command }) => command), ['append_assistant_round']);
+      assert.equal(writes[0].args.conversationId, 7);
+      assert.equal(writes[0].args.question, '问题');
+      assert.equal(writes[0].args.answer, fullContent);
+      assert.equal(writes[0].args.modelName, 'test-model');
+      assert.deepEqual(JSON.parse(String(writes[0].args.toolDigest)), [
         { tool: 'search_memory', label: '检索', ok: true, hits: 2, digest: '完整摘要' },
       ]);
     });
   }
 }
+
+test('两轮问答先保存再解锁，重载后仍可继续追问', async () => {
+  const restoreMessage = source.match(/  function storedMessageToUiMessage\([\s\S]*?\n  \}/)?.[0];
+  assert.ok(restoreMessage);
+  const stored: Array<Record<string, unknown>> = [];
+  const saveRound = evaluate(`${persistRound}\n(async (assistantMessageId, trimmed, answer) => {\n${completion}\n})`, {
+    get, assistantStore, streamSettled: false, convId: 7,
+    t: (key: string) => key,
+    invoke: async (command: string, round: Record<string, unknown>) => {
+      assert.equal(command, 'append_assistant_round');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      stored.push(
+        { role: 'user', content: round.question },
+        { role: 'assistant', content: round.answer, toolDigest: round.toolDigest, modelName: round.modelName },
+      );
+    },
+  }) as (id: string, question: string, answer: Record<string, unknown>) => Promise<void>;
+  const history = [
+    { role: 'user', content: '本月有哪些工作模式值得保持？' },
+    { role: 'assistant', content: '本月记录了 10 分钟开发。' },
+    { role: 'user', content: '依据呢？' },
+    { role: 'assistant', content: '依据是本月的开发活动统计。' },
+  ];
+  for (const [round, offset] of [0, 2].entries()) {
+    const id = `saved-answer-${round}`;
+    assistantStore.appendMessage({ id, role: 'assistant', content: '', streaming: true });
+    await saveRound(id, history[offset].content, {
+      answer: history[offset + 1].content,
+      reasoning_content: '模型推理不得进入会话',
+      usedAi: true,
+      modelName: 'test-model',
+    });
+    assert.equal(stored.length, offset + 2, '保存完成后才能提交下一轮');
+  }
+  const restored = evaluate(`${restoreMessage}\nstored.map(storedMessageToUiMessage);`, { stored });
+  assert.deepEqual(buildHistoryPayload(restored), history);
+});
 
 test('返回新组件后停止使用 store 最新请求 ID，无请求时不调用取消', async () => {
   assistantStore.reset();

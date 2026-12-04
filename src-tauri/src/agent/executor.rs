@@ -104,8 +104,8 @@ fn trusted_event_tool_metadata(
 
 /// 普通聊天默认 system prompt。
 const DEFAULT_GENERAL_SYSTEM_PROMPT: &str =
-    "你是一个通用对话助手。直接回答用户当前问题，使用与用户相同的语言。\
-     需要实时外部信息时，仅在联网能力可用时查询；不可用时明确说明限制。不要编造事实。";
+    "你是 Work Review 的内置助手，当前进行普通聊天。用户询问身份时，说明你是 Work Review 的助手。\
+     直接回答用户当前问题，使用与用户相同的语言。需要实时外部信息时，仅在联网能力可用时查询；不可用时明确说明限制。不要编造事实。";
 
 /// 工作复盘默认 system prompt。
 const DEFAULT_WORK_REVIEW_SYSTEM_PROMPT: &str =
@@ -1123,12 +1123,37 @@ impl AgentExecutor {
 
             // ── 第 2 步：判断 LLM 的意图 ──
             match response.stop_reason {
-                StopReason::Stop => {
-                    // LLM 给出最终回答 → 循环结束
-                    let content = response.content.unwrap_or_default();
+                StopReason::Stop | StopReason::MaxTokens => {
+                    let truncated = response.stop_reason == StopReason::MaxTokens;
+                    let Some(content) = response.content.filter(|text| !text.trim().is_empty())
+                    else {
+                        let reason = if truncated {
+                            "模型达到输出上限，未返回回答正文"
+                        } else {
+                            "模型未返回回答正文"
+                        };
+                        ledger
+                            .finish_with_meta_async(
+                                RunStatus::Failed,
+                                None,
+                                taint,
+                                Some(reason),
+                                truncated,
+                            )
+                            .await;
+                        return Err(AgentRunError::Execution(AppError::Analysis(
+                            reason.to_string(),
+                        )));
+                    };
                     let references = tool_context.take_all_references();
                     ledger
-                        .finish_async(RunStatus::Completed, Some(&content), taint, None)
+                        .finish_with_meta_async(
+                            RunStatus::Completed,
+                            Some(&content),
+                            taint,
+                            None,
+                            truncated,
+                        )
                         .await;
                     emit_done(&event_tx, &content, &references, &tool_labels).await?;
                     return Ok(AgentResult {
@@ -1147,9 +1172,16 @@ impl AgentExecutor {
                         .as_ref()
                         .is_none_or(|calls| calls.is_empty());
                     if calls_missing {
-                        let content = response.content.clone().unwrap_or_else(|| {
-                            "模型未返回可执行的工具调用，请稍后重试。".to_string()
-                        });
+                        let Some(content) = response.content.filter(|text| !text.trim().is_empty())
+                        else {
+                            let reason = "模型未返回正文或可执行的工具调用";
+                            ledger
+                                .finish_async(RunStatus::Failed, None, taint, Some(reason))
+                                .await;
+                            return Err(AgentRunError::Execution(AppError::Analysis(
+                                reason.into(),
+                            )));
+                        };
                         let references = tool_context.take_all_references();
                         ledger
                             .finish_async(RunStatus::Completed, Some(&content), taint, None)
@@ -1483,29 +1515,6 @@ impl AgentExecutor {
                         }
                     }
                     // 继续循环 → LLM 下一轮能看到工具结果
-                }
-
-                StopReason::MaxTokens => {
-                    // Token 用完了，用已有内容回答（事件中显式标记 truncated: true 供 Trace 区分）
-                    let content = response
-                        .content
-                        .unwrap_or_else(|| "回答被截断，请尝试缩短问题。".to_string());
-                    let references = tool_context.take_all_references();
-                    ledger
-                        .finish_with_meta_async(
-                            RunStatus::Completed,
-                            Some(&content),
-                            taint,
-                            None,
-                            true,
-                        )
-                        .await;
-                    emit_done(&event_tx, &content, &references, &tool_labels).await?;
-                    return Ok(AgentResult {
-                        answer: content,
-                        tool_labels,
-                        references,
-                    });
                 }
             }
 
@@ -1933,6 +1942,7 @@ mod tests {
             true,
             true,
         );
+        assert!(prompt.contains("Work Review 的内置助手"));
 
         for forbidden in [
             "工作助手",

@@ -145,14 +145,31 @@ pub enum StopReason {
     MaxTokens,
 }
 
+/// 工具续轮回传的协议字段。只发送给生成它的服务商。
+#[derive(Debug, Clone)]
+struct ToolReplay {
+    provider: AiProvider,
+    field: &'static str,
+    value: Value,
+}
+
+impl ToolReplay {
+    fn new(provider: AiProvider, field: &'static str, value: Value) -> Self {
+        Self {
+            provider,
+            field,
+            value,
+        }
+    }
+}
+
 /// LLM 的统一响应 — 不管底层是什么提供商
 #[derive(Debug, Clone)]
 pub struct LlmResponse {
     pub content: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub stop_reason: StopReason,
-    /// Claude 原始内容块：保留思考签名和块顺序，供工具结果回传。
-    pub claude_content_blocks: Option<Vec<Value>>,
+    tool_replay: Option<ToolReplay>,
 }
 
 /// 统一的消息格式 — Agent 内部只用这个
@@ -168,9 +185,9 @@ pub struct Message {
     /// 工具名称（仅 tool role 消息使用，Gemini 需要）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// 仅 Claude 请求使用，不序列化到其他提供商或持久化聊天记录。
+    /// 仅在当前工具循环回传，不进入持久化或前端。
     #[serde(skip)]
-    pub claude_content_blocks: Option<Vec<Value>>,
+    tool_replay: Option<ToolReplay>,
 }
 
 impl Message {
@@ -181,7 +198,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             name: None,
-            claude_content_blocks: None,
+            tool_replay: None,
         }
     }
 
@@ -192,7 +209,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             name: None,
-            claude_content_blocks: None,
+            tool_replay: None,
         }
     }
 
@@ -216,24 +233,31 @@ impl Message {
             tool_calls: Some(Value::Array(tool_calls_json)),
             tool_call_id: None,
             name: None,
-            claude_content_blocks: None,
+            tool_replay: None,
         }
     }
 
     pub fn assistant_tool_response(response: &LlmResponse) -> Self {
         let mut message =
             Self::assistant_with_tool_calls(response.tool_calls.as_deref().unwrap_or_default());
-        message.claude_content_blocks = response.claude_content_blocks.clone();
+        message.content = response.content.clone();
+        message.tool_replay = response.tool_replay.clone();
         message
     }
 
     fn to_provider_value(&self, provider: AiProvider) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or_default();
-        if provider == AiProvider::Claude {
-            if let Some(blocks) = &self.claude_content_blocks {
-                value["claude_content_blocks"] = json!(blocks);
+        if let Some(replay) = &self.tool_replay {
+            if replay.provider == provider {
+                value[replay.field] = replay.value.clone();
             }
-        } else if provider == AiProvider::Ollama {
+        }
+        if provider == AiProvider::Ollama {
+            if self.role == "tool" {
+                if let Some(name) = value.as_object_mut().and_then(|obj| obj.remove("name")) {
+                    value["tool_name"] = name;
+                }
+            }
             // 原生 Ollama `/api/chat` 要求 assistant 历史消息中的 `tool_calls[].function.arguments` 为 JSON 对象而非字符串。
             if let Some(calls) = value
                 .get_mut("tool_calls")
@@ -262,9 +286,23 @@ impl Message {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: name.map(|n| n.to_string()),
-            claude_content_blocks: None,
+            tool_replay: None,
         }
     }
+}
+
+fn build_provider_messages(
+    system_prompt: &str,
+    messages: &[Message],
+    provider: AiProvider,
+) -> Vec<Value> {
+    let mut full_messages = vec![json!({"role": "system", "content": system_prompt})];
+    full_messages.extend(
+        messages
+            .iter()
+            .map(|message| message.to_provider_value(provider)),
+    );
+    full_messages
 }
 
 // ══════════════════════════════════════════════════════════
@@ -289,14 +327,7 @@ pub async fn chat_with_tools(
         None => chat_client()?,
     };
 
-    // 构造完整的 messages 数组：system + 用户对话历史
-    let mut full_messages = vec![json!({
-        "role": "system",
-        "content": system_prompt
-    })];
-    for msg in messages {
-        full_messages.push(msg.to_provider_value(model_config.provider));
-    }
+    let full_messages = build_provider_messages(system_prompt, messages, model_config.provider);
 
     // 根据提供商分发
     match model_config.provider {
@@ -317,9 +348,52 @@ pub async fn chat_with_tools(
 // 第三部分：各家 Provider 的实现 — 格式翻译
 // ══════════════════════════════════════════════════════════
 
-/// OpenAI 兼容格式（覆盖 8 个提供商：OpenAI/SiliconFlow/DeepSeek/Qwen/Zhipu/Moonshot/Doubao/MiniMax）
-///
-/// 面试要点：这些提供商都用相同的 API 格式，所以一个实现覆盖全部。
+fn build_openai_compatible_body(
+    model_config: &ModelConfig,
+    messages: &[Value],
+    tools: &[Value],
+    streaming: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model_config.model,
+        "messages": messages,
+        "temperature": 0.2
+    });
+    if streaming {
+        body["stream"] = json!(true);
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    generation_params::apply_openai_compatible(&mut body, model_config, streaming);
+
+    if model_config.provider == AiProvider::DeepSeek {
+        // DeepSeek 思考工具请求要求完整回传历史推理，会话只保存正文。
+        let missing_reasoning = !tools.is_empty()
+            && messages.iter().any(|message| {
+                message["role"] == "assistant"
+                    && message["reasoning_content"]
+                        .as_str()
+                        .is_none_or(|text| text.trim().is_empty())
+            });
+        if tools.is_empty() || missing_reasoning {
+            for message in body["messages"]
+                .as_array_mut()
+                .expect("messages is an array")
+            {
+                if let Some(object) = message.as_object_mut() {
+                    object.remove("reasoning_content");
+                }
+            }
+        }
+        if missing_reasoning {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
+    }
+    body
+}
+
+/// OpenAI Chat Completions 及兼容接口。
 async fn chat_openai_compatible(
     client: &reqwest::Client,
     model_config: &ModelConfig,
@@ -334,18 +408,7 @@ async fn chat_openai_compatible(
         format!("{endpoint}/chat/completions")
     };
 
-    let mut body = json!({
-        "model": model_config.model,
-        "messages": messages,
-        "temperature": 0.2
-    });
-    generation_params::apply_openai_compatible(&mut body, model_config, false);
-
-    // 只有提供了工具定义时才加 tools 参数
-    if !tools.is_empty() {
-        body["tools"] = json!(tools);
-    }
-
+    let body = build_openai_compatible_body(model_config, messages, tools, false);
     let mut request = client.post(&url).json(&body);
     if let Some(api_key) = &model_config.api_key {
         if !api_key.is_empty() {
@@ -360,7 +423,10 @@ async fn chat_openai_compatible(
     }
 
     let result: Value = response.json().await?;
-    parse_openai_response(&result)
+    parse_openai_response(
+        &result,
+        (!tools.is_empty()).then_some(model_config.provider),
+    )
 }
 
 /// Ollama 格式
@@ -405,7 +471,7 @@ async fn chat_ollama(
 /// 解析原生 Ollama `/api/chat` 非流式响应；若代理返回 OpenAI `choices` 格式则兼容回退。
 fn parse_ollama_response(result: &Value) -> Result<LlmResponse, AppError> {
     if result.get("message").is_none() && result.get("choices").is_some() {
-        return parse_openai_response(result);
+        return parse_openai_response(result, None);
     }
     let mut assembler = OllamaStreamAssembler::default();
     assembler.ingest(result);
@@ -577,6 +643,7 @@ fn build_gemini_request_body(messages: &[Value], tools: &[Value]) -> Value {
     // Gemini 格式：contents + systemInstruction + tools
     let mut contents = vec![];
     let mut system_instruction = None;
+    let mut call_ids = std::collections::HashSet::new();
 
     for msg in messages {
         match msg["role"].as_str() {
@@ -589,65 +656,63 @@ fn build_gemini_request_body(messages: &[Value], tools: &[Value]) -> Value {
                     "parts": [{"text": msg["content"]}]
                 }));
             }
-            Some("assistant") if msg["tool_calls"].is_array() => {
-                // assistant + tool_calls → Gemini functionCall parts
-                let mut parts: Vec<Value> = vec![];
-                if let Some(text) = msg["content"].as_str() {
-                    if !text.is_empty() {
-                        parts.push(json!({"text": text}));
-                    }
+            Some("assistant") => {
+                call_ids.clear();
+                if let Some(parts) = msg["gemini_parts"].as_array() {
+                    // Gemini 3/4 校验原始 functionCall part 上的签名和顺序。
+                    call_ids.extend(
+                        parts
+                            .iter()
+                            .filter_map(|part| part["functionCall"]["id"].as_str()),
+                    );
+                    contents.push(json!({"role": "model", "parts": parts}));
+                    continue;
                 }
-                if let Some(calls) = msg["tool_calls"].as_array() {
-                    for call in calls {
-                        let args: Value = serde_json::from_str(
-                            call["function"]["arguments"].as_str().unwrap_or("{}"),
-                        )
-                        .unwrap_or(json!({}));
-                        parts.push(json!({
-                            "functionCall": {
-                                "name": call["function"]["name"],
-                                "args": args
-                            }
-                        }));
-                    }
+                // 兼容无原始内容块的历史消息。
+                let mut parts = Vec::new();
+                if let Some(text) = msg["content"].as_str() {
+                    parts.push(json!({"text": text}));
+                }
+                for call in msg["tool_calls"].as_array().into_iter().flatten() {
+                    let args = serde_json::from_str::<Value>(
+                        call["function"]["arguments"].as_str().unwrap_or("{}"),
+                    )
+                    .unwrap_or(json!({}));
+                    parts.push(json!({
+                        "functionCall": {"name": call["function"]["name"], "args": args}
+                    }));
                 }
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
             }
-            Some("assistant") => {
-                contents.push(json!({
-                    "role": "model",
-                    "parts": [{"text": msg["content"].as_str().unwrap_or("")}]
-                }));
-            }
             Some("tool") => {
-                // tool result → Gemini functionResponse；同轮多个工具结果合并到同一条 function 消息中。
-                let fn_name = msg
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let response_part = json!({
+                let mut response_part = json!({
                     "functionResponse": {
-                        "name": fn_name,
-                        "response": {
-                            "result": msg["content"]
-                        }
+                        "name": msg["name"].as_str().unwrap_or("unknown"),
+                        "response": {"result": msg["content"]}
                     }
                 });
-                if contents.last().and_then(|prev| prev["role"].as_str()) == Some("function") {
-                    if let Some(parts) = contents
-                        .last_mut()
-                        .and_then(|prev| prev["parts"].as_array_mut())
+                if let Some(id) = msg["tool_call_id"]
+                    .as_str()
+                    .filter(|id| call_ids.contains(id))
+                {
+                    response_part["functionResponse"]["id"] = json!(id);
+                }
+                // 并行工具结果应连续放在同一条 user 消息内。
+                if let Some(parts) = contents
+                    .last_mut()
+                    .and_then(|prev| prev["parts"].as_array_mut())
+                {
+                    if parts
+                        .last()
+                        .is_some_and(|part| part.get("functionResponse").is_some())
                     {
                         parts.push(response_part);
                         continue;
                     }
                 }
-                contents.push(json!({
-                    "role": "function",
-                    "parts": [response_part]
-                }));
+                contents.push(json!({"role": "user", "parts": [response_part]}));
             }
             _ => {}
         }
@@ -725,8 +790,102 @@ async fn chat_gemini(
 // 第四部分：响应解析 — 各家格式 → 统一格式
 // ══════════════════════════════════════════════════════════
 
-/// 解析 OpenAI 格式的响应（Ollama 也用这个）
-fn parse_openai_response(result: &Value) -> Result<LlmResponse, AppError> {
+/// 兼容文本和 Mistral 等接口的分块正文。只接受标记为正文的内容块。
+fn openai_answer_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_owned();
+    }
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect()
+}
+
+struct OpenAiToolReplay {
+    provider: AiProvider,
+    reasoning: String,
+    encrypted: String,
+    parts: Vec<Value>,
+}
+
+impl OpenAiToolReplay {
+    fn new(provider: AiProvider) -> Option<Self> {
+        use AiProvider::*;
+        matches!(
+            provider,
+            DeepSeek | Moonshot | MiniMax | Zhipu | Qwen | Doubao | OpenRouter | Mistral
+        )
+        .then(|| Self {
+            provider,
+            reasoning: String::new(),
+            encrypted: String::new(),
+            parts: Vec::new(),
+        })
+    }
+
+    fn ingest(&mut self, message: &Value) {
+        match self.provider {
+            AiProvider::OpenRouter => {
+                if let Some(parts) = message["reasoning_details"].as_array() {
+                    self.parts.extend(parts.iter().cloned());
+                }
+                if let Some(text) = message["reasoning"]
+                    .as_str()
+                    .or_else(|| message["reasoning_content"].as_str())
+                {
+                    self.reasoning.push_str(text);
+                }
+            }
+            AiProvider::Mistral => {
+                if let Some(parts) = message["content"].as_array() {
+                    self.parts.extend(parts.iter().cloned());
+                } else if let Some(text) = message["content"].as_str().filter(|s| !s.is_empty()) {
+                    self.parts.push(json!({ "type": "text", "text": text }));
+                }
+            }
+            _ => {
+                if let Some(text) = message["reasoning_content"].as_str() {
+                    self.reasoning.push_str(text);
+                }
+                if self.provider == AiProvider::Doubao {
+                    if let Some(data) = message["encrypted_content"].as_str() {
+                        self.encrypted.push_str(data);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Option<ToolReplay> {
+        let (field, value) = match self.provider {
+            // 方舟优先使用加密原文，不使用同时传入的思考摘要。
+            AiProvider::Doubao if !self.encrypted.is_empty() => {
+                ("encrypted_content", Value::String(self.encrypted))
+            }
+            AiProvider::OpenRouter if !self.parts.is_empty() => {
+                ("reasoning_details", Value::Array(self.parts))
+            }
+            AiProvider::OpenRouter if !self.reasoning.is_empty() => {
+                ("reasoning", Value::String(self.reasoning))
+            }
+            AiProvider::Mistral if self.parts.iter().any(|part| part["type"] == "thinking") => {
+                ("content", Value::Array(self.parts))
+            }
+            _ if !self.reasoning.is_empty() => ("reasoning_content", Value::String(self.reasoning)),
+            _ => return None,
+        };
+        Some(ToolReplay::new(self.provider, field, value))
+    }
+}
+
+/// 解析 OpenAI 兼容格式的非流式响应。
+fn parse_openai_response(
+    result: &Value,
+    replay_provider: Option<AiProvider>,
+) -> Result<LlmResponse, AppError> {
     let choice = &result["choices"][0];
     let msg = &choice["message"];
 
@@ -768,19 +927,21 @@ fn parse_openai_response(result: &Value) -> Result<LlmResponse, AppError> {
         }
     };
 
-    // 思考型模型的思维链在 reasoning_content；思考耗尽 max_tokens 时 content 为空，
-    // 兜底取思维链，保证助手始终有内容可展示。
-    let content = msg["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| msg["reasoning_content"].as_str().map(|s| s.to_string()));
+    let content = openai_answer_text(&msg["content"]);
+    let tool_replay = tool_calls
+        .as_ref()
+        .and(replay_provider)
+        .and_then(|provider| {
+            let mut replay = OpenAiToolReplay::new(provider)?;
+            replay.ingest(msg);
+            replay.finish()
+        });
 
     Ok(LlmResponse {
-        content,
+        content: (!content.trim().is_empty()).then_some(content),
         tool_calls,
         stop_reason,
-        claude_content_blocks: None,
+        tool_replay,
     })
 }
 
@@ -824,70 +985,22 @@ pub(crate) fn parse_claude_response(result: &Value) -> Result<LlmResponse, AppEr
         }
     };
 
+    let tool_replay = content_blocks
+        .filter(|_| !tool_calls.is_empty())
+        .map(|blocks| ToolReplay::new(AiProvider::Claude, "claude_content_blocks", json!(blocks)));
     Ok(LlmResponse {
-        content: if text_content.is_empty() {
-            None
-        } else {
-            Some(text_content)
-        },
-        tool_calls: if tool_calls.is_empty() {
-            None
-        } else {
-            Some(tool_calls)
-        },
+        content: (!text_content.is_empty()).then_some(text_content),
+        tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
         stop_reason,
-        claude_content_blocks: content_blocks.cloned(),
+        tool_replay,
     })
 }
 
-/// 解析 Gemini 格式的响应（跳过思考模型 `thought: true` 内部推理块，保留 `MAX_TOKENS` 终止原因）
+/// 流式和非流式共用 Gemini 的 content parts 解析。
 pub(crate) fn parse_gemini_response(result: &Value) -> Result<LlmResponse, AppError> {
-    let candidate = &result["candidates"][0];
-    let parts = candidate["content"]["parts"].as_array();
-
-    let mut text_content = String::new();
-    let mut tool_calls = Vec::new();
-
-    if let Some(parts_arr) = parts {
-        for part in parts_arr {
-            if part["thought"].as_bool() == Some(true) {
-                continue;
-            }
-            if let Some(text) = part["text"].as_str() {
-                text_content.push_str(text);
-            }
-            if let Some(fc) = part.get("functionCall") {
-                tool_calls.push(ToolCall {
-                    id: format!("gemini_{}", tool_calls.len()),
-                    name: fc["name"].as_str().unwrap_or("").to_string(),
-                    arguments: fc["args"].clone(),
-                });
-            }
-        }
-    }
-
-    let stop_reason = if !tool_calls.is_empty() {
-        StopReason::ToolCall
-    } else if candidate["finishReason"].as_str() == Some("MAX_TOKENS") {
-        StopReason::MaxTokens
-    } else {
-        StopReason::Stop
-    };
-
-    Ok(LlmResponse {
-        content: if text_content.is_empty() {
-            None
-        } else {
-            Some(text_content)
-        },
-        tool_calls: if tool_calls.is_empty() {
-            None
-        } else {
-            Some(tool_calls)
-        },
-        stop_reason,
-        claude_content_blocks: None,
-    })
+    let mut assembler = GeminiAssembler::default();
+    assembler.ingest(result);
+    Ok(assembler.finish())
 }
 
 // ══════════════════════════════════════════════════════════
@@ -923,13 +1036,7 @@ pub async fn chat_with_tools_streaming(
         None => stream_client()?,
     };
 
-    let mut full_messages = vec![json!({
-        "role": "system",
-        "content": system_prompt
-    })];
-    for msg in messages {
-        full_messages.push(msg.to_provider_value(model_config.provider));
-    }
+    let full_messages = build_provider_messages(system_prompt, messages, model_config.provider);
 
     let streamed = match model_config.provider {
         AiProvider::Ollama => {
@@ -1121,6 +1228,7 @@ async fn ensure_stream_status(
 #[derive(Default)]
 struct OpenAiStreamAssembler {
     content: String,
+    replay: Option<OpenAiToolReplay>,
     finish_reason: Option<String>,
     /// index 对齐的 (id, name, arguments_json 分片累积)
     partial_calls: Vec<(String, String, String)>,
@@ -1164,17 +1272,15 @@ impl OpenAiStreamAssembler {
                 }
             }
         }
-        // 思考型模型（DeepSeek V4/R1、Qwen3 等）的思维链增量走 reasoning_content，
-        // 与 content 同级；正文帧缺失/为空时输出思考增量，避免助手全程无输出。
-        let text = delta["content"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| delta["reasoning_content"].as_str())?;
+        if let Some(replay) = &mut self.replay {
+            replay.ingest(delta);
+        }
+        let text = openai_answer_text(&delta["content"]);
         if text.is_empty() {
             return None;
         }
-        self.content.push_str(text);
-        Some(text.to_string())
+        self.content.push_str(&text);
+        Some(text)
     }
 
     fn finish(self) -> LlmResponse {
@@ -1212,14 +1318,13 @@ impl OpenAiStreamAssembler {
         };
 
         LlmResponse {
-            content: if self.content.is_empty() {
-                None
-            } else {
-                Some(self.content)
-            },
+            content: (!self.content.trim().is_empty()).then_some(self.content),
+            tool_replay: tool_calls
+                .as_ref()
+                .and(self.replay)
+                .and_then(OpenAiToolReplay::finish),
             tool_calls,
             stop_reason,
-            claude_content_blocks: None,
         }
     }
 }
@@ -1239,17 +1344,7 @@ async fn chat_openai_compatible_streaming(
         format!("{endpoint}/chat/completions")
     };
 
-    let mut body = json!({
-        "model": model_config.model,
-        "messages": messages,
-        "temperature": 0.2,
-        "stream": true
-    });
-    generation_params::apply_openai_compatible(&mut body, model_config, true);
-    if !tools.is_empty() {
-        body["tools"] = json!(tools);
-    }
-
+    let body = build_openai_compatible_body(model_config, messages, tools, true);
     let mut request = client.post(&url).json(&body);
     if let Some(api_key) = &model_config.api_key {
         if !api_key.is_empty() {
@@ -1259,7 +1354,12 @@ async fn chat_openai_compatible_streaming(
 
     let response = ensure_stream_status(send_until(request, deadline).await?, "LLM").await?;
 
-    let mut assembler = OpenAiStreamAssembler::default();
+    let mut assembler = OpenAiStreamAssembler {
+        replay: (!tools.is_empty())
+            .then_some(model_config.provider)
+            .and_then(OpenAiToolReplay::new),
+        ..Default::default()
+    };
     drive_stream(response, deadline, |line| {
         let Some(payload) = sse_data_payload(line) else {
             return false;
@@ -1286,6 +1386,7 @@ async fn chat_openai_compatible_streaming(
 #[derive(Default)]
 struct OllamaStreamAssembler {
     content: String,
+    thinking: String,
     tool_calls: Vec<ToolCall>,
     done_reason: Option<String>,
 }
@@ -1320,6 +1421,9 @@ impl OllamaStreamAssembler {
                 });
             }
         }
+        if let Some(thinking) = payload["message"]["thinking"].as_str() {
+            self.thinking.push_str(thinking);
+        }
         let text = payload["message"]["content"].as_str()?;
         if text.is_empty() {
             return None;
@@ -1338,18 +1442,12 @@ impl OllamaStreamAssembler {
             StopReason::Stop
         };
         LlmResponse {
-            content: if self.content.is_empty() {
-                None
-            } else {
-                Some(self.content)
-            },
-            tool_calls: if has_tools {
-                Some(self.tool_calls)
-            } else {
-                None
-            },
+            content: (!self.content.is_empty()).then_some(self.content),
+            tool_calls: has_tools.then_some(self.tool_calls),
             stop_reason,
-            claude_content_blocks: None,
+            tool_replay: (has_tools && !self.thinking.is_empty()).then(|| {
+                ToolReplay::new(AiProvider::Ollama, "thinking", Value::String(self.thinking))
+            }),
         }
     }
 }
@@ -1516,7 +1614,13 @@ impl ClaudeStreamAssembler {
                 },
             })
             .collect();
-        let claude_content_blocks = Some(self.content_blocks.into_values().collect());
+        let tool_replay = (!tool_calls.is_empty()).then(|| {
+            ToolReplay::new(
+                AiProvider::Claude,
+                "claude_content_blocks",
+                Value::Array(self.content_blocks.into_values().collect()),
+            )
+        });
         let tool_calls = if tool_calls.is_empty() {
             None
         } else {
@@ -1543,7 +1647,7 @@ impl ClaudeStreamAssembler {
             },
             tool_calls,
             stop_reason,
-            claude_content_blocks,
+            tool_replay,
         }
     }
 }
@@ -1617,16 +1721,15 @@ async fn chat_claude_streaming(
 
 // ── Gemini 流式（alt=sse） ───────────────────────────────────
 
-/// Gemini streamGenerateContent 装配器。每条 data 是一个 GenerateContentResponse
-/// 分片：candidates[0].content.parts[] 里 text 为增量、functionCall 整体到达。
+/// Gemini 的流式分片与完整响应都使用 GenerateContentResponse。
 #[derive(Default)]
-struct GeminiStreamAssembler {
+struct GeminiAssembler {
     text: String,
     finish_reason: Option<String>,
-    calls: Vec<(String, Value)>,
+    parts: Vec<Value>,
 }
 
-impl GeminiStreamAssembler {
+impl GeminiAssembler {
     fn ingest(&mut self, payload: &Value) -> Option<String> {
         let candidate = &payload["candidates"][0];
         if let Some(reason) = candidate["finishReason"].as_str() {
@@ -1635,19 +1738,13 @@ impl GeminiStreamAssembler {
         let mut delta = String::new();
         if let Some(parts) = candidate["content"]["parts"].as_array() {
             for part in parts {
-                if part["thought"].as_bool() == Some(true) {
-                    continue;
-                }
-                if let Some(text) = part["text"].as_str() {
-                    delta.push_str(text);
-                }
-                if let Some(fc) = part.get("functionCall") {
-                    self.calls.push((
-                        fc["name"].as_str().unwrap_or("").to_string(),
-                        fc["args"].clone(),
-                    ));
+                if part["thought"] != true {
+                    if let Some(text) = part["text"].as_str() {
+                        delta.push_str(text);
+                    }
                 }
             }
+            self.parts.extend(parts.iter().cloned());
         }
         if delta.is_empty() {
             return None;
@@ -1658,14 +1755,18 @@ impl GeminiStreamAssembler {
 
     fn finish(self) -> LlmResponse {
         let tool_calls: Vec<ToolCall> = self
-            .calls
-            .into_iter()
+            .parts
+            .iter()
+            .filter_map(|part| part.get("functionCall"))
+            .filter_map(|call| Some((call["name"].as_str()?, call)))
             .filter(|(name, _)| !name.is_empty())
             .enumerate()
-            .map(|(i, (name, args))| ToolCall {
-                id: format!("gemini_{i}"),
-                name,
-                arguments: args,
+            .map(|(i, (name, call))| ToolCall {
+                id: call["id"]
+                    .as_str()
+                    .map_or_else(|| format!("gemini_{i}"), str::to_owned),
+                name: name.to_owned(),
+                arguments: call["args"].clone(),
             })
             .collect();
         let has_tools = !tool_calls.is_empty();
@@ -1679,14 +1780,12 @@ impl GeminiStreamAssembler {
         };
 
         LlmResponse {
-            content: if self.text.is_empty() {
-                None
-            } else {
-                Some(self.text)
-            },
-            tool_calls: if has_tools { Some(tool_calls) } else { None },
+            content: (!self.text.is_empty()).then_some(self.text),
+            tool_calls: has_tools.then_some(tool_calls),
             stop_reason,
-            claude_content_blocks: None,
+            tool_replay: has_tools.then(|| {
+                ToolReplay::new(AiProvider::Gemini, "gemini_parts", Value::Array(self.parts))
+            }),
         }
     }
 }
@@ -1731,7 +1830,7 @@ async fn chat_gemini_streaming(
     )
     .await?;
 
-    let mut assembler = GeminiStreamAssembler::default();
+    let mut assembler = GeminiAssembler::default();
     drive_stream(response, deadline, |line| {
         let Some(payload) = sse_data_payload(line) else {
             return false;
@@ -1982,65 +2081,198 @@ mod tests {
     }
 
     #[test]
-    fn 非流式解析应在正文为空时兜底思维链() {
-        // 思考型模型耗尽额度：content 为空、思维链在 reasoning_content
-        let response = json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "reasoning_content": "用户在询问工作情况，我需要查询记录…"
-                },
-                "finish_reason": "length"
-            }]
-        });
-
-        let parsed = parse_openai_response(&response).unwrap();
-        assert_eq!(
-            parsed.content.as_deref(),
-            Some("用户在询问工作情况，我需要查询记录…")
-        );
-        assert_eq!(parsed.stop_reason, StopReason::MaxTokens);
-
-        // 正文非空时不受 reasoning_content 影响
-        let normal = json!({
-            "choices": [{
-                "message": { "role": "assistant", "content": "正文回答", "reasoning_content": "思考" },
-                "finish_reason": "stop"
-            }]
-        });
-        let parsed = parse_openai_response(&normal).unwrap();
-        assert_eq!(parsed.content.as_deref(), Some("正文回答"));
+    fn 非流式回答只使用正文字段() {
+        for content in [None, Some(" \n"), Some("正文回答")] {
+            let parsed = parse_openai_response(
+                &json!({
+                    "choices": [{
+                        "message": { "content": content, "reasoning_content": "内部推理" },
+                        "finish_reason": "length"
+                    }]
+                }),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                parsed.content.as_deref(),
+                content.filter(|text| !text.trim().is_empty())
+            );
+            assert_eq!(parsed.stop_reason, StopReason::MaxTokens);
+        }
     }
 
     #[test]
-    fn 流式装配器应输出思维链增量() {
-        let mut assembler = OpenAiStreamAssembler::default();
+    fn 流式回答不输出或拼接推理增量() {
+        for content in [None, Some("正文回答")] {
+            let mut assembler = OpenAiStreamAssembler {
+                replay: OpenAiToolReplay::new(AiProvider::DeepSeek),
+                ..Default::default()
+            };
+            assert_eq!(
+                assembler.ingest(&json!({
+                    "choices": [{ "delta": { "reasoning_content": "内部推理", "content": "" } }]
+                })),
+                None
+            );
+            assert_eq!(assembler.ingest(&json!({
+                "choices": [{ "delta": { "content": content, "reasoning_content": "其他内部推理" }, "finish_reason": "length" }]
+            })).as_deref(), content);
+            let response = assembler.finish();
+            assert_eq!(response.content.as_deref(), content);
+            assert_eq!(response.stop_reason, StopReason::MaxTokens);
+            assert!(response.tool_replay.is_none());
+        }
+    }
 
-        // 思考阶段：delta 只有 reasoning_content
-        let thinking_frame = json!({
-            "choices": [{ "delta": { "reasoning_content": "先查数据库…" }, "finish_reason": null }]
+    #[test]
+    fn 非流式工具推理只回传给当前_deepseek_工具请求() {
+        let response = parse_openai_response(
+            &json!({
+                "choices": [{
+                    "message": { "content": null, "reasoning_content": "内部推理", "tool_calls": [{
+                        "id": "call-1", "function": { "name": "aggregate_stats", "arguments": "{}" }
+                    }] },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            Some(AiProvider::DeepSeek),
+        )
+        .unwrap();
+        assert!(response.content.is_none());
+        let messages = [
+            Message::assistant("历史正文"),
+            Message::assistant_tool_response(&response),
+        ];
+        assert!(serde_json::to_value(&messages[1])
+            .unwrap()
+            .get("reasoning_content")
+            .is_none());
+        let tools = [json!({"type":"function", "function":{"name":"aggregate_stats"}})];
+        let mut config = ModelConfig::default_text();
+        for streaming in [true, false] {
+            config.provider = AiProvider::DeepSeek;
+            let request = build_provider_messages("", &messages, config.provider);
+            let followup = build_openai_compatible_body(&config, &request, &tools, streaming);
+            assert_eq!(followup["thinking"]["type"], "disabled");
+            assert_eq!(followup["messages"][1]["content"], "历史正文");
+            assert!(followup["messages"][1].get("reasoning_content").is_none());
+            assert!(followup["messages"][2].get("reasoning_content").is_none());
+            assert_eq!(followup["tools"], json!(tools));
+            assert_eq!(followup["messages"][2]["tool_calls"][0]["id"], "call-1");
+
+            let continuation = [request[0].clone(), request[2].clone()];
+            let same_turn = build_openai_compatible_body(&config, &continuation, &tools, streaming);
+            assert!(same_turn.get("thinking").is_none());
+            assert_eq!(same_turn["messages"][1]["reasoning_content"], "内部推理");
+
+            let no_tools = build_openai_compatible_body(&config, &request, &[], streaming);
+            assert!(no_tools.get("thinking").is_none());
+            assert!(no_tools["messages"][2].get("reasoning_content").is_none());
+
+            config.provider = AiProvider::OpenAI;
+            let request = build_provider_messages("", &messages, config.provider);
+            let other_provider = build_openai_compatible_body(&config, &request, &tools, streaming);
+            assert!(other_provider.get("thinking").is_none());
+            assert!(other_provider["messages"][2]
+                .get("reasoning_content")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn 兼容接口的工具推理应原样回传且仅正文可见() {
+        let think = json!({"type":"thinking", "thinking":[{"type":"text", "text":"内部推理"}]});
+        let text = json!({"type":"text", "text":"先查询"});
+        let details = json!([
+            {"type":"reasoning.summary", "index":0, "summary":"内部摘要"},
+            {"type":"reasoning.encrypted", "index":1, "data":"原始签名"}
+        ]);
+        let call = json!({"index":0, "id":"call-1", "function":{"name":"aggregate_stats", "arguments":"{}"}});
+        let reasoning_field_cases = [
+            AiProvider::Moonshot,
+            AiProvider::MiniMax,
+            AiProvider::Zhipu,
+            AiProvider::Qwen,
+            AiProvider::Doubao,
+        ]
+        .map(|provider| {
+            (
+                provider,
+                json!({"reasoning_content":"内部推理", "content":"先查询"}),
+                [
+                    json!({"reasoning_content":"内部"}),
+                    json!({"reasoning_content":"推理", "content":"先查询"}),
+                ],
+                "reasoning_content",
+                json!("内部推理"),
+            )
         });
-        assert_eq!(
-            assembler.ingest(&thinking_frame),
-            Some("先查数据库…".to_string())
-        );
+        for (provider, message, deltas, field, replay) in reasoning_field_cases.into_iter().chain([
+            (
+                AiProvider::Doubao,
+                json!({"encrypted_content":"加密原文", "reasoning_content":"内部摘要", "content":"先查询"}),
+                [
+                    json!({"reasoning_content":"内部摘要"}),
+                    json!({"encrypted_content":"加密原文", "content":"先查询"}),
+                ],
+                "encrypted_content",
+                json!("加密原文"),
+            ),
+            (
+                AiProvider::OpenRouter,
+                json!({"reasoning_details":details, "reasoning":"摘要", "content":"先查询"}),
+                [
+                    json!({"reasoning_details":[details[0]]}),
+                    json!({"reasoning_details":[details[1]], "content":"先查询"}),
+                ],
+                "reasoning_details",
+                details.clone(),
+            ),
+            (
+                AiProvider::Mistral,
+                json!({"content":[think, text]}),
+                [json!({"content":[think]}), json!({"content":[text]})],
+                "content",
+                json!([think, text]),
+            ),
+        ]) {
+            let mut message = message;
+            message["tool_calls"] = json!([call]);
+            let nonstreamed = parse_openai_response(
+                &json!({"choices":[{"message":message, "finish_reason":"tool_calls"}]}),
+                Some(provider),
+            )
+            .unwrap();
 
-        // 正文阶段：delta 有 content
-        let answer_frame = json!({
-            "choices": [{ "delta": { "content": "今日工作总结如下" }, "finish_reason": null }]
-        });
-        assert_eq!(
-            assembler.ingest(&answer_frame),
-            Some("今日工作总结如下".to_string())
-        );
+            let mut assembler = OpenAiStreamAssembler {
+                replay: OpenAiToolReplay::new(provider),
+                ..Default::default()
+            };
+            assert_eq!(
+                assembler.ingest(&json!({"choices":[{"delta":deltas[0]}]})),
+                None
+            );
+            let mut last_delta = deltas[1].clone();
+            last_delta["tool_calls"] = json!([call]);
+            assert_eq!(
+                assembler
+                    .ingest(
+                        &json!({"choices":[{"delta":last_delta, "finish_reason":"tool_calls"}]})
+                    )
+                    .as_deref(),
+                Some("先查询")
+            );
 
-        // 全程只有思维链（额度耗尽）时，finish 结果仍应包含思考文本
-        let finished = assembler.finish();
-        assert!(finished
-            .content
-            .as_deref()
-            .is_some_and(|s| s.contains("先查数据库…")));
+            for response in [nonstreamed, assembler.finish()] {
+                assert_eq!(response.content.as_deref(), Some("先查询"));
+                let assistant = Message::assistant_tool_response(&response);
+                assert_eq!(assistant.to_provider_value(provider)[field], replay);
+                let serialized = serde_json::to_value(&assistant).unwrap();
+                assert_eq!(serialized["content"], "先查询");
+                assert_eq!(assistant.to_provider_value(AiProvider::Custom), serialized);
+                assert!(!serialized.to_string().contains("内部"));
+            }
+        }
     }
 
     #[test]
@@ -2071,7 +2303,7 @@ mod tests {
             }]
         });
 
-        let parsed = parse_openai_response(&response).unwrap();
+        let parsed = parse_openai_response(&response, None).unwrap();
 
         assert_eq!(parsed.stop_reason, StopReason::ToolCall);
         assert!(parsed.content.is_none());
@@ -2094,7 +2326,7 @@ mod tests {
             }]
         });
 
-        let parsed = parse_openai_response(&response).unwrap();
+        let parsed = parse_openai_response(&response, None).unwrap();
         assert_eq!(parsed.stop_reason, StopReason::Stop);
         assert_eq!(parsed.content.as_deref(), Some("你好！我是你的工作助手。"));
         assert!(parsed.tool_calls.is_none());
@@ -2166,7 +2398,7 @@ mod tests {
             }]
         });
 
-        let parsed = parse_openai_response(&response).unwrap();
+        let parsed = parse_openai_response(&response, None).unwrap();
         let tc = &parsed.tool_calls.unwrap()[0];
         // arguments 应该被解析成 object，不是字符串
         assert!(tc.arguments.is_object());
@@ -2371,10 +2603,7 @@ mod tests {
         asm.ingest(&json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
         let response = asm.finish();
         assert_eq!(response.content.as_deref(), Some("先查记录再回答"));
-        assert_eq!(
-            response.claude_content_blocks.as_ref().unwrap(),
-            blocks.as_array().unwrap()
-        );
+        assert_eq!(response.tool_replay.as_ref().unwrap().value, blocks);
         assert_eq!(
             response.tool_calls.as_ref().unwrap()[0].arguments,
             blocks[2]["input"]
@@ -2396,14 +2625,14 @@ mod tests {
             "2026-09-01"
         );
         assert_eq!(
-            response.claude_content_blocks.unwrap()[0]["input"]["date_from"],
+            response.tool_replay.unwrap().value[0]["input"]["date_from"],
             "2026-09-01"
         );
     }
 
     #[test]
     fn gemini流式装配应收集文本与函数调用() {
-        let mut asm = GeminiStreamAssembler::default();
+        let mut asm = GeminiAssembler::default();
         let d = asm.ingest(&json!({"candidates":[{"content":{"parts":[{"text":"本周"}]}}]}));
         assert_eq!(d.as_deref(), Some("本周"));
         asm.ingest(&json!({"candidates":[{"content":{"parts":[
@@ -2417,18 +2646,91 @@ mod tests {
     }
 
     #[test]
+    fn gemini工具续轮应保留签名与并行调用顺序() {
+        let parts = json!([
+            {"thought":true, "text":"内部推理"},
+            {"text":"先查询"},
+            {"functionCall":{"id":"call-a", "name":"aggregate_stats", "args":{}}, "thoughtSignature":"原始签名"},
+            {"functionCall":{"id":"call-b", "name":"get_insights", "args":{}}}
+        ]);
+        let response = |parts: Value| json!({"candidates":[{"content":{"parts":parts}}]});
+        let nonstreamed = parse_gemini_response(&response(parts.clone())).unwrap();
+        let mut assembler = GeminiAssembler::default();
+        for (part, text) in parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([None, Some("先查询"), None, None])
+        {
+            assert_eq!(assembler.ingest(&response(json!([part]))).as_deref(), text);
+        }
+        for result in [nonstreamed, assembler.finish()] {
+            assert_eq!(result.content.as_deref(), Some("先查询"));
+            assert_eq!(result.stop_reason, StopReason::ToolCall);
+            let assistant = Message::assistant_tool_response(&result);
+            assert!(serde_json::to_value(&assistant)
+                .unwrap()
+                .get("gemini_parts")
+                .is_none());
+            assert!(assistant
+                .to_provider_value(AiProvider::Claude)
+                .get("gemini_parts")
+                .is_none());
+            let mut messages = vec![Message::user("查询工作记录"), assistant];
+            for call in result.tool_calls.unwrap() {
+                messages.push(Message::tool_result_named(
+                    &call.id,
+                    "结果",
+                    Some(&call.name),
+                ));
+            }
+            let request = build_gemini_request_body(
+                &build_provider_messages("说明", &messages, AiProvider::Gemini),
+                &[],
+            );
+            assert_eq!(request["contents"][1]["parts"], parts);
+            assert_eq!(request["contents"][2]["role"], "user");
+            assert_eq!(
+                request["contents"][2]["parts"][0]["functionResponse"]["id"],
+                "call-a"
+            );
+            assert_eq!(
+                request["contents"][2]["parts"][1]["functionResponse"]["id"],
+                "call-b"
+            );
+        }
+    }
+
+    #[test]
     fn ollama流式装配应处理对象参数与长度截断() {
         let mut asm = OllamaStreamAssembler::default();
-        let d = asm.ingest(&json!({"message":{"content":"分析"},"done":false}));
-        assert_eq!(d.as_deref(), Some("分析"));
-        asm.ingest(&json!({"message":{"content":"","tool_calls":[
+        assert!(asm
+            .ingest(&json!({"message":{"thinking":"内部"}}))
+            .is_none());
+        let d = asm.ingest(&json!({"message":{"thinking":"推理", "content":"先查询"}}));
+        assert_eq!(d.as_deref(), Some("先查询"));
+        asm.ingest(&json!({"message":{"tool_calls":[
             {"function":{"name":"category_search","arguments":{"category":"development"}}}
         ]},"done":false}));
         let resp = asm.finish();
         assert_eq!(resp.stop_reason, StopReason::ToolCall);
-        let calls = resp.tool_calls.expect("应拼出工具调用");
-        assert_eq!(calls[0].name, "category_search");
-        assert_eq!(calls[0].arguments["category"], "development");
+        let assistant = Message::assistant_tool_response(&resp);
+        let request = assistant.to_provider_value(AiProvider::Ollama);
+        assert_eq!(request["content"], "先查询");
+        assert_eq!(request["thinking"], "内部推理");
+        assert_eq!(
+            request["tool_calls"][0]["function"]["arguments"]["category"],
+            "development"
+        );
+        assert!(assistant
+            .to_provider_value(AiProvider::Custom)
+            .get("thinking")
+            .is_none());
+        let call = &resp.tool_calls.unwrap()[0];
+        let tool_result = Message::tool_result_named(&call.id, "结果", Some(&call.name))
+            .to_provider_value(AiProvider::Ollama);
+        assert_eq!(tool_result["tool_name"], "category_search");
+        assert!(tool_result.get("name").is_none());
 
         // 无工具 + done_reason=length → MaxTokens
         let mut asm2 = OllamaStreamAssembler::default();
@@ -2471,6 +2773,7 @@ mod tests {
             "message": {
                 "role": "assistant",
                 "content": "今日已完成 3 小时开发。",
+                "thinking": "只供续轮",
                 "tool_calls": [{
                     "function": {
                         "name": "aggregate_stats",
@@ -2484,6 +2787,7 @@ mod tests {
         .unwrap();
         assert_eq!(resp.content.as_deref(), Some("今日已完成 3 小时开发。"));
         assert_eq!(resp.stop_reason, StopReason::ToolCall);
+        let assistant_msg = Message::assistant_tool_response(&resp);
         let calls = resp.tool_calls.expect("应解析出 Ollama 工具调用");
         assert_eq!(calls[0].name, "aggregate_stats");
         assert_eq!(calls[0].arguments["date_from"], "2026-12-03");
@@ -2496,8 +2800,8 @@ mod tests {
         .unwrap();
         assert_eq!(max_tok.stop_reason, StopReason::MaxTokens);
 
-        let assistant_msg = Message::assistant_with_tool_calls(&calls);
         let ollama_val = assistant_msg.to_provider_value(AiProvider::Ollama);
+        assert_eq!(ollama_val["thinking"], "只供续轮");
         assert!(
             ollama_val["tool_calls"][0]["function"]["arguments"].is_object(),
             "Ollama 多轮历史消息的 arguments 必须为 JSON 对象而非字符串: {ollama_val}"
@@ -2550,9 +2854,9 @@ mod tests {
         assert_eq!(
             contents.len(),
             4,
-            "两个 tool 结果应合并为单条 function 消息: {contents:?}"
+            "两个 tool 结果应合并为单条 user 消息: {contents:?}"
         );
-        assert_eq!(contents[2]["role"], "function");
+        assert_eq!(contents[2]["role"], "user");
         assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 2);
         assert_eq!(contents[3]["role"], "user");
     }
@@ -2574,7 +2878,7 @@ mod tests {
         assert_eq!(resp.content.as_deref(), Some("正式结论正文"));
         assert_eq!(resp.stop_reason, StopReason::MaxTokens);
 
-        let mut asm = GeminiStreamAssembler::default();
+        let mut asm = GeminiAssembler::default();
         assert_eq!(
             asm.ingest(&json!({
                 "candidates": [{ "content": { "parts": [{ "thought": true, "text": "思考中" }] } }]

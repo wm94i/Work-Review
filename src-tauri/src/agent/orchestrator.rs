@@ -321,6 +321,12 @@ fn degrade_reason_summary(error: &str) -> &'static str {
         "请求频率受限"
     } else if lower.contains("connect") || lower.contains("dns") || lower.contains("network") {
         "网络连接失败"
+    } else if error.contains("达到输出上限") {
+        "达到模型输出上限，未生成回答正文"
+    } else if error.contains("未返回正文或可执行的工具调用") {
+        "模型未返回正文或可执行的工具调用"
+    } else if error.contains("未返回回答正文") {
+        "模型未返回回答正文"
     } else {
         "服务暂不可用"
     }
