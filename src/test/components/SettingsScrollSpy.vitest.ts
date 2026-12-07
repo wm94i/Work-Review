@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
-import { setLocale } from '$lib/i18n/index.ts';
+import { setLocale, t } from '$lib/i18n/index.ts';
+import { get } from 'svelte/store';
+import { cache } from '$lib/stores/cache.ts';
 import { resolveActiveSettingsSection } from '../../routes/settings/settingsScrollSpy.ts';
 
 let reducedMotionMatches = false;
@@ -466,4 +468,65 @@ describe('Settings continuous scroll-spy & click-to-scroll (behavioral tests)', 
       scrollHost.remove();
     }
   });
+
+  it.each(['unchanged', 'general', 'nested', 'failure'] as const)(
+    'preserves edits and caches only the submitted settings snapshot: %s',
+    async (scenario) => {
+      setLocale('zh-CN');
+      setupSettingsMocks();
+      type SavedConfig = { lightweight_mode: boolean; storage: { screenshots_enabled: boolean } };
+      const saves: Array<{ config: SavedConfig; resolve: () => void; reject: (error: Error) => void }> = [];
+      const internals = (window as unknown as {
+        __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
+      }).__TAURI_INTERNALS__;
+      const originalInvoke = internals.invoke;
+      internals.invoke = (cmd, args) => {
+        if (cmd !== 'save_config') return originalInvoke(cmd, args);
+        const snapshot = JSON.parse(JSON.stringify(args?.config)) as SavedConfig;
+        return new Promise<void>((resolve, reject) => {
+          saves.push({ config: snapshot, resolve, reject });
+        });
+      };
+
+      const { container } = render(Settings);
+      const lightweight = await screen.findByRole('switch', { name: t('settingsGeneral.lightweightMode') });
+      const save = container.querySelector<HTMLButtonElement>('.settings-save-dock button')!;
+      await fireEvent.click(lightweight);
+      await fireEvent.click(save);
+      await waitFor(() => expect(saves).toHaveLength(1));
+      expect(saves[0].config.lightweight_mode).toBe(true);
+
+      if (scenario === 'general' || scenario === 'failure') {
+        await fireEvent.click(lightweight);
+      } else if (scenario === 'nested') {
+        await fireEvent.click(screen.getByRole('switch', { name: t('settingsStorage.screenshotsEnabled') }));
+      }
+      await fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+      expect(saves).toHaveLength(1);
+
+      if (scenario === 'failure') saves[0].reject(new Error('test save failure'));
+      else saves[0].resolve();
+      await waitFor(() => expect(save.disabled).toBe(false));
+
+      if (scenario !== 'failure') {
+        expect(get(cache).config).toEqual(saves[0].config);
+      }
+      if (scenario === 'unchanged') {
+        expect(save.textContent).toContain(t('settings.saved'));
+        await fireEvent.click(lightweight);
+        expect((get(cache).config as unknown as SavedConfig).lightweight_mode).toBe(true);
+      } else {
+        expect(save.textContent).not.toContain(t('settings.saved'));
+        expect(save.querySelector('.bg-amber-300')).not.toBeNull();
+      }
+
+      await fireEvent.click(save);
+      await waitFor(() => expect(saves).toHaveLength(2));
+      expect(saves[1].config.lightweight_mode).toBe(scenario === 'nested');
+      expect(saves[1].config.storage.screenshots_enabled).toBe(scenario !== 'nested');
+      saves[1].resolve();
+      await waitFor(() => expect(save.textContent).toContain(t('settings.saved')));
+      expect(get(cache).config).toEqual(saves[1].config);
+    },
+  );
 });

@@ -3,7 +3,7 @@
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::State;
 use work_review_core::analysis::AppLocale;
 use work_review_core::config::{AiProvider, ModelConfig};
@@ -1940,6 +1940,28 @@ fn send_channel_event(
         .map_err(|error| agent_event_delivery_error(error.to_string()))
 }
 
+fn cancelled_assistant_answer(
+    channel: &tauri::ipc::Channel<crate::agent::StreamEvent>,
+) -> Result<AssistantAnswer, AppError> {
+    let answer = crate::agent::executor::CANCELLED_ANSWER.to_string();
+    send_channel_event(
+        channel,
+        crate::agent::StreamEvent::Done {
+            answer: answer.clone(),
+            references: vec![],
+            tool_labels: vec![],
+        },
+    )?;
+    Ok(AssistantAnswer {
+        answer,
+        references: Vec::new(),
+        used_ai: false,
+        model_name: None,
+        tool_labels: Vec::new(),
+        cards: Vec::new(),
+    })
+}
+
 /// 把 Agent 内部事件转发到实际输出通道，并向控制事件回传真实投递结果。
 async fn bridge_agent_events<F>(
     mut rx: tokio::sync::mpsc::Receiver<crate::agent::events::StreamEventEnvelope>,
@@ -1968,11 +1990,56 @@ where
 // 助手运行时桥接：停止 / 确认 / 行动 / 实时上下文
 // ══════════════════════════════════════════════════════════
 
-/// 在途请求的停止信号（request_id → watch sender）。前端"停止"按钮触发
-/// `cancel_assistant_request` 置位，executor 在安全点收束。
-static ASSISTANT_CANCEL_SENDERS: once_cell::sync::Lazy<
-    Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
-> = once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+const PENDING_CANCEL_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_PENDING_CANCELS: usize = 1024;
+
+#[derive(Default)]
+struct AssistantCancelRegistry {
+    active: std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
+    pending: std::collections::HashMap<String, Instant>,
+}
+
+impl AssistantCancelRegistry {
+    fn prune_pending(&mut self, now: Instant) {
+        self.pending
+            .retain(|_, created| now.saturating_duration_since(*created) < PENDING_CANCEL_TTL);
+    }
+
+    fn register(&mut self, request_id: String, now: Instant) -> tokio::sync::watch::Receiver<bool> {
+        self.prune_pending(now);
+        let cancelled = self.pending.remove(&request_id).is_some();
+        let (tx, rx) = tokio::sync::watch::channel(cancelled);
+        self.active.insert(request_id, tx);
+        rx
+    }
+
+    fn cancel(&mut self, request_id: String, now: Instant) {
+        self.prune_pending(now);
+        if let Some(tx) = self.active.get(&request_id) {
+            let _ = tx.send(true);
+            return;
+        }
+        // 重复取消不增加条目，也不延长尚未注册请求的保留期限。
+        if self.pending.contains_key(&request_id) {
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_CANCELS {
+            let oldest = self
+                .pending
+                .iter()
+                .min_by_key(|(_, created)| **created)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                self.pending.remove(&id);
+            }
+        }
+        self.pending.insert(request_id, now);
+    }
+}
+
+// 注册与取消共享同一把锁，避免 IPC 乱序丢失停止信号。
+static ASSISTANT_CANCEL_REGISTRY: once_cell::sync::Lazy<Mutex<AssistantCancelRegistry>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(AssistantCancelRegistry::default()));
 
 type PendingAssistantConfirmation = (std::time::Instant, tokio::sync::oneshot::Sender<bool>);
 type AssistantConfirmationMap = std::collections::HashMap<String, PendingAssistantConfirmation>;
@@ -1987,25 +2054,40 @@ struct CancelRegistrationGuard {
     request_id: Option<String>,
 }
 
+impl CancelRegistrationGuard {
+    fn register(
+        request_id: Option<String>,
+    ) -> Result<(Self, Option<tokio::sync::watch::Receiver<bool>>), AppError> {
+        let cancel_rx = match request_id.as_ref() {
+            Some(id) => Some(
+                ASSISTANT_CANCEL_REGISTRY
+                    .lock()
+                    .map_err(|error| AppError::Unknown(error.to_string()))?
+                    .register(id.clone(), Instant::now()),
+            ),
+            None => None,
+        };
+        Ok((Self { request_id }, cancel_rx))
+    }
+}
+
 impl Drop for CancelRegistrationGuard {
     fn drop(&mut self) {
         if let Some(id) = self.request_id.take() {
-            if let Ok(mut map) = ASSISTANT_CANCEL_SENDERS.lock() {
-                map.remove(&id);
+            if let Ok(mut registry) = ASSISTANT_CANCEL_REGISTRY.lock() {
+                registry.active.remove(&id);
             }
         }
     }
 }
 
-/// 前端"停止"按钮：置位在途请求的取消信号。
+/// 前端"停止"按钮：置位在途请求，或暂存尚未注册请求的取消信号。
 #[tauri::command]
 pub async fn cancel_assistant_request(request_id: String) -> Result<(), AppError> {
-    let map = ASSISTANT_CANCEL_SENDERS
+    let mut registry = ASSISTANT_CANCEL_REGISTRY
         .lock()
         .map_err(|e| AppError::Unknown(e.to_string()))?;
-    if let Some(tx) = map.get(&request_id) {
-        let _ = tx.send(true);
-    }
+    registry.cancel(request_id, Instant::now());
     Ok(())
 }
 
@@ -2459,6 +2541,12 @@ pub async fn chat_work_assistant(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<AssistantAnswer, AppError> {
+    // 入口即注册并消费提前到达的停止；guard 覆盖本地回答和所有错误/提前返回。
+    let (_cancel_guard, mut cancel_rx) = CancelRegistrationGuard::register(request_id.clone())?;
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return cancelled_assistant_answer(&on_event);
+    }
+
     let trimmed_question = question.trim().to_string();
     let assistant_locale = AppLocale::from_option(locale.as_deref());
 
@@ -2542,18 +2630,6 @@ pub async fn chat_work_assistant(
     if let Some(cfg) = model_config.as_ref() {
         super::ai::validate_model_endpoint(&cfg.endpoint)?;
     }
-
-    // 停止信号注册（request_id 由前端生成；guard 确保请求结束后清理）
-    let mut cancel_rx = request_id.as_ref().map(|id| {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        if let Ok(mut map) = ASSISTANT_CANCEL_SENDERS.lock() {
-            map.insert(id.clone(), tx);
-        }
-        rx
-    });
-    let _cancel_guard = CancelRegistrationGuard {
-        request_id: request_id.clone(),
-    };
 
     // 助手运行时能力：行动桥 + 确认桥 + 实时上下文提供者 + 语义检索桥
     let state_arc: Arc<Mutex<AppState>> = state.inner().clone();
@@ -2640,23 +2716,7 @@ pub async fn chat_work_assistant(
         tokio::select! {
             biased;
             _ = discovery_cancelled => {
-                let answer = crate::agent::executor::CANCELLED_ANSWER.to_string();
-                send_channel_event(
-                    &on_event,
-                    crate::agent::StreamEvent::Done {
-                        answer: answer.clone(),
-                        references: vec![],
-                        tool_labels: vec![],
-                    },
-                )?;
-                return Ok(AssistantAnswer {
-                    answer,
-                    references: Vec::new(),
-                    used_ai: false,
-                    model_name: None,
-                    tool_labels: Vec::new(),
-                    cards: Vec::new(),
-                });
+                return cancelled_assistant_answer(&on_event);
             }
             pair = async { tokio::join!(skills_fut, mcp_fut) } => pair,
         }
@@ -2805,6 +2865,207 @@ pub async fn generate_text_with_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn assistant_cancel_before_registration_starts_cancelled() {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        cancel_assistant_request(request_id.clone()).await.unwrap();
+
+        let (_guard, cancel_rx) = CancelRegistrationGuard::register(Some(request_id)).unwrap();
+        let cancel_rx = cancel_rx.unwrap();
+        assert!(
+            *cancel_rx.borrow(),
+            "a cancellation received before registration must initialize the watch to true"
+        );
+        assert!(
+            !cancel_rx.has_changed().unwrap(),
+            "true must be the initial value"
+        );
+    }
+
+    #[tokio::test]
+    async fn assistant_cancel_after_registration_updates_the_same_watch() {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (_guard, cancel_rx) =
+            CancelRegistrationGuard::register(Some(request_id.clone())).unwrap();
+        let mut cancel_rx = cancel_rx.unwrap();
+        assert!(!*cancel_rx.borrow());
+
+        for _ in 0..2 {
+            cancel_assistant_request(request_id.clone()).await.unwrap();
+            assert!(cancel_rx.has_changed().unwrap());
+            assert!(*cancel_rx.borrow_and_update());
+        }
+    }
+
+    #[test]
+    fn assistant_cancel_repeated_pending_keeps_original_timestamp() {
+        let mut registry = AssistantCancelRegistry::default();
+        let now = Instant::now();
+        registry.cancel("request".into(), now);
+        registry.cancel("request".into(), now + Duration::from_secs(1));
+        assert_eq!(registry.pending.len(), 1);
+        assert_eq!(registry.pending["request"], now);
+
+        let rx = registry.register("request".into(), now + Duration::from_secs(2));
+        assert!(*rx.borrow());
+        assert!(registry.pending.is_empty());
+    }
+
+    #[test]
+    fn assistant_cancel_ids_are_isolated_and_pending_is_consumed_once() {
+        let mut registry = AssistantCancelRegistry::default();
+        let now = Instant::now();
+        registry.cancel("cancelled".into(), now);
+        let other = registry.register("other".into(), now);
+        assert!(!*other.borrow());
+        assert!(registry.pending.contains_key("cancelled"));
+
+        let cancelled = registry.register("cancelled".into(), now);
+        assert!(*cancelled.borrow());
+        assert!(!registry.pending.contains_key("cancelled"));
+        registry.cancel("cancelled".into(), now);
+        assert!(!*other.borrow());
+
+        registry.active.remove("cancelled");
+        let next = registry.register("cancelled".into(), now);
+        assert!(
+            !*next.borrow(),
+            "consumed pending cancellation must not be reused"
+        );
+    }
+
+    #[test]
+    fn assistant_cancel_registration_prunes_expired_pending_but_not_active() {
+        let mut registry = AssistantCancelRegistry::default();
+        let now = Instant::now();
+        let active = registry.register("active".into(), now);
+        registry.cancel("before-expiry".into(), now);
+        registry.cancel("expired".into(), now);
+
+        let before_expiry = registry.register(
+            "before-expiry".into(),
+            now + PENDING_CANCEL_TTL - Duration::from_nanos(1),
+        );
+        assert!(*before_expiry.borrow());
+        let expired = registry.register("expired".into(), now + PENDING_CANCEL_TTL);
+        assert!(!*expired.borrow());
+        assert!(registry.pending.is_empty());
+        assert!(registry.active.contains_key("active"));
+        registry.cancel("active".into(), now + PENDING_CANCEL_TTL);
+        assert!(*active.borrow());
+        assert!(*before_expiry.borrow());
+    }
+
+    #[test]
+    fn assistant_cancel_unknown_request_also_prunes_expired_pending() {
+        let mut registry = AssistantCancelRegistry::default();
+        let now = Instant::now();
+        registry.cancel("expired".into(), now);
+        registry.cancel("fresh".into(), now + PENDING_CANCEL_TTL);
+        assert_eq!(registry.pending.len(), 1);
+        assert!(!registry.pending.contains_key("expired"));
+        assert!(registry.pending.contains_key("fresh"));
+    }
+
+    #[test]
+    fn assistant_cancel_pending_capacity_evicts_oldest_without_touching_active() {
+        let mut registry = AssistantCancelRegistry::default();
+        let now = Instant::now();
+        let active = registry.register("active".into(), now);
+        for index in 0..MAX_PENDING_CANCELS {
+            registry.cancel(
+                format!("pending-{index}"),
+                now + Duration::from_millis(index as u64),
+            );
+        }
+        let later = now + Duration::from_millis(MAX_PENDING_CANCELS as u64);
+        registry.cancel("pending-0".into(), later);
+        registry.cancel("active".into(), later);
+        assert_eq!(registry.pending.len(), MAX_PENDING_CANCELS);
+        assert_eq!(registry.pending["pending-0"], now);
+        assert!(*active.borrow());
+
+        registry.cancel("newest".into(), later);
+        assert_eq!(registry.pending.len(), MAX_PENDING_CANCELS);
+        assert!(!registry.pending.contains_key("pending-0"));
+        assert!(registry.pending.contains_key("pending-1"));
+        assert!(registry.pending.contains_key("newest"));
+        assert_eq!(registry.active.len(), 1);
+        assert!(*active.borrow());
+    }
+
+    #[test]
+    fn assistant_cancel_guard_cleans_up_on_success_and_early_error() {
+        let other_id = uuid::Uuid::new_v4().to_string();
+        let (_other_guard, other_rx) =
+            CancelRegistrationGuard::register(Some(other_id.clone())).unwrap();
+        for fail in [false, true] {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let result = (|| -> Result<(), ()> {
+                let (_guard, _rx) =
+                    CancelRegistrationGuard::register(Some(request_id.clone())).unwrap();
+                assert!(ASSISTANT_CANCEL_REGISTRY
+                    .lock()
+                    .unwrap()
+                    .active
+                    .contains_key(&request_id));
+                if fail {
+                    return Err(());
+                }
+                Ok(())
+            })();
+            assert_eq!(result.is_err(), fail);
+            let registry = ASSISTANT_CANCEL_REGISTRY.lock().unwrap();
+            assert!(!registry.active.contains_key(&request_id));
+            assert!(!registry.pending.contains_key(&request_id));
+            assert!(registry.active.contains_key(&other_id));
+        }
+        assert!(!*other_rx.unwrap().borrow());
+        let (_guard, rx) = CancelRegistrationGuard::register(None).unwrap();
+        assert!(rx.is_none());
+    }
+
+    #[tokio::test]
+    async fn assistant_cancel_after_guard_drop_uses_pending_not_active() {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (guard, rx) = CancelRegistrationGuard::register(Some(request_id.clone())).unwrap();
+        drop(guard);
+        assert!(rx.unwrap().has_changed().is_err());
+        cancel_assistant_request(request_id.clone()).await.unwrap();
+
+        let mut registry = ASSISTANT_CANCEL_REGISTRY.lock().unwrap();
+        assert!(!registry.active.contains_key(&request_id));
+        assert!(registry.pending.remove(&request_id).is_some());
+    }
+
+    #[test]
+    fn assistant_cancel_answer_emits_done_without_ai_or_tools() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = events.clone();
+        let channel = tauri::ipc::Channel::new(move |body| {
+            received
+                .lock()
+                .unwrap()
+                .push(body.deserialize::<crate::agent::StreamEvent>().unwrap());
+            Ok(())
+        });
+        let answer = cancelled_assistant_answer(&channel).unwrap();
+        assert_eq!(answer.answer, crate::agent::executor::CANCELLED_ANSWER);
+        assert!(!answer.used_ai);
+        assert!(answer.model_name.is_none());
+        assert!(answer.references.is_empty());
+        assert!(answer.tool_labels.is_empty());
+        assert!(answer.cards.is_empty());
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            crate::agent::StreamEvent::Done { answer, references, tool_labels }
+                if answer == crate::agent::executor::CANCELLED_ANSWER
+                    && references.is_empty() && tool_labels.is_empty()
+        ));
+    }
 
     #[test]
     fn 时间或人称限定的裸数据问法应进入工作复盘() {

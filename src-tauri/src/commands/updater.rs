@@ -303,27 +303,38 @@ async fn fetch_releases_for_discovery(
     }
 }
 
+fn updater_client_config(
+    no_proxy: bool,
+    read_timeout: Duration,
+) -> tauri_plugin_updater::OnBeforeRequest {
+    Arc::new(move |client| {
+        // 插件下载时会重建客户端，只保留此回调；限制无数据进展时间而非总下载时长。
+        let client = client
+            .connect_timeout(Duration::from_secs(UPDATE_CONNECT_TIMEOUT_SECS))
+            .read_timeout(read_timeout)
+            .user_agent("WorkReview-Updater");
+        if no_proxy {
+            client.no_proxy()
+        } else {
+            client
+        }
+    })
+}
+
 async fn run_updater_check_once(
     app: &AppHandle,
     endpoint_url: Url,
     no_proxy: bool,
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let configure_client =
+        updater_client_config(no_proxy, Duration::from_secs(UPDATE_REQUEST_TIMEOUT_SECS));
     let updater = app
         .updater_builder()
         .endpoints(vec![endpoint_url])
         .map(|builder| {
             builder
                 .timeout(Duration::from_secs(UPDATE_REQUEST_TIMEOUT_SECS))
-                .configure_client(move |client| {
-                    let client = client
-                        .connect_timeout(Duration::from_secs(UPDATE_CONNECT_TIMEOUT_SECS))
-                        .user_agent("WorkReview-Updater");
-                    if no_proxy {
-                        client.no_proxy()
-                    } else {
-                        client
-                    }
-                })
+                .configure_client(move |client| configure_client(client))
         })
         .and_then(|builder| builder.build())
         .map_err(|error| format!("构建更新器失败: {error}"))?;

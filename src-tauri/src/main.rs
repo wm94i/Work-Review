@@ -1026,6 +1026,8 @@ mod hourly_schedule_tests {
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
 
+    #[cfg(windows)]
+    use super::should_create_main_window_on_setup;
     use super::{
         advance_break_reminder, avatar_activity_decision, avatar_monitor_poll_interval_ms,
         avatar_monitor_poll_interval_ms_for_platform, avatar_proactive_ai_should_run,
@@ -1823,44 +1825,88 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn windows上应仅凭_launch_args_里显式的_hidden_决定是否隐藏() {
-        // 注册表参数由 silent 选择动态写入，显隐决策不再依赖 config，消除失同步翻车。
-        let mut silent_config = AppConfig::default();
-        silent_config.auto_start = true;
-        silent_config.auto_start_silent = true;
+    fn windows启动_静默自启缺少隐藏参数时应读取配置() {
+        for auto_start in [false, true] {
+            for lightweight_mode in [false, true] {
+                let config = AppConfig {
+                    auto_start,
+                    auto_start_silent: true,
+                    lightweight_mode,
+                    ..AppConfig::default()
+                };
+                let hidden = should_hide_main_window_on_setup(
+                    &config,
+                    &["work-review".to_string(), "--autostart".to_string()],
+                );
+                assert!(hidden);
+                assert!(!should_create_main_window_on_setup(hidden));
+            }
+        }
+    }
 
-        // silent 模式注册表 → --autostart --hidden → 隐藏
-        assert!(should_hide_main_window_on_setup(
-            &silent_config,
-            &[
-                "work-review".to_string(),
-                "--autostart".to_string(),
-                "--hidden".to_string(),
-            ]
-        ));
-        // show 模式注册表 → 只有 --autostart → 显示
-        assert!(!should_hide_main_window_on_setup(
-            &silent_config,
-            &["work-review".to_string(), "--autostart".to_string()]
-        ));
-        // 普通手动打开 → 显示
-        assert!(!should_hide_main_window_on_setup(
-            &silent_config,
-            &["work-review".to_string()]
-        ));
+    #[test]
+    #[cfg(windows)]
+    fn windows启动_非静默自启应显示主窗口() {
+        for lightweight_mode in [false, true] {
+            let config = AppConfig {
+                auto_start: true,
+                auto_start_silent: false,
+                lightweight_mode,
+                ..AppConfig::default()
+            };
+            let hidden = should_hide_main_window_on_setup(
+                &config,
+                &["work-review".to_string(), "--autostart".to_string()],
+            );
+            assert!(!hidden);
+            assert!(should_create_main_window_on_setup(hidden));
+        }
+    }
 
-        // 即使 config 还没保存用户选择（失同步），注册表里的 --hidden 依然能强制隐藏
-        let mut stale_config = AppConfig::default();
-        stale_config.auto_start = false;
-        stale_config.auto_start_silent = false;
-        assert!(should_hide_main_window_on_setup(
-            &stale_config,
-            &["work-review".to_string(), "--hidden".to_string()]
-        ));
-        assert!(should_hide_main_window_on_setup(
-            &stale_config,
-            &["work-review".to_string(), "--minimized".to_string()]
-        ));
+    #[test]
+    #[cfg(windows)]
+    fn windows启动_显式隐藏参数应优先于配置() {
+        for auto_start_silent in [false, true] {
+            let config = AppConfig {
+                auto_start: false,
+                auto_start_silent,
+                ..AppConfig::default()
+            };
+            for flag in ["--hidden", "--minimized"] {
+                for autostart_launch in [false, true] {
+                    let mut args = vec!["work-review".to_string(), flag.to_string()];
+                    if autostart_launch {
+                        args.push("--autostart".to_string());
+                    }
+                    assert!(should_hide_main_window_on_setup(&config, &args));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows启动_手动打开不应受静默或轻量模式影响() {
+        for auto_start_silent in [false, true] {
+            for lightweight_mode in [false, true] {
+                let config = AppConfig {
+                    auto_start: true,
+                    auto_start_silent,
+                    lightweight_mode,
+                    ..AppConfig::default()
+                };
+                for flags in [
+                    vec![],
+                    vec!["--autostarted"],
+                    vec!["--hidden-extra"],
+                    vec!["--minimized-extra"],
+                ] {
+                    let mut args = vec!["work-review".to_string()];
+                    args.extend(flags.into_iter().map(String::from));
+                    assert!(!should_hide_main_window_on_setup(&config, &args));
+                }
+            }
+        }
     }
 
     #[test]

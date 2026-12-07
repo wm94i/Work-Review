@@ -24,16 +24,12 @@ pub(crate) fn duplicate_instance_should_stay_silent(args: &[String]) -> bool {
     launch_args_contain_autostart(args) || args_include_explicit_hidden_flag(args)
 }
 
-pub(crate) fn should_hide_main_window_on_setup(
-    _config: &AppConfig,
-    launch_args: &[String],
-) -> bool {
+pub(crate) fn should_hide_main_window_on_setup(config: &AppConfig, launch_args: &[String]) -> bool {
     #[cfg(windows)]
     {
-        // Windows 下注册表参数由 silent 选择动态写入：silent 模式带 `--hidden`，
-        // show 模式只写 `--autostart`。显隐决策直接看 launch args，
-        // 不再依赖 config.json，彻底消除前端忘保存带来的失同步。
+        // 自启注册项可能缺失 --hidden，按已保存的静默设置兜底。
         args_include_explicit_hidden_flag(launch_args)
+            || (launch_args_contain_autostart(launch_args) && config.auto_start_silent)
     }
 
     #[cfg(not(windows))]
@@ -41,7 +37,7 @@ pub(crate) fn should_hide_main_window_on_setup(
         // Non-Windows autostart state can be stale during early setup. Once
         // launch args prove this came from autostart/hidden launch, use the
         // user's silent-mode preference as the visibility source of truth.
-        _config.auto_start_silent && launch_args_request_hidden_window(launch_args)
+        config.auto_start_silent && launch_args_request_hidden_window(launch_args)
     }
 }
 

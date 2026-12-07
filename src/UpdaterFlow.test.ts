@@ -19,6 +19,28 @@ test('后端检查更新应优先验证当前平台存在可安装更新包', as
   assert.match(source, /auto_update_ready: true/);
 });
 
+test('插件检查与下载必须共用连接及读超时配置而不限制总下载时长', async () => {
+  const source = await readFile(new URL('../src-tauri/src/commands/updater.rs', import.meta.url), 'utf8');
+  const configStart = source.indexOf('fn updater_client_config(');
+  const checkStart = source.indexOf('async fn run_updater_check_once(');
+  const fallbackStart = source.indexOf('async fn check_updater_endpoint_with_direct_fallback(');
+  assert.ok(configStart >= 0 && checkStart > configStart && fallbackStart > checkStart);
+  const config = source.slice(configStart, checkStart);
+  const check = source.slice(checkStart, fallbackStart);
+
+  assert.match(source, /const UPDATE_REQUEST_TIMEOUT_SECS: u64 = 35;/);
+  assert.match(source, /const UPDATE_CONNECT_TIMEOUT_SECS: u64 = 12;/);
+  assert.match(config, /-> tauri_plugin_updater::OnBeforeRequest/);
+  assert.match(config, /\.connect_timeout\(Duration::from_secs\(UPDATE_CONNECT_TIMEOUT_SECS\)\)/);
+  assert.match(config, /\.read_timeout\(read_timeout\)/);
+  assert.match(config, /\.user_agent\("WorkReview-Updater"\)/);
+  assert.match(config, /if no_proxy\s*\{\s*client\.no_proxy\(\)\s*\}\s*else\s*\{\s*client\s*\}/);
+  assert.doesNotMatch(config, /\.timeout\(/);
+  assert.match(check, /let configure_client\s*=\s*updater_client_config\(\s*no_proxy,\s*Duration::from_secs\(UPDATE_REQUEST_TIMEOUT_SECS\),?\s*\);/);
+  assert.match(check, /\.configure_client\(move \|client\| configure_client\(client\)\)/);
+  assert.match(check, /\.timeout\(Duration::from_secs\(UPDATE_REQUEST_TIMEOUT_SECS\)\)/);
+});
+
 test('安装前必须先验证更新签名及独立的官方资产摘要，不能直接下载安装', async () => {
   const source = await readFile(new URL('../src-tauri/src/commands/updater.rs', import.meta.url), 'utf8');
   const install = source.slice(source.indexOf('pub async fn download_and_install_github_update('), source.indexOf('#[cfg(test)]'));

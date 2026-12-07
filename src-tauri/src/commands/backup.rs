@@ -26,8 +26,10 @@ use super::shared::{collect_privacy_filters, filter_activities_by_privacy, is_is
 const BACKUP_FORMAT_VERSION: u32 = 1;
 const MAX_EXPORT_RANGE_DAYS: i64 = 3650;
 const EXPORT_ACTIVITY_PAGE_SIZE: usize = 5_000;
-// 恢复只替换备份支持的数据，本机技能、任务和凭证在切换及回滚时都留在原位。
+// 恢复只替换备份支持的数据，本机背景、OCR 日志、技能、任务和凭证在切换及回滚时都留在原位。
 const RESTORE_PRESERVED_ENTRIES: &[&str] = &[
+    "background.jpg",
+    "ocr_logs",
     "localhost_api_token.txt",
     "update_settings.json",
     "skills",
@@ -1568,34 +1570,104 @@ mod tests {
     }
 
     #[test]
-    fn 恢复与回滚应原位保留个人技能自主任务及mcp凭证() {
-        let root = temp_test_dir("preserve-harness");
+    fn 恢复与回滚应原位保留本机数据_含截图备份() {
+        assert_restore_preserves_local_entries(true);
+    }
+
+    #[test]
+    fn 恢复与回滚应原位保留本机数据_不含截图备份() {
+        assert_restore_preserves_local_entries(false);
+    }
+
+    fn assert_restore_preserves_local_entries(include_screenshots: bool) {
+        let root = temp_test_dir("preserve-local");
         let live = root.join("live");
         let source = root.join("source");
         let backups = root.join("backups");
-        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(source.join("screenshots")).unwrap();
         std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(live.join("screenshots")).unwrap();
         std::fs::create_dir_all(live.join("skills/weekly/assets/empty")).unwrap();
-        let files = [
-            ("skills/weekly/SKILL.md", "# 私人技能"),
-            ("skills/weekly/assets/.private", "hidden skill asset"),
-            ("agent_routines.json", r#"[{"id":"local-routine"}]"#),
-            ("mcp_clients.json", r#"[{"authToken":"local-only-token"}]"#),
-            ("localhost_api_token.txt", "local-api-token"),
-            ("update_settings.json", r#"{"channel":"rc"}"#),
+        std::fs::create_dir_all(live.join("ocr_logs/2026-11-20/empty")).unwrap();
+        std::fs::write(source.join("screenshots/backup.jpg"), b"backup-shot").unwrap();
+        std::fs::write(live.join("screenshots/current.jpg"), b"current-shot").unwrap();
+        let files: &[(&str, &[u8])] = &[
+            ("skills/weekly/SKILL.md", "# 私人技能".as_bytes()),
+            ("skills/weekly/assets/.private", b"hidden skill asset"),
+            ("agent_routines.json", br#"[{"id":"local-routine"}]"#),
+            ("mcp_clients.json", br#"[{"authToken":"local-only-token"}]"#),
+            ("localhost_api_token.txt", b"local-api-token"),
+            ("update_settings.json", br#"{"channel":"rc"}"#),
+            (
+                "background.jpg",
+                b"\xff\xd8\xff\x00local-background\xff\xd9",
+            ),
+            ("ocr_logs/current.log", b"current OCR log\n"),
+            ("ocr_logs/2026-11-20/history.log", b"historical OCR log\n"),
+            ("ocr_logs/.private", b"hidden OCR log"),
         ];
-        for (name, content) in files {
+        for &(name, content) in files {
             std::fs::write(live.join(name), content).unwrap();
         }
+        let assert_local_files_preserved = || {
+            let changed_files: Vec<_> = files
+                .iter()
+                .filter(|(name, content)| {
+                    std::fs::read(live.join(name)).ok().as_deref() != Some(*content)
+                })
+                .map(|(name, _)| *name)
+                .collect();
+            assert!(
+                changed_files.is_empty(),
+                "本机文件丢失或字节被改写: {changed_files:?}"
+            );
+            assert!(live.join("skills/weekly/assets/empty").is_dir());
+            assert!(live.join("ocr_logs/2026-11-20/empty").is_dir());
+        };
+        let make_activity = |title: &str| Activity {
+            id: None,
+            timestamp: 1_760_000_000,
+            app_name: "VS Code".into(),
+            window_title: title.into(),
+            screenshot_path: String::new(),
+            ocr_text: None,
+            category: "development".into(),
+            duration: 60,
+            browser_url: None,
+            executable_path: None,
+            semantic_category: None,
+            semantic_confidence: None,
+            screenshot_url: None,
+        };
+        let assert_database_title = |expected: &str| {
+            let reopened = Database::new(&live.join("workreview.db")).unwrap();
+            let activities = reopened.get_activities_in_range(None, None, 10).unwrap();
+            assert_eq!(activities.len(), 1);
+            assert_eq!(activities[0].window_title, expected);
+        };
         let source_db = Database::new(&source.join("workreview.db")).unwrap();
+        source_db
+            .insert_activity(&make_activity("backup-activity"))
+            .unwrap();
         let source_cfg = AppConfig {
             theme: "dark".into(),
             ..Default::default()
         };
-        let backup =
-            create_backup_from_parts(&source_db, &source_cfg, &source, &backups, false, true)
-                .unwrap();
+        let backup = create_backup_from_parts(
+            &source_db,
+            &source_cfg,
+            &source,
+            &backups,
+            include_screenshots,
+            true,
+        )
+        .unwrap();
+        let (_, manifest) = verify_backup_dir(Path::new(&backup.backup_dir)).unwrap();
+        assert_eq!(manifest.includes_screenshots, include_screenshots);
         let live_db = Database::new(&live.join("workreview.db")).unwrap();
+        live_db
+            .insert_activity(&make_activity("live-activity"))
+            .unwrap();
         let live_cfg = AppConfig {
             theme: "light".into(),
             ..Default::default()
@@ -1605,20 +1677,40 @@ mod tests {
             restore_backup_into_data_dir(Path::new(&backup.backup_dir), &live, &live_db, &live_cfg)
                 .unwrap();
         assert_eq!(cfg.theme, "dark");
-        for (name, content) in files {
-            assert_eq!(std::fs::read_to_string(live.join(name)).unwrap(), content);
+        let restored_config: AppConfig =
+            serde_json::from_slice(&std::fs::read(live.join("config.json")).unwrap()).unwrap();
+        assert_eq!(restored_config.theme, "dark");
+        assert_database_title("backup-activity");
+        assert_local_files_preserved();
+        for &(name, _) in files {
             assert!(!Path::new(&backup.backup_dir).join(name).exists());
+            assert!(!Path::new(&restored.safety_backup_dir).join(name).exists());
         }
-        assert!(live.join("skills/weekly/assets/empty").is_dir());
+        if include_screenshots {
+            assert_eq!(
+                std::fs::read(live.join("screenshots/backup.jpg")).unwrap(),
+                b"backup-shot"
+            );
+            assert!(!live.join("screenshots/current.jpg").exists());
+        } else {
+            assert_eq!(
+                std::fs::read(live.join("screenshots/current.jpg")).unwrap(),
+                b"current-shot"
+            );
+            assert!(!live.join("screenshots/backup.jpg").exists());
+        }
 
         rollback_live_data_dir_from_safety(Path::new(&restored.safety_backup_dir), &live).unwrap();
         let rolled_back: AppConfig =
             serde_json::from_slice(&std::fs::read(live.join("config.json")).unwrap()).unwrap();
         assert_eq!(rolled_back.theme, "light");
-        for (name, content) in files {
-            assert_eq!(std::fs::read_to_string(live.join(name)).unwrap(), content);
-        }
-        assert!(live.join("skills/weekly/assets/empty").is_dir());
+        assert_database_title("live-activity");
+        assert_local_files_preserved();
+        assert_eq!(
+            std::fs::read(live.join("screenshots/current.jpg")).unwrap(),
+            b"current-shot"
+        );
+        assert!(!live.join("screenshots/backup.jpg").exists());
         drop(source_db);
         drop(live_db);
         std::fs::remove_dir_all(root).unwrap();

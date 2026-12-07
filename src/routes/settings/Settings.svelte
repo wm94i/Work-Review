@@ -714,17 +714,22 @@
           ? Math.max(5, Math.min(600, Math.round(rawInterval)))
           : 30;
         delete currentConfig.privacy?.sensitive_keywords;
-        await invoke<void>('save_config', { config: currentConfig });
-        success = true;
-        dirty = false;
-        cache.setConfig(currentConfig);
-        showToast(t('settings.saveSuccessToast'), 'success');
+        const savedConfigJson = JSON.stringify(currentConfig);
+        const savedConfig: SettingsConfig = JSON.parse(savedConfigJson);
+        await invoke<void>('save_config', { config: savedConfig });
+        dirty = JSON.stringify(config) !== savedConfigJson;
+        success = !dirty;
+        cache.setConfig(savedConfig);
 
         if (successTimer !== null) clearTimeout(successTimer);
-        successTimer = setTimeout(() => {
-          success = false;
-          successTimer = null;
-        }, 3000);
+        successTimer = null;
+        if (success) {
+          showToast(t('settings.saveSuccessToast'), 'success');
+          successTimer = setTimeout(() => {
+            success = false;
+            successTimer = null;
+          }, 3000);
+        }
       } catch (e) {
         saveError = formatUserError(e, t('common.saveFailedRetry'));
         showToast(saveError, 'error');
