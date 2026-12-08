@@ -583,6 +583,28 @@
   @apply flex flex-wrap items-start justify-between gap-4 mb-5;
 }
 
+.timeline-page-shell {
+  --timeline-header-top: 1.25rem;
+  --timeline-header-inline: 1.25rem;
+  --timeline-header-gap: 1.25rem;
+}
+
+.timeline-page-header {
+  position: sticky;
+  top: var(--timeline-header-top);
+  z-index: 20;
+}
+
+.timeline-page-header::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: calc(-1 * var(--timeline-header-top)) calc(-1 * var(--timeline-header-inline)) calc(-1 * var(--timeline-header-gap));
+  /* 覆盖页壳留白；底层壳背景补足 B 风格表面变量的透明度。 */
+  background: linear-gradient(var(--editorial-surface-subtle), var(--editorial-surface-subtle)), var(--editorial-shell-bg);
+  box-shadow: 0 1px 0 var(--surface-border-subtle);
+}
+
 .report-hero {
   @apply mb-5;
 }
@@ -5344,6 +5366,11 @@
   padding: 1.5rem 1.65rem 1.65rem;
 }
 
+.app-shell.ui-style-b .timeline-page-shell {
+  --timeline-header-top: 1.5rem;
+  --timeline-header-inline: 1.65rem;
+}
+
 .app-shell.ui-style-b .page-card,
 .app-shell.ui-style-b .page-card-soft,
 .app-shell.ui-style-b .settings-card {
@@ -5681,6 +5708,12 @@
 
 .app-shell.ui-style-c .page-shell {
   padding: 0.7rem 0.85rem 0.85rem;
+}
+
+.app-shell.ui-style-c .timeline-page-shell {
+  --timeline-header-top: 0.7rem;
+  --timeline-header-inline: 0.85rem;
+  --timeline-header-gap: 0.65rem;
 }
 
 .app-shell.ui-style-c .page-header {

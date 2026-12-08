@@ -19,7 +19,7 @@ test('生成的 MCP 数据库路径与桌面端及 MCP 默认库名一致', asyn
     assert.equal(runInNewContext(expression, { dataDir }), `${dataDir}/${desktopFilename}`);
   }
   assert.equal(runInNewContext(expression, { dataDir: '' }), '');
-  for (const filename of ['README.md', 'README.zh.md', 'README.tw.md']) {
+  for (const filename of ['README.md', 'README.en.md', 'README.tw.md']) {
     const readme = await readFile(new URL(`../../../${filename}`, import.meta.url), 'utf8');
     assert.match(readme, /"WORK_REVIEW_DB_PATH": "\/path\/to\/workreview\.db"/);
   }

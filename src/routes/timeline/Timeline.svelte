@@ -1678,9 +1678,9 @@
 
 <svelte:window on:keydown={handleTimelineWindowKeydown} />
 
-<div class="page-shell" data-locale={currentLocale}>
+<div class="page-shell timeline-page-shell" data-locale={currentLocale}>
   <!-- 页面标题 -->
-  <div class="page-header">
+  <div class="page-header timeline-page-header">
     <div class="page-title-group">
       <div class="page-title-badge">
         <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">

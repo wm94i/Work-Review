@@ -82,42 +82,47 @@ function getGifMetadata(buffer: Buffer) {
   };
 }
 
-test('README 语言切换应突出当前语言且只链接其他语言', async () => {
-  const [enSource, zhSource, twSource] = await Promise.all([
+test('README 应默认简体中文，语言切换按简体、英文、繁体排序且只链接其他语言', async () => {
+  const [zhSource, enSource, twSource] = await Promise.all([
     readFile(new URL('./README.md', import.meta.url), 'utf8'),
-    readFile(new URL('./README.zh.md', import.meta.url), 'utf8'),
+    readFile(new URL('./README.en.md', import.meta.url), 'utf8'),
     readFile(new URL('./README.tw.md', import.meta.url), 'utf8'),
   ]);
 
-  assert.match(
-    enSource,
-    /<strong>English<\/strong> · <a href="\.\/*README\.zh\.md">简体中文<\/a> · <a href="\.\/*README\.tw\.md">繁體中文<\/a>/,
-    '英文 README 应高亮 English，并只链接简体/繁体 README'
-  );
-  assert.doesNotMatch(enSource, /href="\.\/*README\.md"[^>]*>English<\/a>/);
+  assert.match(zhSource, /<strong>本地优先的个人工作回顾工具：/);
+  assert.match(enSource, /<strong>A local-first personal work review tool/);
 
   assert.match(
     zhSource,
-    /<a href="\.\/*README\.md">English<\/a> · <strong>简体中文<\/strong> · <a href="\.\/*README\.tw\.md">繁體中文<\/a>/,
-    '简体 README 应高亮简体中文，并只链接英文/繁体 README'
+    /<strong>简体中文<\/strong> · <a href="\.\/*README\.en\.md">English<\/a> · <a href="\.\/*README\.tw\.md">繁體中文<\/a>/,
+    '默认 README 应高亮简体中文，并按顺序链接英文/繁体 README'
   );
-  assert.doesNotMatch(zhSource, /href="\.\/*README\.zh\.md"[^>]*>简体中文<\/a>/);
+  assert.doesNotMatch(zhSource, /href="\.\/*README\.md"[^>]*>简体中文<\/a>/);
+
+  assert.match(
+    enSource,
+    /<a href="\.\/*README\.md">简体中文<\/a> · <strong>English<\/strong> · <a href="\.\/*README\.tw\.md">繁體中文<\/a>/,
+    '英文 README 应高亮 English，并按顺序链接简体/繁体 README'
+  );
+  assert.doesNotMatch(enSource, /href="\.\/*README\.en\.md"[^>]*>English<\/a>/);
 
   assert.match(
     twSource,
-    /<a href="\.\/*README\.md">English<\/a> · <a href="\.\/*README\.zh\.md">简体中文<\/a> · <strong>繁體中文<\/strong>/,
-    '繁体 README 应高亮繁體中文，并只链接英文/简体 README'
+    /<a href="\.\/*README\.md">简体中文<\/a> · <a href="\.\/*README\.en\.md">English<\/a> · <strong>繁體中文<\/strong>/,
+    '繁体 README 应高亮繁體中文，并按顺序链接简体/英文 README'
   );
   assert.doesNotMatch(twSource, /href="\.\/*README\.tw\.md"[^>]*>繁體中文<\/a>/);
 
-  await access(new URL('./README.zh.md', import.meta.url));
+  await access(new URL('./README.md', import.meta.url));
+  await access(new URL('./README.en.md', import.meta.url));
   await access(new URL('./README.tw.md', import.meta.url));
+  await assert.rejects(access(new URL('./README.zh.md', import.meta.url)), { code: 'ENOENT' });
 });
 
 test('多语言 README 底部都应展示 Star History，并在 License 后加入分隔线', async () => {
   const [zhSource, enSource, twSource] = await Promise.all([
-    readFile(new URL('./README.zh.md', import.meta.url), 'utf8'),
     readFile(new URL('./README.md', import.meta.url), 'utf8'),
+    readFile(new URL('./README.en.md', import.meta.url), 'utf8'),
     readFile(new URL('./README.tw.md', import.meta.url), 'utf8'),
   ]);
 
@@ -143,8 +148,8 @@ test('多语言 README 底部都应展示 Star History，并在 License 后加�
 
 test('README 不应把默认关闭的 Localhost API 描述为启动后自动开放', async () => {
   const sources = await Promise.all([
+    readFile(new URL('./README.en.md', import.meta.url), 'utf8'),
     readFile(new URL('./README.md', import.meta.url), 'utf8'),
-    readFile(new URL('./README.zh.md', import.meta.url), 'utf8'),
     readFile(new URL('./README.tw.md', import.meta.url), 'utf8'),
   ]);
 
@@ -158,7 +163,7 @@ test('README 不应把默认关闭的 Localhost API 描述为启动后自动开�
 test('多语言 README 应覆盖当前版本关键能力和安装资产', async () => {
   const readmes = [
     {
-      file: './README.md',
+      file: './README.en.md',
       patterns: [
         /Windows \| `\.exe` \/ portable `\.zip` \|/,
         /hourly activity across Today, Week, Date, and Range views/,
@@ -167,7 +172,7 @@ test('多语言 README 应覆盖当前版本关键能力和安装资产', async 
       ],
     },
     {
-      file: './README.zh.md',
+      file: './README.md',
       patterns: [
         /Windows \| `\.exe` \/ 便携版 `\.zip` \|/,
         /按今日、本周、指定日期、日期范围查看小时活跃度/,
@@ -195,7 +200,7 @@ test('多语言 README 应覆盖当前版本关键能力和安装资产', async 
 });
 
 test('英文 README 应说明 Linux 安装包与 GLIBC 兼容性边界', async () => {
-  const source = await readFile(new URL('./README.md', import.meta.url), 'utf8');
+  const source = await readFile(new URL('./README.en.md', import.meta.url), 'utf8');
 
   assert.match(
     source,
@@ -221,7 +226,7 @@ test('英文 README 应说明 Linux 安装包与 GLIBC 兼容性边界', async (
 });
 
 test('简体中文 README 应说明 Linux 安装包与 GLIBC 兼容性边界', async () => {
-  const source = await readFile(new URL('./README.zh.md', import.meta.url), 'utf8');
+  const source = await readFile(new URL('./README.md', import.meta.url), 'utf8');
 
   assert.match(
     source,
@@ -263,11 +268,11 @@ test('繁体中文 README 应说明 Linux 安装包与 GLIBC 兼容性边界', a
 test('多语言 README 应展示完整界面预览截图且图片文件存在', async () => {
   const readmes = [
     {
-      file: './README.md',
+      file: './README.en.md',
       dir: 'Introduction_en',
     },
     {
-      file: './README.zh.md',
+      file: './README.md',
       dir: 'Introduction_zh',
     },
     {
@@ -329,8 +334,8 @@ test('开发文档与自动化流程应统一要求 Node.js 22+', async () => {
   const [packageSource, englishReadme, simplifiedReadme, traditionalReadme, ci, release] =
     await Promise.all([
       readFile(new URL('./package.json', import.meta.url), 'utf8'),
+      readFile(new URL('./README.en.md', import.meta.url), 'utf8'),
       readFile(new URL('./README.md', import.meta.url), 'utf8'),
-      readFile(new URL('./README.zh.md', import.meta.url), 'utf8'),
       readFile(new URL('./README.tw.md', import.meta.url), 'utf8'),
       readFile(new URL('./.github/workflows/ci.yml', import.meta.url), 'utf8'),
       readFile(new URL('./.github/workflows/release.yml', import.meta.url), 'utf8'),
@@ -350,8 +355,8 @@ test('开发文档与自动化流程应统一要求 Node.js 22+', async () => {
 
 test('多语言 README 的社区图片应使用统一规格展示资产', async () => {
   const sources = await Promise.all([
+    readFile(new URL('./README.en.md', import.meta.url), 'utf8'),
     readFile(new URL('./README.md', import.meta.url), 'utf8'),
-    readFile(new URL('./README.zh.md', import.meta.url), 'utf8'),
     readFile(new URL('./README.tw.md', import.meta.url), 'utf8'),
   ]);
   const imagePaths = [

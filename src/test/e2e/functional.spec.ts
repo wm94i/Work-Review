@@ -430,9 +430,135 @@ test('网站分类的二次确认可点击，取消保留编辑，确认只保�
   await expect(trigger).toBeFocused();
 });
 
+for (const [styleIndex, style] of ['a', 'b', 'c'].entries()) {
+  test(`时间线 ${style.toUpperCase()} 风格页头在正常与窄窗口滚动后保持可操作`, async ({ page }, info) => {
+    await page.evaluate(() => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+        if (command === 'get_timeline') {
+          const activities = await invoke(command, args) as Record<string, unknown>[];
+          return Array.from({ length: 4 }, (_, batch) => activities.map(activity => ({
+            ...activity, id: Number(activity.id) + batch * 1000,
+          }))).flat();
+        }
+        if (['plugin:dialog|save', 'plugin:dialog|message', 'export_timeline_json'].includes(command)) {
+          window.__UI_NATIVE_CALLS__.push({ command, args });
+          if (command === 'plugin:dialog|save') return '/synthetic/timeline-2026-07-28.json';
+          if (command === 'plugin:dialog|message') return 'No';
+          return args.targetPath;
+        }
+        return invoke(command, args);
+      };
+    });
+    await page.getByRole('link', { name: '设置', exact: true }).click();
+    await page.locator('.settings-style-option').nth(styleIndex).click();
+    await expect(page.locator(`.app-shell.ui-style-${style}`)).toBeVisible();
+    await page.getByRole('link', { name: '时间线', exact: true }).click();
+    await expect(page.locator('.timeline-entry')).toHaveCount(24);
+
+    const scroll = page.locator('.app-shell-main-scroll');
+    const header = page.locator('.timeline-page-header');
+    const date = header.locator('.localized-date-picker > button');
+    const refresh = header.getByRole('button', { name: '刷新', exact: true });
+    const exportButton = header.getByRole('button', { name: '导出时间线 JSON', exact: true });
+    const scrollTo = async (top: number) => {
+      await scroll.evaluate((element, top) => element.scrollTo({ top, behavior: 'instant' }), top);
+      await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBe(top);
+    };
+
+    let wideHeaderHeight = 0;
+    for (const viewport of [{ width: 1280, height: 900 }, { width: 480, height: 700 }]) {
+      await page.setViewportSize(viewport);
+      await scrollTo(0);
+      const initialHeader = (await header.boundingBox())!;
+      if (viewport.width === 1280) wideHeaderHeight = initialHeader.height;
+      else expect(initialHeader.height).toBeGreaterThan(wideHeaderHeight);
+      const initialEntry = (await page.locator('.timeline-entry').first().boundingBox())!;
+      let headerImage: Buffer | undefined;
+      for (const top of [240, 640]) {
+        await scrollTo(top);
+        await expect(header).toBeInViewport({ ratio: 1 });
+        const bounds = (await header.boundingBox())!;
+        expect(Math.abs(bounds.y - initialHeader.y)).toBeLessThan(1);
+        expect(Math.abs(bounds.height - initialHeader.height)).toBeLessThan(1);
+        const entry = (await page.locator('.timeline-entry').first().boundingBox())!;
+        expect(Math.abs(initialEntry.y - entry.y - top)).toBeLessThan(1);
+        expect(await header.evaluate(element => {
+          const bounds = element.getBoundingClientRect();
+          const scrollBounds = element.closest('.app-shell-main-scroll')!.getBoundingClientRect();
+          const board = document.querySelector('.timeline-editorial-board')!.getBoundingClientRect();
+          const windowbarBottom = document.querySelector('.app-shell-windowbar')!.getBoundingClientRect().bottom;
+          const points = [
+            [bounds.left + bounds.width / 2, Math.max(scrollBounds.top, windowbarBottom) + 1],
+            [board.left, bounds.top + bounds.height / 2],
+            [board.right - 1, bounds.top + bounds.height / 2],
+          ];
+          return points.every(([x, y]) => element.contains(document.elementFromPoint(x, y)))
+            && Array.from(element.querySelectorAll('button')).every(button => {
+              const rect = button.getBoundingClientRect();
+              return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+            });
+        })).toBe(true);
+        const scrollBounds = (await scroll.boundingBox())!;
+        const image = await page.screenshot({
+          animations: 'disabled',
+          clip: { x: bounds.x, y: scrollBounds.y, width: bounds.width, height: bounds.y + bounds.height - scrollBounds.y },
+        });
+        if (headerImage) expect(image.equals(headerImage), '滚动列表不得透过页头及上方留白').toBe(true);
+        headerImage = image;
+      }
+      await page.screenshot({ path: info.outputPath(`timeline-${style}-${viewport.width}.png`) });
+    }
+
+    await date.click();
+    const calendar = page.locator('body > .localized-date-picker__popover');
+    await expect(calendar).toBeInViewport({ ratio: 1 });
+    await calendar.getByRole('button', { name: '27', exact: true }).click();
+    await expect(calendar).toBeHidden();
+    await expect(date).toContainText('2026/07/27');
+    await expect(page.getByText('该日期暂无活动记录', { exact: true })).toBeVisible();
+    await expect(exportButton).toBeDisabled();
+    await date.click();
+    await calendar.getByRole('button', { name: '今天', exact: true }).click();
+    await expect(date).toContainText('2026/07/28');
+    await expect(page.locator('.timeline-entry')).toHaveCount(24);
+    await scrollTo(640);
+
+    await header.getByRole('button', { name: '清理记录', exact: true }).click();
+    const cleanup = page.getByRole('dialog', { name: '清理活动记录', exact: true });
+    await expect(cleanup).toBeInViewport({ ratio: 1 });
+    await cleanup.getByRole('button', { name: '按时间段删除', exact: true }).click();
+    await expect(cleanup.locator('input[type="time"]')).toHaveCount(2);
+    await cleanup.getByRole('button', { name: '删除当天记录', exact: true }).click();
+    await cleanup.getByRole('button', { name: '删除当天记录', exact: true }).last().click();
+    const confirm = page.getByRole('dialog', { name: '删除当天全部记录', exact: true });
+    await expect(confirm).toBeInViewport({ ratio: 1 });
+    await confirm.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(confirm).toBeHidden();
+    await expect(cleanup).toBeVisible();
+    await cleanup.getByRole('button', { name: '关闭', exact: true }).click();
+    await expect(cleanup).toBeHidden();
+    expect(await page.evaluate(() => window.__UI_NATIVE_CALLS__.some(call => call.command.startsWith('delete_activit')))).toBe(false);
+    await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBe(640);
+
+    const loads = await page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'get_timeline').length);
+    await refresh.click();
+    await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'get_timeline').length)).toBeGreaterThan(loads);
+    await expect(page.locator('.timeline-entry')).toHaveCount(24);
+    await scrollTo(640);
+    await exportButton.click();
+    await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'export_timeline_json'))).toEqual([
+      { command: 'export_timeline_json', args: { date: '2026-07-28', targetPath: '/synthetic/timeline-2026-07-28.json', includeOcr: false } },
+    ]);
+    await expect(exportButton).toBeEnabled();
+    await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBe(640);
+  });
+}
+
 test('时间线放大层和删除确认只关闭最上层，取消不删除记录', async ({ page }) => {
   await page.goto('/#/timeline?date=2026-07-28');
-  await page.locator('.timeline-entry').first().click();
+  await page.locator('.timeline-entry').last().scrollIntoViewIfNeeded();
+  await page.locator('.timeline-entry').last().click();
   const detail = page.locator('.timeline-detail-drawer');
   await expect(detail).toBeVisible();
   const imageButton = detail.locator('button:has(.timeline-detail-preview-image)');
