@@ -88,6 +88,8 @@ pub struct AppState {
     pub config: AppConfig,
     pub config_load_status: ConfigLoadStatus,
     pub database: Database,
+    pub data_epoch: u64,
+    pub is_data_maintenance: bool,
     pub privacy_filter: PrivacyFilter,
     pub screenshot_service: ScreenshotService,
     pub storage_manager: StorageManager,
@@ -351,6 +353,8 @@ async fn main() {
         config,
         config_load_status,
         database,
+        data_epoch: 0,
+        is_data_maintenance: false,
         privacy_filter,
         screenshot_service,
         storage_manager,
@@ -566,7 +570,7 @@ async fn main() {
                     guard.config.storage.screenshots_enabled,
                     guard.config.lightweight_mode,
                     guard.is_recording,
-                    guard.is_paused,
+                    guard.is_paused || guard.is_data_maintenance,
                 )
             };
             let now_unix = chrono::Utc::now().timestamp();
@@ -755,6 +759,7 @@ async fn main() {
                                 RecordingToggleAction::Pause => {
                                     state.is_paused = true;
                                     state.pause_until = None;
+                                    state.screenshot_service.cancel_pending_captures();
                                     log::info!("托盘操作：暂停录制");
                                 }
                                 RecordingToggleAction::Resume => {
@@ -979,6 +984,11 @@ async fn main() {
                 }
                 if !prevented {
                     if let Some(state) = _app_handle.try_state::<Arc<Mutex<AppState>>>() {
+                        {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.is_recording = false;
+                            guard.screenshot_service.cancel_pending_captures();
+                        }
                         flush_active_recording_session_on_exit(state.inner());
                     }
                 }
@@ -988,6 +998,11 @@ async fn main() {
                 avatar_input::stop_avatar_input_monitor(_app_handle);
                 ocr::shutdown_ocr_workers();
                 if let Some(state) = _app_handle.try_state::<Arc<Mutex<AppState>>>() {
+                    {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.is_recording = false;
+                        guard.screenshot_service.cancel_pending_captures();
+                    }
                     flush_active_recording_session_on_exit(state.inner());
                 }
             }
@@ -1865,20 +1880,35 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn windows启动_显式隐藏参数应优先于配置() {
-        for auto_start_silent in [false, true] {
-            let config = AppConfig {
-                auto_start: false,
-                auto_start_silent,
-                ..AppConfig::default()
-            };
-            for flag in ["--hidden", "--minimized"] {
-                for autostart_launch in [false, true] {
-                    let mut args = vec!["work-review".to_string(), flag.to_string()];
-                    if autostart_launch {
-                        args.push("--autostart".to_string());
+    fn windows启动_自启以配置为准且手动隐藏参数不受配置影响() {
+        for auto_start in [false, true] {
+            for auto_start_silent in [false, true] {
+                let config = AppConfig {
+                    auto_start,
+                    auto_start_silent,
+                    ..AppConfig::default()
+                };
+                for flag in [None, Some("--hidden"), Some("--minimized")] {
+                    for autostart_launch in [false, true] {
+                        let mut args = vec!["work-review".to_string()];
+                        if let Some(flag) = flag {
+                            args.push(flag.to_string());
+                        }
+                        if autostart_launch {
+                            args.push("--autostart".to_string());
+                        }
+                        let expected_hidden = if autostart_launch {
+                            auto_start_silent
+                        } else {
+                            flag.is_some()
+                        };
+                        let hidden = should_hide_main_window_on_setup(&config, &args);
+                        assert_eq!(
+                            hidden, expected_hidden,
+                            "auto_start={auto_start}, auto_start_silent={auto_start_silent}, args={args:?}"
+                        );
+                        assert_eq!(should_create_main_window_on_setup(hidden), !expected_hidden);
                     }
-                    assert!(should_hide_main_window_on_setup(&config, &args));
                 }
             }
         }

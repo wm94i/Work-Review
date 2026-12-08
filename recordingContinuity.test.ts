@@ -3,43 +3,72 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+const between = (text: string, start: string, end: string) => {
+  const a = text.indexOf(start);
+  const b = text.indexOf(end, a);
+  assert.ok(a >= 0 && b > a, `Missing source boundaries: ${start}, ${end}`);
+  return text.slice(a, b);
+};
 
-test('采集循环必须先处理连续性边界，再查询窗口和计算时长', () => {
-  const recordingTask = source('./src-tauri/src/tasks/recording.rs');
+test('采集循环先处理连续性边界，尾段使用独立的已观察结算快照', () => {
+  const task = source('./src-tauri/src/tasks/recording.rs');
   const merge = source('./src-tauri/src/recording/merge.rs');
-  const loop = recordingTask.slice(recordingTask.indexOf('async fn background_screenshot_task('));
-  const guard = loop.indexOf('let Some(poll_sample) = activity_clock.sample() else');
+  const loop = task.slice(task.indexOf('async fn background_screenshot_task('));
+  const boundary = loop.indexOf('let Some(poll_sample) = activity_clock.sample() else');
   const lookup = loop.indexOf('monitor::get_active_window');
-  assert.ok(guard >= 0 && lookup > guard);
-  const reset = loop.slice(guard, lookup);
-  for (const required of ['flush_observed_tail_and_reset(', 'idle_detector.reset()', 'cached_active_window = None']) {
-    assert.ok(reset.includes(required), `采样边界必须执行 ${required}`);
-  }
-  const helperStart = merge.indexOf('fn flush_observed_tail_and_reset(');
-  const helperEnd = merge.indexOf('fn effective_screenshot_interval_secs(', helperStart);
-  assert.ok(helperStart > 0 && helperEnd > helperStart);
-  const helper = merge.slice(helperStart, helperEnd);
-  const tail = helper.slice(0, helper.indexOf('reset_recording_session('));
-  assert.ok(tail.includes('observed_sample.timestamp()'), '尾段只结算到中断前的采样时刻');
-  assert.ok(tail.includes('check_privacy_full(') && tail.includes('PrivacyAction::Skip'), '忽略应用不得在切段时被补写');
+  assert.ok(boundary >= 0 && lookup > boundary);
+  assert.match(loop.slice(boundary, lookup), /flush_observed_tail_and_reset\(/);
   assert.match(loop, /if !accounting_sample\.follows\(poll_sample\)/);
   assert.match(loop, /let current_timestamp = accounting_sample\.timestamp\(\)/);
   assert.doesNotMatch(loop, /last_capture_time\.elapsed\(\)/);
-  assert.doesNotMatch(loop, /timestamp: screenshot_result\.timestamp/);
+  const tail = between(merge, 'fn persist_observed_tail(', 'fn flush_active_recording_session(');
+  assert.match(tail, /session\.data_epoch != state\.data_epoch/);
+  assert.match(tail, /session\.last_observed_timestamp/);
+  assert.match(tail, /persist_previous_activity_backfill\(/);
+  const privacy = between(merge, 'fn persist_previous_activity_backfill(', 'fn recording_loop_decision(');
+  assert.match(privacy, /check_privacy_full\(/);
+  assert.match(privacy, /PrivacyAction::Skip/);
 });
 
-test('截图采集必须携带原采样上下文并丢弃跨待机的结果', () => {
-  const recordingTask = source('./src-tauri/src/tasks/recording.rs');
-  const start = recordingTask.indexOf('async fn capture_screenshot_for_window_with_options(');
-  const mergeStart = recordingTask.indexOf('async fn capture_merge_ocr_for_window(', start);
-  const end = recordingTask.indexOf('async fn background_screenshot_task(', mergeStart);
-  assert.ok(start > 0 && mergeStart > start && end > mergeStart);
-  const capture = recordingTask.slice(start, mergeStart);
-  const mergeCapture = recordingTask.slice(mergeStart, end);
-  assert.match(capture, /sample: activity_clock::Sample/);
-  assert.match(capture, /if !activity_clock::Sample::now\(\)\.follows\(sample\)/);
-  assert.match(capture, /std::fs::remove_file\(&result\.path\)/);
-  assert.ok(capture.indexOf('截图跨越待机') < capture.indexOf('Ok(result)'));
-  assert.match(mergeCapture, /sample: activity_clock::Sample/);
-  assert.match(mergeCapture, /if !activity_clock::Sample::now\(\)\.follows\(sample\)/);
+test('截图与合并保留安排时代次，取消不得降级为无截图活动', () => {
+  const task = source('./src-tauri/src/tasks/recording.rs');
+  for (const name of ['capture_screenshot_for_window_with_options', 'capture_merge_ocr_for_window']) {
+    const capture = between(task, `async fn ${name}(`, '\n}\n');
+    assert.match(capture, /sample: activity_clock::Sample/);
+    assert.match(capture, /generation: u64/);
+    assert.match(capture, /recording_sample_is_current\(&state_guard, generation, sample\)/);
+    assert.match(capture, /finish_recording_capture\(/);
+  }
+  assert.match(task, /Err\(RecordingCaptureError::Cancelled\) => continue/);
+  assert.match(task, /discard_screenshot\(&screenshot_result\)/);
+});
+
+test('全部用户暂停入口仅作废代次，不等待截图屏障', () => {
+  for (const [file, start, end] of [
+    ['commands/recording.rs', 'pub async fn pause_recording(', '/// 恢复录制'],
+    ['tray.rs', 'fn apply_timed_pause(', '/// 检查定时暂停'],
+    ['main.rs', 'RecordingToggleAction::Pause =>', 'RecordingToggleAction::Resume =>'],
+    ['commands/ask.rs', 'AssistantAction::PauseRecording =>', 'AssistantAction::ResumeRecording =>'],
+  ]) {
+    const pause = between(source(`./src-tauri/src/${file}`), start, end);
+    assert.match(pause, /screenshot_service\.cancel_pending_captures\(\)/);
+    assert.doesNotMatch(pause, /wait_for_pending_captures/);
+  }
+  const screenshot = source('./src-tauri/src/screenshot.rs');
+  const cancel = between(screenshot, 'pub fn cancel_pending_captures(', 'pub fn wait_for_pending_captures(');
+  assert.doesNotMatch(cancel, /capture_lock\.lock/);
+  assert.match(between(screenshot, 'pub fn wait_for_pending_captures(', 'fn with_capture_generation'), /capture_lock\.lock/);
+});
+
+test('已落库 OCR 与远程 URL 只受 data epoch 约束，行为回归由默认 Rust 单测覆盖', () => {
+  const task = source('./src-tauri/src/tasks/recording.rs');
+  const valid = between(task, 'fn recording_data_is_current(', 'fn append_recording_ocr(');
+  assert.match(valid, /state\.data_epoch == data_epoch/);
+  assert.doesNotMatch(valid, /is_paused|is_recording|generation/);
+  for (const name of ['append_recording_ocr', 'save_recording_screenshot_url']) {
+    const callback = between(task, `fn ${name}(`, '\n}\n');
+    assert.match(callback, /recording_data_is_current\(state, data_epoch\)/);
+  }
+  assert.match(task, /#\[cfg\(test\)\]\s*pub\(crate\) mod recording_continuity_tests/);
+  assert.doesNotMatch(task.slice(task.indexOf('pub(crate) mod recording_continuity_tests')), /#\[ignore/);
 });

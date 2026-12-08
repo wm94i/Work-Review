@@ -16,7 +16,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
@@ -501,6 +504,7 @@ pub struct ScreenshotService {
     data_dir: PathBuf,
     config: ScreenshotConfig,
     capture_lock: Arc<Mutex<()>>,
+    capture_generation: Arc<AtomicU64>,
     /// 截图遮罩所用的隐私规则（随配置保存同步更新）。
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     privacy: PrivacyConfig,
@@ -513,8 +517,87 @@ impl ScreenshotService {
             data_dir: data_dir.to_path_buf(),
             config: ScreenshotConfig::from(storage_config),
             capture_lock: Arc::new(Mutex::new(())),
+            capture_generation: Arc::new(AtomicU64::new(Self::next_capture_generation())),
             privacy: PrivacyConfig::default(),
         }
+    }
+
+    fn next_capture_generation() -> u64 {
+        // 维护操作可能替换整个服务，新实例也不能重新接受旧服务的采集结果。
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        NEXT_GENERATION.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn capture_generation(&self) -> u64 {
+        self.capture_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn is_capture_current(&self, generation: u64) -> bool {
+        self.capture_generation() == generation
+    }
+
+    pub fn cancel_pending_captures(&self) {
+        self.capture_generation
+            .store(Self::next_capture_generation(), Ordering::SeqCst);
+    }
+
+    // 仅维护操作在 spawn_blocking 中、释放 AppState 锁后等待文件写入排空。
+    pub fn wait_for_pending_captures(&self) {
+        let _capture_guard = self.capture_lock.lock().unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn with_capture_generation<T>(
+        &self,
+        generation: u64,
+        capture: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let _capture_guard = self
+            .capture_lock
+            .lock()
+            .map_err(|e| AppError::Screenshot(format!("截图任务锁异常: {e}")))?;
+        if !self.is_capture_current(generation) {
+            return Ok(None);
+        }
+        capture().map(Some)
+    }
+
+    pub fn capture_for_window_at_generation(
+        &self,
+        active_window: Option<&crate::monitor::ActiveWindow>,
+        need_ocr_source: bool,
+        generation: u64,
+    ) -> Result<Option<ScreenshotResult>> {
+        self.with_capture_generation(generation, || {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            {
+                self.capture_impl(active_window, need_ocr_source)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            {
+                let _ = (active_window, need_ocr_source);
+                self.capture_impl()
+            }
+        })
+    }
+
+    pub fn capture_for_merge_at_generation(
+        &self,
+        active_window: Option<&crate::monitor::ActiveWindow>,
+        last_hash: u64,
+        need_ocr: bool,
+        generation: u64,
+    ) -> Result<Option<MergeCaptureResult>> {
+        self.with_capture_generation(generation, || {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            {
+                self.capture_merge_impl(active_window, last_hash, need_ocr)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            {
+                let _ = (active_window, last_hash, need_ocr);
+                Err(AppError::Screenshot("当前平台不支持截屏".to_string()))
+            }
+        })
     }
 
     pub fn update_config(&mut self, storage_config: &StorageConfig) {
@@ -540,11 +623,12 @@ impl ScreenshotService {
         active_window: Option<&crate::monitor::ActiveWindow>,
         need_ocr_source: bool,
     ) -> Result<ScreenshotResult> {
-        let _capture_guard = self
-            .capture_lock
-            .lock()
-            .map_err(|e| AppError::Screenshot(format!("截图任务锁异常: {e}")))?;
-        self.capture_impl(active_window, need_ocr_source)
+        self.capture_for_window_at_generation(
+            active_window,
+            need_ocr_source,
+            self.capture_generation(),
+        )?
+        .ok_or_else(|| AppError::Screenshot("截图已取消".to_string()))
     }
 
     /// 合并路径专用采集：仅在内存计算 dHash 做空闲判定与画面去重，不编码/删除归档 JPEG，
@@ -556,11 +640,13 @@ impl ScreenshotService {
         last_hash: u64,
         need_ocr: bool,
     ) -> Result<MergeCaptureResult> {
-        let _capture_guard = self
-            .capture_lock
-            .lock()
-            .map_err(|e| AppError::Screenshot(format!("截图任务锁异常: {e}")))?;
-        self.capture_merge_impl(active_window, last_hash, need_ocr)
+        self.capture_for_merge_at_generation(
+            active_window,
+            last_hash,
+            need_ocr,
+            self.capture_generation(),
+        )?
+        .ok_or_else(|| AppError::Screenshot("截图已取消".to_string()))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -2578,6 +2664,117 @@ fn capture_target_hmonitor(
         None
     } else {
         Some(monitor)
+    }
+}
+
+#[cfg(test)]
+mod capture_cancellation_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn pause_is_nonblocking_but_maintenance_waits_and_queued_capture_is_rejected() {
+        let state = crate::tasks::recording::recording_continuity_tests::test_state();
+        let service = state.lock().unwrap().screenshot_service.clone();
+        let generation = service.capture_generation();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let active = service.clone();
+        let worker = std::thread::spawn(move || {
+            active.with_capture_generation(generation, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(7)
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let queued_service = service.clone();
+        let queued = std::thread::spawn(move || {
+            queued_service.with_capture_generation(generation, || {
+                panic!("a queued capture from the cancelled generation must not read the screen")
+            })
+        });
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let pausing_state = state.clone();
+        let pause = std::thread::spawn(move || {
+            let mut guard = pausing_state.lock().unwrap();
+            guard.is_paused = true;
+            guard.screenshot_service.cancel_pending_captures();
+            drop(guard);
+            paused_tx.send(()).unwrap();
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pause must not await capture");
+        pause.join().unwrap();
+        assert!(state.try_lock().unwrap().is_paused);
+        assert!(!service.is_capture_current(generation));
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (drained_tx, drained_rx) = mpsc::channel();
+        let draining = service.clone();
+        let barrier = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            draining.wait_for_pending_captures();
+            drained_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            drained_rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(state.try_lock().is_ok());
+        release_tx.send(()).unwrap();
+        drained_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        barrier.join().unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), Some(7));
+        let result: Option<()> = queued.join().unwrap().unwrap();
+        assert_eq!(result, None);
+        // A rapid resume uses a fresh token, while all previous tokens remain invalid.
+        assert_eq!(
+            service
+                .with_capture_generation(generation, || Ok(9))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            service
+                .with_capture_generation(service.capture_generation(), || Ok(9))
+                .unwrap(),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn replacement_service_never_accepts_the_old_services_generation() {
+        let dir = std::env::temp_dir().join(format!("capture-replace-{}", std::process::id()));
+        let old = ScreenshotService::new(&dir, &StorageConfig::default());
+        let generation = old.capture_generation();
+        old.cancel_pending_captures();
+        let replacement = ScreenshotService::new(&dir, &StorageConfig::default());
+        assert!(!replacement.is_capture_current(generation));
+        assert!(!replacement.is_capture_current(old.capture_generation()));
+    }
+
+    #[test]
+    fn cancellation_recovers_a_poisoned_capture_barrier() {
+        let service = ScreenshotService::new(
+            &std::env::temp_dir().join(format!("capture-poison-{}", std::process::id())),
+            &StorageConfig::default(),
+        );
+        let generation = service.capture_generation();
+        let broken = service.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = broken.capture_lock.lock().unwrap();
+            panic!("synthetic backend panic");
+        })
+        .join()
+        .is_err());
+        service.cancel_pending_captures();
+        service.wait_for_pending_captures();
+        assert!(!service.is_capture_current(generation));
     }
 }
 

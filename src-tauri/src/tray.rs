@@ -327,6 +327,7 @@ pub(crate) fn apply_timed_pause(state: &Arc<Mutex<AppState>>, minutes: i64, now_
     }
     guard.is_paused = true;
     guard.pause_until = Some(now_unix.saturating_add(clamped_minutes * 60));
+    guard.screenshot_service.cancel_pending_captures();
     true
 }
 
@@ -407,7 +408,7 @@ pub(crate) fn refresh_tray_menu(app: &AppHandle) {
         let state = state.lock().unwrap_or_else(|e| e.into_inner());
         (
             state.is_recording,
-            state.is_paused,
+            state.is_paused || state.is_data_maintenance,
             state.pause_until,
             state.config.storage.screenshots_enabled,
             state.config.lightweight_mode,
@@ -575,7 +576,7 @@ pub(crate) fn emit_recording_state_changed(app: &AppHandle) {
         let state = state.lock().unwrap_or_else(|e| e.into_inner());
         RecordingStatePayload {
             is_recording: state.is_recording,
-            is_paused: state.is_paused,
+            is_paused: state.is_paused || state.is_data_maintenance,
         }
     };
 
@@ -623,15 +624,14 @@ pub(crate) fn build_tray_icon_for_state(
 }
 
 pub(crate) fn build_tray_icon(app: &tauri::App) -> tauri::image::Image<'static> {
-    let is_active = app
-        .try_state::<Arc<Mutex<AppState>>>()
-        .and_then(|state| {
-            state
-                .lock()
-                .ok()
-                .map(|guard| guard.is_recording && !guard.is_paused)
-        })
-        .unwrap_or(true);
+    let is_active =
+        app.try_state::<Arc<Mutex<AppState>>>()
+            .and_then(|state| {
+                state.lock().ok().map(|guard| {
+                    guard.is_recording && !guard.is_paused && !guard.is_data_maintenance
+                })
+            })
+            .unwrap_or(true);
     build_tray_icon_for_state(app.handle(), is_active)
 }
 
@@ -713,6 +713,8 @@ mod tests {
         Arc::new(Mutex::new(AppState {
             config,
             config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            data_epoch: 0,
+            is_data_maintenance: false,
             database: db,
             privacy_filter,
             screenshot_service,

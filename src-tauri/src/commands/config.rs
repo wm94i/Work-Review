@@ -16,8 +16,12 @@ use super::shared::update_app_config;
 
 static DATA_MAINTENANCE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// 进程级数据目录维护互斥守卫（覆盖 `change_data_dir` 与 `restore_backup`），
-/// 防止迁移与恢复并发争用数据目录和 SQLite 句柄。
+// 仅用于串行化会操作进程级维护锁的测试，不改变生产锁的非阻塞语义。
+#[cfg(test)]
+pub(crate) static DATA_MAINTENANCE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 进程级数据目录维护互斥守卫（覆盖备份、恢复、迁移与存储清理），
+/// 防止这些操作并发争用数据目录和 SQLite 句柄。
 pub(crate) struct DataMaintenanceGuard {
     armed: bool,
 }
@@ -41,7 +45,50 @@ pub(crate) fn try_acquire_data_maintenance_lock() -> Result<DataMaintenanceGuard
     DATA_MAINTENANCE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map(|_| DataMaintenanceGuard { armed: true })
-        .map_err(|_| AppError::Config("当前正在执行数据目录迁移或备份恢复，请稍候再试".to_string()))
+        .map_err(|_| {
+            AppError::Config(
+                "当前正在执行数据目录维护（备份、恢复、迁移或清理），请稍候再试".to_string(),
+            )
+        })
+}
+
+pub(crate) struct RecordingMaintenanceGuard {
+    state: Arc<Mutex<AppState>>,
+    armed: bool,
+}
+
+impl RecordingMaintenanceGuard {
+    pub(crate) fn new(
+        state: &Arc<Mutex<AppState>>,
+        _maintenance_guard: &DataMaintenanceGuard,
+    ) -> Result<Self, AppError> {
+        let screenshot_service = {
+            let mut guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+            guard.is_data_maintenance = true;
+            guard.data_epoch = guard.data_epoch.wrapping_add(1);
+            guard.screenshot_service.cancel_pending_captures();
+            guard.screenshot_service.clone()
+        };
+        let pause_guard = Self {
+            state: state.clone(),
+            armed: true,
+        };
+        screenshot_service.wait_for_pending_captures();
+        Ok(pause_guard)
+    }
+
+    pub(crate) fn keep_paused_until_exit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RecordingMaintenanceGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.is_data_maintenance = false;
+        }
+    }
 }
 
 /// 受管本机数据目录条目（用于 `change_data_dir` 目录迁移与旧目录清理）。
@@ -672,7 +719,22 @@ pub async fn change_data_dir(
     app: AppHandle,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<serde_json::Value, AppError> {
-    let _maintenance_guard = try_acquire_data_maintenance_lock()?;
+    let maintenance_guard = try_acquire_data_maintenance_lock()?;
+    let shared_state = state.inner().clone();
+    let result = tokio::task::spawn_blocking(move || {
+        change_data_dir_inner(&target_dir, &shared_state, maintenance_guard)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("迁移数据目录任务异常: {e}")))?;
+    crate::emit_recording_state_changed(&app);
+    result
+}
+
+fn change_data_dir_inner(
+    target_dir: &str,
+    state: &Arc<Mutex<AppState>>,
+    maintenance_guard: DataMaintenanceGuard,
+) -> Result<serde_json::Value, AppError> {
     let requested_dir = target_dir.trim();
     if requested_dir.is_empty() {
         return Err(AppError::Config("目标目录不能为空".to_string()));
@@ -697,28 +759,7 @@ pub async fn change_data_dir(
     // 只校验目标目录，不先删除其中的旧数据。
     let replaced_existing_data = ensure_target_dir_ready(&target_dir)?;
 
-    // 迁移窗口期暂停录制，防止后台采集线程向即将替换的旧库继续写入活动导致迁移丢数。
-    struct RecordingPauseGuard {
-        state: Arc<Mutex<AppState>>,
-        previous_paused: bool,
-    }
-    impl Drop for RecordingPauseGuard {
-        fn drop(&mut self) {
-            if let Ok(mut guard) = self.state.lock() {
-                guard.is_paused = self.previous_paused;
-            }
-        }
-    }
-    let previous_paused = {
-        let mut guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        let prev = guard.is_paused;
-        guard.is_paused = true;
-        prev
-    };
-    let pause_guard = RecordingPauseGuard {
-        state: state.inner().clone(),
-        previous_paused,
-    };
+    let pause_guard = RecordingMaintenanceGuard::new(state, &maintenance_guard)?;
 
     let staging_dir = migration_sibling_path(&target_dir, "migration-stage")?;
     std::fs::create_dir_all(&staging_dir)?;
@@ -757,12 +798,13 @@ pub async fn change_data_dir(
         }
     };
 
-    // 重新获取锁，仅做轻量状态更新
-    let mut state_guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    state_guard.database = Database::new(&target_dir.join("workreview.db"))?;
-    if let Err(e) = state_guard.database.rebuild_fts_index() {
+    let database = Database::new(&target_dir.join("workreview.db"))?;
+    if let Err(e) = database.rebuild_fts_index() {
         log::warn!("迁移后 FTS 索引重建失败: {e}");
     }
+    let mut state_guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+    state_guard.database.release_file_handles()?;
+    state_guard.database = database;
     state_guard.privacy_filter = PrivacyFilter::from_config(&config.privacy);
     state_guard.screenshot_service = ScreenshotService::new(&target_dir, &config.storage);
     state_guard
@@ -774,9 +816,7 @@ pub async fn change_data_dir(
 
     log::info!("数据目录已切换到: {target_dir:?}");
     drop(state_guard);
-    // 显式释放暂停守卫，恢复原录制暂停状态并同步通知前端
     drop(pause_guard);
-    crate::emit_recording_state_changed(&app);
 
     Ok(serde_json::json!({
         "dataDir": target_dir.to_string_lossy().to_string(),
@@ -795,6 +835,20 @@ pub async fn change_data_dir(
 pub async fn cleanup_old_data_dir(
     target_dir: String,
     state: State<'_, Arc<Mutex<AppState>>>,
+) -> Result<serde_json::Value, AppError> {
+    let maintenance_guard = try_acquire_data_maintenance_lock()?;
+    let shared_state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        cleanup_old_data_dir_inner(&target_dir, &shared_state, maintenance_guard)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("清理旧数据目录任务异常: {e}")))?
+}
+
+fn cleanup_old_data_dir_inner(
+    target_dir: &str,
+    state: &Arc<Mutex<AppState>>,
+    _maintenance_guard: DataMaintenanceGuard,
 ) -> Result<serde_json::Value, AppError> {
     let requested_dir = target_dir.trim();
     if requested_dir.is_empty() {
@@ -857,11 +911,134 @@ pub async fn cleanup_old_data_dir(
 }
 
 #[cfg(test)]
+pub(crate) fn data_maintenance_test_state(data_dir: &Path) -> Arc<Mutex<AppState>> {
+    let config = AppConfig::default();
+    Arc::new(Mutex::new(AppState {
+        database: Database::new(&data_dir.join("workreview.db")).unwrap(),
+        data_epoch: 0,
+        is_data_maintenance: false,
+        config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+        privacy_filter: PrivacyFilter::from_config(&config.privacy),
+        screenshot_service: ScreenshotService::new(data_dir, &config.storage),
+        storage_manager: StorageManager::new(data_dir, config.storage.clone()),
+        config,
+        data_dir: data_dir.to_path_buf(),
+        config_path: data_dir.join("config.json"),
+        is_recording: true,
+        is_paused: false,
+        pause_until: None,
+        avatar_state: crate::avatar_engine::default_avatar_state(),
+        avatar_generating_report: false,
+        generating_report: false,
+        localhost_api_runtime: crate::localhost_api::LocalhostApiRuntime::default(),
+        telegram_bot_runtime: crate::telegram_bot::TelegramBotRuntime::default(),
+        wecom_bot_runtime: crate::wecom_aibot::WecomBotRuntime::default(),
+        cached_active_window: None,
+    }))
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         commit_migration_stage, ensure_target_dir_ready, migration_sibling_path,
         resolve_migration_target, restore_migration_entries,
     };
+
+    #[test]
+    fn 维护暂停应独立保留用户操作与到期状态() {
+        let _serial = super::DATA_MAINTENANCE_TEST_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("maintenance-pause-{}", uuid::Uuid::new_v4()));
+        let state = super::data_maintenance_test_state(&root);
+        let maintenance = super::try_acquire_data_maintenance_lock().unwrap();
+        let generation = state
+            .lock()
+            .unwrap()
+            .screenshot_service
+            .capture_generation();
+
+        let pause = super::RecordingMaintenanceGuard::new(&state, &maintenance).unwrap();
+        {
+            let mut guard = state.lock().unwrap();
+            assert!(guard.is_data_maintenance);
+            assert!(!guard.is_paused);
+            assert_eq!(guard.data_epoch, 1);
+            assert!(!guard.screenshot_service.is_capture_current(generation));
+            guard.is_paused = true;
+            guard.pause_until = Some(100);
+        }
+        drop(pause);
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.is_data_maintenance);
+            assert!(guard.is_paused);
+            assert_eq!(guard.pause_until, Some(100));
+        }
+
+        let pause = super::RecordingMaintenanceGuard::new(&state, &maintenance).unwrap();
+        assert!(crate::tray::check_timed_pause_expiry(&state, 100));
+        assert!(state.lock().unwrap().is_data_maintenance);
+        drop(pause);
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.is_data_maintenance);
+            assert!(!guard.is_paused);
+            assert_eq!(guard.pause_until, None);
+        }
+
+        state.lock().unwrap().is_paused = true;
+        let pause = super::RecordingMaintenanceGuard::new(&state, &maintenance).unwrap();
+        state.lock().unwrap().is_paused = false;
+        drop(pause);
+        assert!(!state.lock().unwrap().is_paused);
+        super::RecordingMaintenanceGuard::new(&state, &maintenance)
+            .unwrap()
+            .keep_paused_until_exit();
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.is_data_maintenance);
+            assert!(!guard.is_paused);
+            guard.database.release_file_handles().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 旧目录清理持维护锁复核当前目录并保留非应用文件() {
+        let _serial = super::DATA_MAINTENANCE_TEST_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("old-dir-cleanup-{}", uuid::Uuid::new_v4()));
+        let old_dir = root.join("old");
+        let current = root.join("current");
+        std::fs::create_dir_all(old_dir.join("screenshots")).unwrap();
+        std::fs::write(old_dir.join("screenshots/old.jpg"), b"old screenshot").unwrap();
+        std::fs::write(old_dir.join("keep.txt"), b"unmanaged data").unwrap();
+        let state = super::data_maintenance_test_state(&current);
+        let guard = super::try_acquire_data_maintenance_lock().unwrap();
+        assert!(super::try_acquire_data_maintenance_lock().is_err());
+        assert!(
+            super::cleanup_old_data_dir_inner(&current.to_string_lossy(), &state, guard).is_err()
+        );
+        assert!(current.join("workreview.db").exists());
+        let result = super::cleanup_old_data_dir_inner(
+            &old_dir.to_string_lossy(),
+            &state,
+            super::try_acquire_data_maintenance_lock().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["removedEntries"], 1);
+        assert!(!old_dir.join("screenshots").exists());
+        assert_eq!(
+            std::fs::read(old_dir.join("keep.txt")).unwrap(),
+            b"unmanaged data"
+        );
+        drop(super::try_acquire_data_maintenance_lock().unwrap());
+        state
+            .lock()
+            .unwrap()
+            .database
+            .release_file_handles()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn 迁移应按真实路径拒绝父子目录并识别当前目录别名() {

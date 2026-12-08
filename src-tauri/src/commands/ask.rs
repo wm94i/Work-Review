@@ -1962,6 +1962,16 @@ fn cancelled_assistant_answer(
     })
 }
 
+fn assistant_answer_if_cancelled(
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+    channel: &tauri::ipc::Channel<crate::agent::StreamEvent>,
+) -> Result<Option<AssistantAnswer>, AppError> {
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return cancelled_assistant_answer(channel).map(Some);
+    }
+    Ok(None)
+}
+
 /// 把 Agent 内部事件转发到实际输出通道，并向控制事件回传真实投递结果。
 async fn bridge_agent_events<F>(
     mut rx: tokio::sync::mpsc::Receiver<crate::agent::events::StreamEventEnvelope>,
@@ -2009,7 +2019,9 @@ impl AssistantCancelRegistry {
         self.prune_pending(now);
         let cancelled = self.pending.remove(&request_id).is_some();
         let (tx, rx) = tokio::sync::watch::channel(cancelled);
-        self.active.insert(request_id, tx);
+        if let Some(previous) = self.active.insert(request_id, tx) {
+            let _ = previous.send(true);
+        }
         rx
     }
 
@@ -2051,7 +2063,7 @@ static ASSISTANT_CONFIRMATIONS: once_cell::sync::Lazy<Mutex<AssistantConfirmatio
 
 /// 请求结束时移除停止信号注册（无论正常返回还是错误）。
 struct CancelRegistrationGuard {
-    request_id: Option<String>,
+    registration: Option<(String, tokio::sync::watch::Receiver<bool>)>,
 }
 
 impl CancelRegistrationGuard {
@@ -2067,15 +2079,23 @@ impl CancelRegistrationGuard {
             ),
             None => None,
         };
-        Ok((Self { request_id }, cancel_rx))
+        let registration = request_id.zip(cancel_rx.clone());
+        Ok((Self { registration }, cancel_rx))
     }
 }
 
 impl Drop for CancelRegistrationGuard {
     fn drop(&mut self) {
-        if let Some(id) = self.request_id.take() {
+        if let Some((id, rx)) = self.registration.take() {
             if let Ok(mut registry) = ASSISTANT_CANCEL_REGISTRY.lock() {
-                registry.active.remove(&id);
+                // 同一 ID 可能已被重新注册，旧 guard 只能清理自己对应的通道。
+                if registry
+                    .active
+                    .get(&id)
+                    .is_some_and(|tx| tx.subscribe().same_channel(&rx))
+                {
+                    registry.active.remove(&id);
+                }
             }
         }
     }
@@ -2360,6 +2380,7 @@ async fn execute_assistant_action(
                 let mut s = state_arc.lock().map_err(|e| e.to_string())?;
                 s.is_paused = true;
                 s.pause_until = None;
+                s.screenshot_service.cancel_pending_captures();
             }
             crate::emit_recording_state_changed(&app);
             Ok("已暂停屏幕活动记录".to_string())
@@ -2543,8 +2564,8 @@ pub async fn chat_work_assistant(
 ) -> Result<AssistantAnswer, AppError> {
     // 入口即注册并消费提前到达的停止；guard 覆盖本地回答和所有错误/提前返回。
     let (_cancel_guard, mut cancel_rx) = CancelRegistrationGuard::register(request_id.clone())?;
-    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-        return cancelled_assistant_answer(&on_event);
+    if let Some(answer) = assistant_answer_if_cancelled(cancel_rx.as_ref(), &on_event)? {
+        return Ok(answer);
     }
 
     let trimmed_question = question.trim().to_string();
@@ -2782,6 +2803,20 @@ pub async fn chat_work_assistant(
         }
     };
 
+    let system_prompt = build_assistant_request_system_prompt(
+        assistant_locale,
+        request_mode,
+        assistant_memory_enabled,
+        user_memory_prompt.as_deref(),
+        mentions_local_data_topic(&trimmed_question)
+            && !is_concept_writing_or_external_request(&trimmed_question.to_lowercase()),
+        || build_realtime_context_text(&state_arc),
+    );
+    // 普通聊天不经过 discovery，也必须在进入编排器前消费停止信号。
+    if let Some(answer) = assistant_answer_if_cancelled(runtime.cancel.as_ref(), &on_event)? {
+        return Ok(answer);
+    }
+
     // 流式桥接：Token 可丢；控制事件必须等 Tauri Channel 实际发送成功后再确认。
     let (tx, rx) = crate::agent::StreamEventSender::channel(64);
     let on_event_clone = on_event.clone();
@@ -2794,15 +2829,6 @@ pub async fn chat_work_assistant(
         .await
     });
 
-    let system_prompt = build_assistant_request_system_prompt(
-        assistant_locale,
-        request_mode,
-        assistant_memory_enabled,
-        user_memory_prompt.as_deref(),
-        mentions_local_data_topic(&trimmed_question)
-            && !is_concept_writing_or_external_request(&trimmed_question.to_lowercase()),
-        || build_realtime_context_text(&state_arc),
-    );
     let result = crate::agent::tools::with_user_memory_tool_capabilities(
         user_memory_capabilities,
         crate::agent::Orchestrator::handle(
@@ -2895,6 +2921,90 @@ mod tests {
             cancel_assistant_request(request_id.clone()).await.unwrap();
             assert!(cancel_rx.has_changed().unwrap());
             assert!(*cancel_rx.borrow_and_update());
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_cancel_duplicate_id_old_guard_keeps_new_registration() {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (old_guard, old_rx) =
+            CancelRegistrationGuard::register(Some(request_id.clone())).unwrap();
+        let (new_guard, new_rx) =
+            CancelRegistrationGuard::register(Some(request_id.clone())).unwrap();
+        let old_rx = old_rx.unwrap();
+        let new_rx = new_rx.unwrap();
+        assert!(
+            *old_rx.borrow(),
+            "re-registering must cancel the old request"
+        );
+        assert!(!*new_rx.borrow());
+        assert!(!old_rx.same_channel(&new_rx));
+
+        drop(old_guard);
+        assert!(ASSISTANT_CANCEL_REGISTRY
+            .lock()
+            .unwrap()
+            .active
+            .contains_key(&request_id));
+        cancel_assistant_request(request_id.clone()).await.unwrap();
+        assert!(*new_rx.borrow(), "the new request must remain cancellable");
+        assert!(new_rx.has_changed().unwrap());
+
+        drop(new_guard);
+        let registry = ASSISTANT_CANCEL_REGISTRY.lock().unwrap();
+        assert!(!registry.active.contains_key(&request_id));
+        assert!(!registry.pending.contains_key(&request_id));
+    }
+
+    #[tokio::test]
+    async fn assistant_cancel_preflight_handles_pending_and_later_cancellation() {
+        for cancel_before_registration in [false, true] {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            if cancel_before_registration {
+                cancel_assistant_request(request_id.clone()).await.unwrap();
+            }
+            let (_guard, cancel_rx) =
+                CancelRegistrationGuard::register(Some(request_id.clone())).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let received = events.clone();
+            let channel = tauri::ipc::Channel::new(move |body| {
+                received
+                    .lock()
+                    .unwrap()
+                    .push(body.deserialize::<crate::agent::StreamEvent>().unwrap());
+                Ok(())
+            });
+
+            assert!(assistant_answer_if_cancelled(None, &channel)
+                .unwrap()
+                .is_none());
+            if !cancel_before_registration {
+                assert!(assistant_answer_if_cancelled(cancel_rx.as_ref(), &channel)
+                    .unwrap()
+                    .is_none());
+                assert!(events.lock().unwrap().is_empty());
+                cancel_assistant_request(request_id).await.unwrap();
+            }
+
+            let answer = assistant_answer_if_cancelled(cancel_rx.as_ref(), &channel)
+                .unwrap()
+                .expect(
+                    "preflight must return the cancellation instead of entering the orchestrator",
+                );
+            assert_eq!(answer.answer, crate::agent::executor::CANCELLED_ANSWER);
+            assert!(!answer.used_ai);
+            assert!(answer.model_name.is_none());
+            assert!(answer.references.is_empty());
+            assert!(answer.tool_labels.is_empty());
+            assert!(answer.cards.is_empty());
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(matches!(
+                &events[0],
+                crate::agent::StreamEvent::Done { answer, references, tool_labels }
+                    if answer == crate::agent::executor::CANCELLED_ANSWER
+                        && references.is_empty() && tool_labels.is_empty()
+            ));
         }
     }
 

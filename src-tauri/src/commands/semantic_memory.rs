@@ -1336,7 +1336,10 @@ pub(crate) async fn run_background_semantic_auto_index(state_arc: &Arc<Mutex<App
     };
     let (should_run, database, current_privacy_fingerprint) = match state_arc.lock() {
         Ok(s) => (
-            s.config.memory_semantic_enabled && s.config.semantic_auto_index && !s.is_paused,
+            s.config.memory_semantic_enabled
+                && s.config.semantic_auto_index
+                && !s.is_paused
+                && !s.is_data_maintenance,
             s.database.clone(),
             privacy_fingerprint(&s.config.privacy),
         ),
@@ -1939,6 +1942,8 @@ mod tests {
         let state = Arc::new(Mutex::new(crate::AppState {
             config: config.clone(),
             config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            data_epoch: 0,
+            is_data_maintenance: false,
             database: db.clone(),
             privacy_filter: work_review_core::privacy::PrivacyFilter::from_config(&config.privacy),
             screenshot_service: crate::screenshot::ScreenshotService::new(&dir, &config.storage),
@@ -2390,6 +2395,8 @@ mod tests {
             storage_manager: crate::storage::StorageManager::new(&dir, cfg.storage.clone()),
             config: cfg,
             config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            data_epoch: 0,
+            is_data_maintenance: false,
             database: db.clone(),
             data_dir: dir.clone(),
             config_path: dir.join("config.json"),

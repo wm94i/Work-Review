@@ -1,6 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
+
+test('生成的 MCP 数据库路径与桌面端及 MCP 默认库名一致', async () => {
+  const [gateway, desktop, server] = await Promise.all([
+    readFile(new URL('./components/SettingsNodeGateway.svelte', import.meta.url), 'utf8'),
+    readFile(new URL('../../../src-tauri/src/main.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../../../crates/mcp-server/src/main.rs', import.meta.url), 'utf8'),
+  ]);
+  const expression = gateway.match(/\$:\s*mcpDbPath\s*=\s*([^;]+);/)?.[1];
+  const desktopFilename = desktop.match(/let db_path = data_dir\.join\("([^"]+)"\)/)?.[1];
+  const serverFilename = server.match(/let db_path[\s\S]*?\.join\("([^"]+\.db)"\)/)?.[1];
+  assert.ok(expression);
+  assert.equal(desktopFilename, 'workreview.db');
+  assert.equal(serverFilename, desktopFilename);
+  for (const dataDir of ['C:/Users/Test User/work-review', '/tmp/work-review']) {
+    assert.equal(runInNewContext(expression, { dataDir }), `${dataDir}/${desktopFilename}`);
+  }
+  assert.equal(runInNewContext(expression, { dataDir: '' }), '');
+  for (const filename of ['README.md', 'README.zh.md', 'README.tw.md']) {
+    const readme = await readFile(new URL(`../../../${filename}`, import.meta.url), 'utf8');
+    assert.match(readme, /"WORK_REVIEW_DB_PATH": "\/path\/to\/workreview\.db"/);
+  }
+});
 
 test('设置页应提供节点 Beta 标签并在设置工作台内渲染节点组件', async () => {
   const source = await readFile(new URL('./Settings.svelte', import.meta.url), 'utf8');

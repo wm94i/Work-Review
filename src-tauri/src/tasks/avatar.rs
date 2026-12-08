@@ -362,7 +362,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 state_guard.config.locale.clone(),
                 u64::from(state_guard.config.idle_threshold_minutes),
                 state_guard.is_recording,
-                state_guard.is_paused,
+                state_guard.is_paused || state_guard.is_data_maintenance,
                 state_guard.config.break_reminder_enabled,
                 state_guard.config.break_reminder_interval_minutes,
             )
@@ -385,6 +385,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                             && current.config.avatar_proactive_ai_enabled
                             && current.is_recording
                             && !current.is_paused
+                            && !current.is_data_maintenance
                             && outcome.generation == avatar_proactive::current_generation()
                         {
                             if let Some(payload) = outcome.bubble {

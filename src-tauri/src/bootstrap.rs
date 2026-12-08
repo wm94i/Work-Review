@@ -27,9 +27,12 @@ pub(crate) fn duplicate_instance_should_stay_silent(args: &[String]) -> bool {
 pub(crate) fn should_hide_main_window_on_setup(config: &AppConfig, launch_args: &[String]) -> bool {
     #[cfg(windows)]
     {
-        // 自启注册项可能缺失 --hidden，按已保存的静默设置兜底。
-        args_include_explicit_hidden_flag(launch_args)
-            || (launch_args_contain_autostart(launch_args) && config.auto_start_silent)
+        // 自启注册项可能缺失或残留隐藏参数，显隐均以已保存的配置为准。
+        if launch_args_contain_autostart(launch_args) {
+            config.auto_start_silent
+        } else {
+            args_include_explicit_hidden_flag(launch_args)
+        }
     }
 
     #[cfg(not(windows))]

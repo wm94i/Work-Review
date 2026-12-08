@@ -1,6 +1,6 @@
 //! 活动录制合并、尾段回补、会话快照退出落盘与轮询节奏决策。
 
-use crate::{activity_clock, monitor, AppState};
+use crate::{monitor, AppState};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use work_review_core::config::AppConfig;
@@ -87,10 +87,22 @@ pub(crate) fn resolve_previous_activity_to_backfill(
     previous_browser_url: Option<&str>,
     previous_window_title: Option<&str>,
 ) -> Option<work_review_core::database::Activity> {
-    let previous_app_name = previous_app_name?;
-
     let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    resolve_previous_activity_in_state(
+        &state_guard,
+        previous_app_name,
+        previous_browser_url,
+        previous_window_title,
+    )
+}
 
+fn resolve_previous_activity_in_state(
+    state_guard: &AppState,
+    previous_app_name: Option<&str>,
+    previous_browser_url: Option<&str>,
+    previous_window_title: Option<&str>,
+) -> Option<work_review_core::database::Activity> {
+    let previous_app_name = previous_app_name?;
     if let Some(previous_url) = previous_browser_url.filter(|url| !url.is_empty()) {
         state_guard
             .database
@@ -140,6 +152,28 @@ pub(crate) fn persist_previous_activity_backfill(
         return None;
     }
 
+    let previous_app_name = previous_app_name
+        .or_else(|| previous_activity.map(|activity| activity.app_name.as_str()))?
+        .trim();
+    if previous_app_name.is_empty() {
+        return None;
+    }
+    let previous_window_title = previous_window_title
+        .or_else(|| previous_activity.map(|activity| activity.window_title.as_str()))
+        .unwrap_or("");
+    let previous_browser_url = previous_browser_url
+        .or_else(|| previous_activity.and_then(|activity| activity.browser_url.as_deref()))
+        .filter(|url| !url.is_empty());
+    let privacy_action = privacy_filter.check_privacy_full(
+        previous_app_name,
+        previous_window_title,
+        previous_browser_url,
+    );
+    if privacy_action == work_review_core::privacy::PrivacyAction::Skip {
+        log::debug!("上一应用回补跳过(隐私): {previous_app_name}");
+        return None;
+    }
+
     if let Some(previous_activity) = previous_activity {
         let previous_id = previous_activity.id?;
 
@@ -165,23 +199,6 @@ pub(crate) fn persist_previous_activity_backfill(
                 None
             }
         };
-    }
-
-    let previous_app_name = previous_app_name?.trim();
-    if previous_app_name.is_empty() {
-        return None;
-    }
-
-    let previous_window_title = previous_window_title.unwrap_or("");
-    let previous_browser_url = previous_browser_url.filter(|url| !url.is_empty());
-    let privacy_action = privacy_filter.check_privacy_full(
-        previous_app_name,
-        previous_window_title,
-        previous_browser_url,
-    );
-    if privacy_action == work_review_core::privacy::PrivacyAction::Skip {
-        log::debug!("上一应用回补跳过(隐私): {previous_app_name}");
-        return None;
     }
 
     let classification = crate::resolve_activity_classification(
@@ -230,37 +247,6 @@ pub(crate) fn persist_previous_activity_backfill(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn backfill_previous_activity_if_needed(
-    state: &Arc<Mutex<AppState>>,
-    previous_activity: Option<&work_review_core::database::Activity>,
-    previous_app_name: Option<&str>,
-    previous_window_title: Option<&str>,
-    previous_browser_url: Option<&str>,
-    duration_delta: i64,
-    current_timestamp: i64,
-    current_app_name: &str,
-) -> bool {
-    if duration_delta <= 0 {
-        return true;
-    }
-
-    let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    persist_previous_activity_backfill(
-        &state_guard.database,
-        &state_guard.config,
-        &state_guard.privacy_filter,
-        previous_activity,
-        previous_app_name,
-        previous_window_title,
-        previous_browser_url,
-        duration_delta,
-        current_timestamp,
-        current_app_name,
-    )
-    .is_some()
-}
-
 pub(crate) fn recording_loop_decision(
     is_recording: bool,
     is_paused: bool,
@@ -284,6 +270,7 @@ pub(crate) fn recording_loop_decision(
 /// 进行中的录制会话快照，用于在应用退出（ExitRequested / Exit）时落盘尚未结算的尾段时长。
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveRecordingSession {
+    pub(crate) data_epoch: u64,
     pub(crate) app_name: String,
     pub(crate) window_title: String,
     pub(crate) browser_url: Option<String>,
@@ -302,41 +289,73 @@ pub(crate) fn update_active_recording_session_snapshot(snapshot: Option<ActiveRe
     }
 }
 
-/// 进程退出时将当前进行中的活动尾段回补落盘，避免最后一段活跃时长在关闭应用时丢失。
-pub(crate) fn flush_active_recording_session_on_exit(state: &Arc<Mutex<AppState>>) {
-    let snapshot = ACTIVE_RECORDING_SESSION
+pub(crate) fn observe_active_recording_session(
+    state: &AppState,
+    mut snapshot: ActiveRecordingSession,
+    awaiting_first_commit: bool,
+) -> i64 {
+    let mut guard = ACTIVE_RECORDING_SESSION
         .lock()
-        .ok()
-        .and_then(|mut guard| guard.take());
-    let Some(session) = snapshot else {
-        return;
+        .unwrap_or_else(|e| e.into_inner());
+    if awaiting_first_commit {
+        if let Some(previous) = guard.as_ref() {
+            if previous.data_epoch == snapshot.data_epoch
+                && previous.app_name == snapshot.app_name
+                && previous.window_title == snapshot.window_title
+                && previous.browser_url == snapshot.browser_url
+                && !previous.is_idle
+                && !snapshot.is_idle
+            {
+                snapshot.last_capture_time = previous.last_capture_time;
+            } else {
+                persist_observed_tail(state, previous, "首次落库前切换");
+            }
+        }
+    }
+    let duration = if snapshot.is_idle {
+        0
+    } else {
+        snapshot
+            .last_observed_instant
+            .saturating_duration_since(snapshot.last_capture_time)
+            .as_secs() as i64
     };
-    if session.is_idle {
-        return;
+    *guard = Some(snapshot);
+    duration
+}
+
+// 调用者持有 AppState 锁，使落库与结算游标推进不可被暂停/维护/退出拆开。
+pub(crate) fn account_active_recording_session(state: &AppState, accounted_at: std::time::Instant) {
+    if let Some(session) = ACTIVE_RECORDING_SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .filter(|session| session.data_epoch == state.data_epoch)
+    {
+        session.last_capture_time = session.last_capture_time.max(accounted_at);
+    }
+}
+
+pub(crate) fn persist_observed_tail(
+    state: &AppState,
+    session: &ActiveRecordingSession,
+    reason: &str,
+) -> Option<i64> {
+    if state.is_data_maintenance || session.data_epoch != state.data_epoch || session.is_idle {
+        return None;
     }
     let tail_duration = session
         .last_observed_instant
         .saturating_duration_since(session.last_capture_time)
         .as_secs() as i64;
     if tail_duration <= 0 {
-        return;
+        return None;
     }
-    let can_persist = {
-        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.privacy_filter.check_privacy_full(
-            &session.app_name,
-            &session.window_title,
-            session.browser_url.as_deref(),
-        ) != work_review_core::privacy::PrivacyAction::Skip
-    };
-    if !can_persist {
-        return;
-    }
-    let previous = resolve_previous_activity_to_backfill(
+    let previous = resolve_previous_activity_in_state(
         state,
-        Some(session.app_name.as_str()),
+        Some(&session.app_name),
         session.browser_url.as_deref(),
-        Some(session.window_title.as_str()),
+        Some(&session.window_title),
     )
     .filter(|activity| {
         should_merge_observed_tail(
@@ -345,16 +364,33 @@ pub(crate) fn flush_active_recording_session_on_exit(state: &Arc<Mutex<AppState>
             tail_duration,
         )
     });
-    backfill_previous_activity_if_needed(
-        state,
+    persist_previous_activity_backfill(
+        &state.database,
+        &state.config,
+        &state.privacy_filter,
         previous.as_ref(),
-        Some(session.app_name.as_str()),
-        Some(session.window_title.as_str()),
+        Some(&session.app_name),
+        Some(&session.window_title),
         session.browser_url.as_deref(),
         tail_duration,
         session.last_observed_timestamp,
-        "应用退出",
-    );
+        reason,
+    )
+}
+
+pub(crate) fn flush_active_recording_session(state: &Arc<Mutex<AppState>>, reason: &str) {
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = ACTIVE_RECORDING_SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(session) = snapshot {
+        persist_observed_tail(&guard, &session, reason);
+    }
+}
+
+pub(crate) fn flush_active_recording_session_on_exit(state: &Arc<Mutex<AppState>>) {
+    flush_active_recording_session(state, "应用退出");
 }
 
 /// 统一在重置录制会话（暂停、锁屏、采样中断、窗口查询失败、系统/瞬态窗口）前，
@@ -367,50 +403,10 @@ pub(crate) fn flush_observed_tail_and_reset(
     last_browser_url: &mut Option<String>,
     last_capture_time: &mut std::time::Instant,
     overlay_sessions: &mut std::collections::HashMap<String, (i64, std::time::Instant)>,
-    observed_sample: activity_clock::Sample,
-    is_currently_idle: bool,
     reason: &str,
     now: std::time::Instant,
 ) {
-    let tail_duration = observed_sample
-        .instant
-        .saturating_duration_since(*last_capture_time)
-        .as_secs() as i64;
-    let can_persist_tail = tail_duration > 0 && !is_currently_idle && {
-        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        last_app_name.as_deref().is_some_and(|name| {
-            guard.privacy_filter.check_privacy_full(
-                name,
-                last_window_title.as_deref().unwrap_or(""),
-                last_browser_url.as_deref(),
-            ) != work_review_core::privacy::PrivacyAction::Skip
-        })
-    };
-    if can_persist_tail {
-        let previous = resolve_previous_activity_to_backfill(
-            state,
-            last_app_name.as_deref(),
-            last_browser_url.as_deref(),
-            last_window_title.as_deref(),
-        )
-        .filter(|activity| {
-            should_merge_observed_tail(
-                activity.timestamp,
-                observed_sample.timestamp(),
-                tail_duration,
-            )
-        });
-        backfill_previous_activity_if_needed(
-            state,
-            previous.as_ref(),
-            last_app_name.as_deref(),
-            last_window_title.as_deref(),
-            last_browser_url.as_deref(),
-            tail_duration,
-            observed_sample.timestamp(),
-            reason,
-        );
-    }
+    flush_active_recording_session(state, reason);
 
     reset_recording_session(
         last_app_name,

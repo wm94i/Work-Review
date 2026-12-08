@@ -1200,6 +1200,8 @@ mod tests {
         let data_dir = std::env::temp_dir().join(format!("report-test-{}", uuid::Uuid::new_v4()));
         Arc::new(Mutex::new(AppState {
             config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            data_epoch: 0,
+            is_data_maintenance: false,
             database: work_review_core::database::Database::new(Path::new(":memory:")).unwrap(),
             privacy_filter: work_review_core::privacy::PrivacyFilter::from_config(&config.privacy),
             screenshot_service: crate::screenshot::ScreenshotService::new(

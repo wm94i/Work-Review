@@ -58,10 +58,7 @@ fn main() {
         let data_dir = dirs::data_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("work-review");
-        data_dir
-            .join("work_review.db")
-            .to_string_lossy()
-            .to_string()
+        data_dir.join("workreview.db").to_string_lossy().to_string()
     });
 
     let config_path = std::env::var("WORK_REVIEW_CONFIG_PATH")

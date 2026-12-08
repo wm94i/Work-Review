@@ -1,6 +1,9 @@
 <script module lang="ts">
   // 动态开场提示按 "日期|语言|模型" 跨挂载缓存，避免每次切回助手页都重复调用大模型
   const dynamicPromptCache = new Map<string, string[]>();
+  // 同一份旧缓存跨挂载只导入一次；后台导入不拥有后来创建的会话。
+  const legacyMessageImports = new WeakMap<object, Promise<number>>();
+  const legacyMessageImportRetries = new WeakMap<object, () => Promise<number>>();
 </script>
 
 <script lang="ts">
@@ -112,6 +115,8 @@
     sending: false,
     sendingRequestId: null,
     conversationId: null,
+    deletingConversation: null,
+    deletedConversationIds: [],
   };
   let unsubscribeAssistant: () => void = () => {};
   let destroyed = false;
@@ -194,6 +199,7 @@
 
   onMount(async () => {
     unsubscribeAssistant = assistantStore.subscribe((state) => {
+      if (clearDeletedConversation()) return;
       assistantState = state;
       const nextMessages = state.messages || [];
       const previousCount = messages.length;
@@ -530,17 +536,32 @@
     }
   }
 
+  function clearDeletedConversation(): boolean {
+    const state = get(assistantStore);
+    if (destroyed || state.conversationId == null || !state.deletedConversationIds.includes(state.conversationId)) return false;
+    assistantStore.setConversation(null, []);
+    return true;
+  }
+
+  function isConversationUnavailable(id: number | null): boolean {
+    const state = get(assistantStore);
+    return id != null && (state.deletingConversation?.conversationId === id || state.deletedConversationIds.includes(id));
+  }
+
   async function clearConversation() {
     if (sending) return;
-    if (get(assistantStore).sending) return;
+    if (destroyed || get(assistantStore).sending) return;
     switchConvSeq += 1;
     // "新对话"：不删除旧会话，只解绑并清空当前视图；下次发送时自动落库新会话
     assistantStore.setConversation(null, []);
     error = null;
     refreshStarterPrompts();
     void refreshDynamicPrompts();
+    const seq = switchConvSeq;
     await tick();
+    if (destroyed || seq !== switchConvSeq) return;
     await scrollToBottom('auto', 2);
+    if (destroyed || seq !== switchConvSeq) return;
     composer?.focus();
     loadConversations();
   }
@@ -550,6 +571,10 @@
   let showConversationList = false;
   let switchConvSeq = 0;
   $: conversationId = assistantState.conversationId ?? null;
+  $: conversationUnavailable = conversationId != null && (
+    assistantState.deletingConversation?.conversationId === conversationId
+    || assistantState.deletedConversationIds.includes(conversationId)
+  );
 
   function openConversationDrawer() {
     showConversationList = true;
@@ -596,10 +621,13 @@
 
   async function loadConversations() {
     try {
-      conversations = await invoke<AssistantConversation[]>('list_assistant_conversations', { limit: 30 });
+      const rows = await invoke<AssistantConversation[]>('list_assistant_conversations', { limit: 30 });
+      if (destroyed) return;
+      const state = get(assistantStore);
+      conversations = rows.filter((row) => !state.deletedConversationIds.includes(row.id));
     } catch (e) {
       console.warn('加载助手会话列表失败:', e);
-      conversations = [];
+      if (!destroyed) conversations = [];
     }
   }
 
@@ -639,12 +667,12 @@
   }
 
   async function switchConversation(id: number) {
-    if (sending || get(assistantStore).sending) return;
+    if (destroyed || sending || get(assistantStore).sending || isConversationUnavailable(id)) return;
     const seq = ++switchConvSeq;
     showConversationList = false;
     try {
       const rows = await invoke<StoredAssistantMessage[]>('get_assistant_messages', { conversationId: id });
-      if (seq !== switchConvSeq || destroyed || get(assistantStore).sending) return;
+      if (seq !== switchConvSeq || destroyed || get(assistantStore).sending || isConversationUnavailable(id)) return;
       assistantStore.setConversation(id, rows.map(storedMessageToUiMessage));
       error = null;
       await tick();
@@ -657,27 +685,33 @@
 
   async function deleteConversation(id: number) {
     if (sending) return;
-    if (get(assistantStore).sending) return;
+    if (destroyed) return;
+    const operation = assistantStore.beginDeletingConversation(id);
+    if (!operation) return;
     switchConvSeq += 1;
     try {
       await invoke('delete_assistant_conversation', { conversationId: id });
-      if (conversationId === id) {
-        assistantStore.setConversation(null, []);
-      }
-      await loadConversations();
+      if (get(assistantStore).deletingConversation !== operation) return;
+      // 全局只记录删除结果；当前视图由仍存活的订阅者按最新会话清理。
+      assistantStore.finishDeletingConversation(operation, true);
+      if (!destroyed) await loadConversations();
     } catch (e) {
       console.warn('删除会话失败:', e);
+    } finally {
+      assistantStore.finishDeletingConversation(operation, false);
     }
   }
 
   /** 确保当前对话已落库；返回会话 id（失败时返回 null，不阻塞聊天）。 */
   async function ensureConversation(firstQuestion: string): Promise<number | null> {
-    if (conversationId != null) return conversationId;
+    const state = get(assistantStore);
+    if (state.conversationId != null) return state.conversationId;
     try {
       const title = String(firstQuestion || '').slice(0, 24) || t('ask.newConversation');
       const id = await invoke<number>('create_assistant_conversation', { title });
+      if (get(assistantStore).sendingRequestId !== state.sendingRequestId) return null;
       assistantStore.setConversationId(id);
-      loadConversations();
+      if (!destroyed) loadConversations();
       return id;
     } catch (e) {
       console.warn('创建会话失败（本轮仅内存保存）:', e);
@@ -692,6 +726,8 @@
     assistantMessage: AssistantMessage | undefined,
   ): Promise<void> {
     if (convId == null || !assistantMessage) return;
+    const state = get(assistantStore);
+    if (state.deletingConversation?.conversationId === convId || state.deletedConversationIds.includes(convId)) return;
     try {
       const digest = (assistantMessage.steps || [])
         .filter((s) => s.status === 'done')
@@ -710,27 +746,59 @@
 
   /** 一次性迁移：DB 无会话且 localStorage 有历史 → 导入为一个会话。 */
   async function migrateLegacyMessagesIfNeeded() {
-    try {
-      if (conversations.length > 0 || !messages.length) return;
-      const legacy = messages.filter(
-        (m) => (m.role === 'user' || m.role === 'assistant') && !m.streaming && m.content
-      );
-      if (!legacy.length) return;
-      const id = await invoke<number>('create_assistant_conversation', {
-        title: t('ask.importedConversation'),
-      });
-      for (const m of legacy) {
-        await invoke('append_assistant_message', {
-          conversationId: id,
-          role: m.role,
-          content: m.content,
-          toolDigest: null,
-          modelName: m.modelName || null,
-        });
+    const snapshot = get(assistantStore);
+    if (destroyed || switchConvSeq !== 0 || snapshot.sending || snapshot.deletingConversation || snapshot.conversationId != null) return;
+    const seq = switchConvSeq;
+    // 重挂载必须重新等待同一快照的导入，即使它已经在 DB 中创建了会话。
+    let migration = legacyMessageImports.get(snapshot.messages);
+    if (!migration) {
+      let retry = legacyMessageImportRetries.get(snapshot.messages);
+      if (!retry) {
+        if (conversations.length > 0) return;
+        const legacy = snapshot.messages.filter(
+          (m) => (m.role === 'user' || m.role === 'assistant') && !m.streaming && m.content
+        );
+        if (!legacy.length) return;
+        let id: number | null = null;
+        let nextMessage = 0;
+        // 写入失败保留已确认的进度，重试不重复建会话或重写前面的消息。
+        retry = async () => {
+          id ??= await invoke<number>('create_assistant_conversation', {
+            title: t('ask.importedConversation'),
+          });
+          for (; nextMessage < legacy.length; nextMessage += 1) {
+            if (isConversationUnavailable(id)) throw new Error('Legacy import conversation is unavailable');
+            const m = legacy[nextMessage];
+            await invoke('append_assistant_message', {
+              conversationId: id,
+              role: m.role,
+              content: m.content,
+              toolDigest: null,
+              modelName: m.modelName || null,
+            });
+          }
+          return id;
+        };
+        legacyMessageImportRetries.set(snapshot.messages, retry);
       }
-      assistantStore.setConversationId(id);
-      await loadConversations();
+      migration = retry();
+      legacyMessageImports.set(snapshot.messages, migration);
+    }
+    try {
+      const id = await migration;
+      legacyMessageImportRetries.delete(snapshot.messages);
+      const current = get(assistantStore);
+      if (
+        !destroyed && seq === switchConvSeq
+        && legacyMessageImports.get(snapshot.messages) === migration
+        && current.conversationId == null && !current.sending && !current.deletingConversation
+        && current.messages === snapshot.messages && !isConversationUnavailable(id)
+      ) {
+        assistantStore.setConversationId(id);
+      }
+      if (!destroyed) await loadConversations();
     } catch (e) {
+      if (legacyMessageImports.get(snapshot.messages) === migration) legacyMessageImports.delete(snapshot.messages);
       console.warn('迁移历史对话失败:', e);
     }
   }
@@ -786,7 +854,8 @@
 
   async function submitQuestion(question = input) {
     const trimmed = question.trim();
-    if (!trimmed || sending || get(assistantStore).sending) return;
+    const current = get(assistantStore);
+    if (destroyed || !trimmed || sending || current.sending || isConversationUnavailable(current.conversationId)) return;
 
     // 用户主动发送 → 强制切回底部跟随模式，并使在途会话切换失效
     switchConvSeq += 1;
@@ -1150,7 +1219,7 @@
               <button
                 class="ask-starter-card"
                 on:click={() => submitQuestion(prompt)}
-                disabled={sending}
+                disabled={sending || conversationUnavailable}
               >
                 <span>{prompt}</span>
               </button>
@@ -1387,7 +1456,7 @@
               type="button"
               class="ask-send-button"
               on:click={() => submitQuestion()}
-              disabled={!input.trim()}
+              disabled={!input.trim() || conversationUnavailable}
               aria-label={t('ask.sendMessage')}
               title={t('ask.sendMessage')}
             >
@@ -1449,7 +1518,7 @@
             <button
               type="button"
               class="min-w-0 flex-1 text-start disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={sending}
+              disabled={sending || assistantState.deletingConversation?.conversationId === conv.id || assistantState.deletedConversationIds.includes(conv.id)}
               on:click={() => switchConversation(conv.id)}
             >
               <span class="block truncate text-[13px] font-medium text-slate-700 dark:text-[#c9d1d9]">{displayConversationTitle(conv.title)}</span>
@@ -1459,7 +1528,7 @@
               type="button"
               class="ask-history-delete"
               on:click|stopPropagation={() => deleteConversation(conv.id)}
-              disabled={sending}
+              disabled={sending || assistantState.deletingConversation != null || assistantState.deletedConversationIds.includes(conv.id)}
               aria-label={t('ask.deleteConversation')}
               title={t('ask.deleteConversation')}
             >

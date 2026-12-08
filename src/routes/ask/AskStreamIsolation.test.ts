@@ -71,6 +71,6 @@ test('Ask 生成期间禁止清空或删除会话，但仍允许打开历史抽�
   assert.match(deleteConversation, /if \(sending\) return;/);
   assert.match(headerNewButton, /disabled=\{sending \|\| \(!hasConversation && conversationId == null\)\}/);
   assert.match(drawerNewButton, /disabled=\{sending\}/);
-  assert.match(deleteButton, /disabled=\{sending\}/);
+  assert.match(deleteButton, /disabled=\{sending \|\| assistantState\.deletingConversation != null/);
   assert.doesNotMatch(askSource, /class="ask-header-action ask-header-history"[\s\S]{0,240}disabled=\{sending\}/);
 });

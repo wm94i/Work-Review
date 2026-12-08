@@ -466,6 +466,8 @@ type ExpectedAssistantMessage = {
   [key: string]: unknown;
 };
 
+type ExpectedAssistantConversationDeletion = { readonly conversationId: number };
+
 type ExpectedAssistantState = {
   messages: ExpectedAssistantMessage[];
   selectedModelId: string;
@@ -473,6 +475,8 @@ type ExpectedAssistantState = {
   sending: boolean;
   sendingRequestId: string | null;
   conversationId: number | null;
+  deletingConversation: ExpectedAssistantConversationDeletion | null;
+  deletedConversationIds: number[];
 };
 
 type ExpectedAssistantMessageUpdater = (
@@ -499,6 +503,8 @@ type ExpectedAssistantStore = {
     messages: ExpectedAssistantMessageInput[] | null | undefined,
   ) => void;
   setConversationId: (conversationId: number | null | undefined) => void;
+  beginDeletingConversation: (conversationId: number) => ExpectedAssistantConversationDeletion | null;
+  finishDeletingConversation: (operation: ExpectedAssistantConversationDeletion, deleted: boolean) => void;
   beginSending: (requestId: string) => void;
   finishSending: (requestId: string) => void;
   updateLastStreaming: (updater: ExpectedAssistantMessageUpdater) => void;

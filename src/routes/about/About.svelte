@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { get } from 'svelte/store';
   import { invoke } from '@tauri-apps/api/core';
   import { open } from '@tauri-apps/plugin-shell';
   import { getVersion } from '@tauri-apps/api/app';
@@ -104,12 +105,16 @@
     isSponsorshipOpen = false;
   }
 
+  function openCachedUpdateManually() {
+    const cached = get(updaterStore).availableUpdate;
+    if (!cached?.available || (cached.prerelease && !includePrerelease)) return;
+    // 网络检查失败后只保留发布页入口，不能沿用缓存的安装就绪状态。
+    openUpdateModal({ ...cached, autoUpdateReady: false });
+  }
+
   async function checkForUpdates() {
     if (isCheckingUpdate || isSavingUpdateSettings) return;
-    if (availableUpdate) {
-      openUpdateModal(availableUpdate);
-      return;
-    }
+    // 缓存仅用于提醒；显式点击始终重新检查，以刷新版本和网络恢复后的安装就绪状态。
     if (updateStatusTimer !== null) {
       clearTimeout(updateStatusTimer);
       updateStatusTimer = null;
@@ -131,10 +136,13 @@
 
       if ('available' in result && !result.available) {
         setAvailableUpdate(null);
+      } else if ('error' in result) {
+        openCachedUpdateManually();
       }
     } catch (e) {
       console.error('检查更新失败:', e);
       updateStatus = t('updater.failed');
+      openCachedUpdateManually();
     } finally {
       isCheckingUpdate = false;
       if (updateStatus) {

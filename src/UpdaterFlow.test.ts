@@ -10,13 +10,16 @@ async function readCommandsSource() {
   return parts.join('\n');
 }
 
-test('后端检查更新应优先验证当前平台存在可安装更新包', async () => {
+test('后端检查更新应验证当前平台安装清单且不能仅凭清单标记自动安装就绪', async () => {
   const source = await readCommandsSource();
 
   assert.match(source, /check_installable_update/);
   assert.match(source, /\.updater_builder\(\)/);
   assert.match(source, /match updater\.check\(\)\.await/);
-  assert.match(source, /auto_update_ready: true/);
+  const candidateCheck = source.slice(source.indexOf('async fn check_installable_update('), source.indexOf('impl Default for UpdateSettings'));
+  assert.match(candidateCheck, /auto_update_ready: false/);
+  assert.doesNotMatch(candidateCheck, /auto_update_ready: true/);
+  assert.match(source, /fn confirm_candidate_readiness\(/);
 });
 
 test('插件检查与下载必须共用连接及读超时配置而不限制总下载时长', async () => {

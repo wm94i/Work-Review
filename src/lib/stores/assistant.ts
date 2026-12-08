@@ -63,6 +63,10 @@ export interface AssistantMessage extends AssistantMessageInput {
   streaming: boolean;
 }
 
+export interface AssistantConversationDeletion {
+  readonly conversationId: number;
+}
+
 export interface AssistantState {
   messages: AssistantMessage[];
   selectedModelId: string;
@@ -70,6 +74,8 @@ export interface AssistantState {
   sending: boolean;
   sendingRequestId: string | null;
   conversationId: number | null;
+  deletingConversation: AssistantConversationDeletion | null;
+  deletedConversationIds: number[];
 }
 
 export type AssistantMessageUpdater = (
@@ -93,6 +99,8 @@ export interface AssistantStore extends Readable<AssistantState> {
     messages: AssistantMessageInput[] | null | undefined,
   ) => void;
   setConversationId: (conversationId: number | null | undefined) => void;
+  beginDeletingConversation: (conversationId: number) => AssistantConversationDeletion | null;
+  finishDeletingConversation: (operation: AssistantConversationDeletion, deleted: boolean) => void;
   beginSending: (requestId: string) => void;
   finishSending: (requestId: string) => void;
   updateLastStreaming: (updater: AssistantMessageUpdater) => void;
@@ -112,6 +120,8 @@ const DEFAULT_STATE: AssistantState = {
   sendingRequestId: null,
   // 当前会话在 SQLite 中的 id（P3 持久化）；null = 尚未落库的新对话
   conversationId: null,
+  deletingConversation: null,
+  deletedConversationIds: [],
 };
 
 function genId(): string {
@@ -278,6 +288,8 @@ function loadState(): AssistantState {
       hasUserSelectedModel: Boolean(persisted.hasUserSelectedModel),
       sending: false,
       sendingRequestId: null,
+      deletingConversation: null,
+      deletedConversationIds: [],
       conversationId:
         typeof persisted.conversationId === 'number' ? persisted.conversationId : null,
     };
@@ -293,7 +305,12 @@ function persistState(state: AssistantState): void {
   }
 
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const { deletingConversation, deletedConversationIds, ...persisted } = state;
+    if (persisted.conversationId != null && deletedConversationIds.includes(persisted.conversationId)) {
+      persisted.conversationId = null;
+      persisted.messages = [];
+    }
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
   } catch (error) {
     console.warn('保存助手会话缓存失败:', error);
   }
@@ -354,6 +371,26 @@ function createAssistantStore(): AssistantStore {
         ...state,
         conversationId: typeof conversationId === 'number' ? conversationId : null,
       })),
+    beginDeletingConversation: (conversationId) => {
+      let operation: AssistantConversationDeletion | null = null;
+      update((state) => {
+        if (state.sending || state.deletingConversation || state.deletedConversationIds.includes(conversationId)) return state;
+        operation = { conversationId };
+        return { ...state, deletingConversation: operation };
+      });
+      return operation;
+    },
+    finishDeletingConversation: (operation, deleted) =>
+      update((state) => {
+        if (state.deletingConversation !== operation) return state;
+        return {
+          ...state,
+          deletingConversation: null,
+          deletedConversationIds: deleted
+            ? [...state.deletedConversationIds, operation.conversationId]
+            : state.deletedConversationIds,
+        };
+      }),
     beginSending: (requestId) =>
       update((state) => ({
         ...state,

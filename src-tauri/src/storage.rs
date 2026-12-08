@@ -55,8 +55,12 @@ impl StorageManager {
         self.config = config;
     }
 
-    /// 执行清理任务
-    pub fn cleanup(&self, database: &Database) -> Result<CleanupResult> {
+    // 要求维护守卫，防止清理跨越数据目录替换。
+    pub(crate) fn cleanup(
+        &self,
+        database: &Database,
+        _maintenance_guard: &crate::commands::DataMaintenanceGuard,
+    ) -> Result<CleanupResult> {
         // 元数据清理须由用户显式开启；先完成数据库事务，失败时不继续删文件。
         self.cleanup_old_metadata(database)?;
 
@@ -328,6 +332,10 @@ mod tests {
 
     #[test]
     fn 删除截图目录时应先清空本地路径并保留远程地址() {
+        let _serial = crate::commands::DATA_MAINTENANCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let maintenance = crate::commands::try_acquire_data_maintenance_lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "work-review-screenshot-cleanup-{}",
             uuid::Uuid::new_v4()
@@ -365,7 +373,9 @@ mod tests {
             screenshot_retention_days: 1,
             ..StorageConfig::default()
         };
-        StorageManager::new(&dir, config).cleanup(&db).unwrap();
+        StorageManager::new(&dir, config)
+            .cleanup(&db, &maintenance)
+            .unwrap();
 
         let activity = db.get_activity_by_id(activity_id).unwrap().unwrap();
         assert!(activity.screenshot_path.is_empty());
@@ -380,6 +390,10 @@ mod tests {
 
     #[test]
     fn 元数据清理须显式开启且保留边界日期与永久保留数据() {
+        let _serial = crate::commands::DATA_MAINTENANCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let maintenance = crate::commands::try_acquire_data_maintenance_lock().unwrap();
         let dir =
             std::env::temp_dir().join(format!("work-review-retention-{}", uuid::Uuid::new_v4()));
         let db = Database::new(&dir.join("test.db")).unwrap();
@@ -413,7 +427,7 @@ mod tests {
         let mut config = StorageConfig::default();
         let mut manager = StorageManager::new(&dir, config.clone());
 
-        manager.cleanup(&db).unwrap();
+        manager.cleanup(&db, &maintenance).unwrap();
         assert!(
             db.get_activity_by_id(old_id).unwrap().is_some(),
             "升级后默认不得自动删除历史"
@@ -421,7 +435,7 @@ mod tests {
         config.metadata_cleanup_enabled = true;
         config.metadata_retention_days = 0;
         manager.update_config(config.clone());
-        manager.cleanup(&db).unwrap();
+        manager.cleanup(&db, &maintenance).unwrap();
         assert!(
             db.get_activity_by_id(old_id).unwrap().is_some(),
             "0 表示永久保留"
@@ -430,18 +444,18 @@ mod tests {
         config.metadata_retention_days = u32::MAX;
         manager.update_config(config.clone());
         assert!(
-            manager.cleanup(&db).is_err(),
+            manager.cleanup(&db, &maintenance).is_err(),
             "非法保留天数应安全失败，不得误删或panic"
         );
         assert!(db.get_activity_by_id(old_id).unwrap().is_some());
 
         config.metadata_retention_days = 30;
         manager.update_config(config);
-        manager.cleanup(&db).unwrap();
+        manager.cleanup(&db, &maintenance).unwrap();
         assert!(db.get_activity_by_id(old_id).unwrap().is_none());
         assert!(db.get_activity_by_id(boundary_id).unwrap().is_some());
         assert!(db.get_activity_by_id(recent_id).unwrap().is_some());
-        manager.cleanup(&db).unwrap();
+        manager.cleanup(&db, &maintenance).unwrap();
         assert!(db.get_activity_by_id(recent_id).unwrap().is_some());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();

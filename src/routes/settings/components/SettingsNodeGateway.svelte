@@ -106,7 +106,7 @@
   let tgStatusPollId: ReturnType<typeof setInterval> | null = null;
   let wecomStatusPollId: ReturnType<typeof setInterval> | null = null;
 
-  $: mcpDbPath = dataDir ? `${dataDir}/work_review.db` : '';
+  $: mcpDbPath = dataDir ? `${dataDir}/workreview.db` : '';
   $: mcpConfigPath = dataDir ? `${dataDir}/config.json` : '';
   $: mcpConfigJson = JSON.stringify({
     mcpServers: {

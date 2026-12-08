@@ -67,6 +67,343 @@ test.afterEach(() => {
   expect(pageErrors).toEqual([]);
 });
 
+test('MCP 配置复制使用桌面数据库文件名，开关后仍保持一致', async ({ page }) => {
+  await page.goto('/#/settings');
+  await page.locator('[data-settings-nav="node"]').click();
+  const panel = page.locator('[data-settings-section="node"]');
+  await expect(panel.locator('pre')).toContainText('/workreview.db');
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => { document.body.dataset.copiedMcpConfig = text; } },
+    });
+  });
+  await panel.getByRole('button', { name: '复制配置', exact: true }).click();
+  const copied = await page.evaluate(() => JSON.parse(document.body.dataset.copiedMcpConfig || '{}'));
+  expect(copied.mcpServers['work-review'].env.WORK_REVIEW_DB_PATH).toBe(
+    '/Users/demo/Library/Application Support/Work Review/workreview.db',
+  );
+  const toggle = panel.getByRole('switch', { name: 'MCP Server', exact: true });
+  await toggle.click();
+  await expect(panel.locator('pre')).toHaveCount(0);
+  await expect(toggle).toBeEnabled();
+  await toggle.click();
+  await expect(panel.locator('pre')).toContainText('/workreview.db');
+});
+
+test('关于页离线时保留缓存手动发布页，网络恢复后重新检查安装状态', async ({ page }) => {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    let checks = 0;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'check_github_update') {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        checks += 1;
+        if (checks === 2) throw new Error('network down');
+        return {
+          currentVersion: '1.2.3', latestVersion: '1.2.4', available: checks < 4,
+          autoUpdateReady: true, prerelease: false,
+          releaseUrl: 'https://github.com/wm94i/Work-Review/releases/tag/v1.2.4',
+          body: '- 合成更新说明', source: 'github.com',
+        };
+      }
+      if (command === 'get_runtime_platform') return 'windows';
+      if (command === 'plugin:shell|open') {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        return null;
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/about');
+  await page.getByRole('button', { name: '检查更新', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('button', { name: '更新并重启', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '稍后再说', exact: true }).first().click();
+  await page.goto('/#/settings');
+  await page.goto('/#/about');
+  await page.getByRole('button', { name: /更新 v1\.2\.4/ }).click();
+  await dialog.getByRole('button', { name: '我知道了', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: '打开发布页', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '更新并重启', exact: true })).toHaveCount(0);
+  await dialog.getByRole('button', { name: '打开发布页', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole('button', { name: /更新 v1\.2\.4/ }).click();
+  await expect(dialog.getByRole('button', { name: '更新并重启', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '稍后再说', exact: true }).first().click();
+  await page.getByRole('button', { name: /更新 v1\.2\.4/ }).click();
+  await expect(page.getByRole('button', { name: '检查更新', exact: true })).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  const calls = await page.evaluate(() => window.__UI_NATIVE_CALLS__);
+  expect(calls.filter(call => call.command === 'check_github_update')).toHaveLength(4);
+  expect(calls.filter(call => call.command === 'plugin:shell|open')).toEqual([
+    { command: 'plugin:shell|open', args: { path: 'https://github.com/wm94i/Work-Review/releases/tag/v1.2.4', with: undefined } },
+  ]);
+  expect(calls.some(call => ['download_and_install_github_update', 'quit_app_for_update'].includes(call.command))).toBe(false);
+});
+
+test('助手删除等待跨页面生效，迟到结果不清除新会话且回答仍持久化', async ({ page }) => {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    let deleted = false;
+    const deletion = new Promise<void>(resolve => window.addEventListener('finish-test-deletion', () => resolve(), { once: true }));
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (['list_assistant_conversations', 'get_assistant_messages', 'delete_assistant_conversation', 'create_assistant_conversation', 'chat_work_assistant', 'append_assistant_round'].includes(command)) {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        if (command === 'list_assistant_conversations') return deleted ? [] : [{ id: 7, title: '待删除合成会话', messageCount: 1 }];
+        if (command === 'get_assistant_messages') return [{ role: 'user', content: '原会话问题' }];
+        if (command === 'delete_assistant_conversation') { await deletion; deleted = true; return null; }
+        if (command === 'create_assistant_conversation') return 20;
+        if (command === 'chat_work_assistant') return { answer: '新会话完整回答', usedAi: false };
+        return null;
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/ask');
+  await page.getByRole('button', { name: '历史会话', exact: true }).click();
+  const history = page.getByRole('dialog', { name: '历史会话', exact: true });
+  await history.getByRole('button', { name: /待删除合成会话/ }).click();
+  await expect(page.locator('.ask-chat-scroll')).toContainText('原会话问题');
+  await page.getByRole('button', { name: '历史会话', exact: true }).click();
+  await history.getByRole('button', { name: '删除会话', exact: true }).click();
+  await expect(history.getByRole('button', { name: '删除会话', exact: true })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.locator('textarea').fill('不得写入待删除会话');
+  await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeDisabled();
+  await page.locator('textarea').press('Enter');
+  await page.goto('/#/settings');
+  await page.goto('/#/ask');
+  await page.locator('textarea').fill('重进仍不得写入待删除会话');
+  await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeDisabled();
+  expect(await page.evaluate(() => window.__UI_NATIVE_CALLS__.some(call => call.command === 'chat_work_assistant'))).toBe(false);
+  await page.getByRole('button', { name: '新对话', exact: true }).click();
+  await page.locator('textarea').fill('新会话问题');
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await expect(page.locator('.ask-chat-scroll')).toContainText('新会话完整回答');
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-test-deletion')));
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('work-review-assistant-state') || '{}').conversationId)).toBe(20);
+  await expect(page.locator('.ask-chat-scroll')).toContainText('新会话问题');
+  await expect(page.locator('.ask-chat-scroll')).toContainText('新会话完整回答');
+  const rounds = await page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_round'));
+  expect(rounds).toHaveLength(1);
+  expect(rounds[0].args).toMatchObject({ conversationId: 20, question: '新会话问题', answer: '新会话完整回答' });
+});
+
+test('助手旧消息迁移迟到时只导入原快照，不改变新会话后续追问归属', async ({ page }) => {
+  await page.evaluate(() => localStorage.setItem('work-review-assistant-state', JSON.stringify({
+    messages: [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' }],
+    conversationId: null, selectedModelId: '__basic__', hasUserSelectedModel: true,
+  })));
+  await page.reload();
+  await expect(page.locator('.overview-editorial-shell')).toBeVisible();
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__UI_NATIVE_CALLS__ = [];
+    let creates = 0;
+    const migration = new Promise<void>(resolve => window.addEventListener('finish-test-migration', () => resolve(), { once: true }));
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (['create_assistant_conversation', 'append_assistant_message', 'append_assistant_round', 'chat_work_assistant'].includes(command)) {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        if (command === 'create_assistant_conversation') {
+          if (++creates === 1) { await migration; return 10; }
+          return 20;
+        }
+        if (command === 'chat_work_assistant') return { answer: '新会话回答', usedAi: false };
+        return null;
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/ask');
+  await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'create_assistant_conversation').length)).toBe(1);
+  await page.getByRole('button', { name: '新对话', exact: true }).click();
+  await page.locator('textarea').fill('新问题');
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await expect(page.locator('.ask-chat-scroll')).toContainText('新会话回答');
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-test-migration')));
+  await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_message').length)).toBe(2);
+  await page.locator('textarea').fill('追问');
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_round').length)).toBe(2);
+  const calls = await page.evaluate(() => window.__UI_NATIVE_CALLS__);
+  expect(calls.filter(call => call.command === 'append_assistant_message').map(call => [call.args.conversationId, call.args.content])).toEqual([[10, '旧问题'], [10, '旧回答']]);
+  expect(calls.filter(call => call.command === 'append_assistant_round').map(call => call.args.conversationId)).toEqual([20, 20]);
+  await expect(page.locator('.ask-chat-scroll')).not.toContainText('旧问题');
+});
+
+async function prepareLegacyMigration(
+  page: Page,
+  options: { pauseAt: 'create' | 'append-1' | 'append-2'; failAt?: 'create' | 'append-2'; delaySwitch?: boolean },
+) {
+  await page.evaluate(() => localStorage.setItem('work-review-assistant-state', JSON.stringify({
+    messages: [{ role: 'user', content: '待迁移问题' }, { role: 'assistant', content: '待迁移回答' }],
+    conversationId: null, selectedModelId: '__basic__', hasUserSelectedModel: true,
+  })));
+  await page.reload();
+  await expect(page.locator('.overview-editorial-shell')).toBeVisible();
+  await page.evaluate(({ pauseAt, failAt, delaySwitch }) => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__UI_NATIVE_CALLS__ = [];
+    let creates = 0;
+    let appends = 0;
+    let failedAppend = false;
+    let imported = false;
+    let deleted = false;
+    const migration = new Promise<void>(resolve => window.addEventListener('finish-test-migration', () => resolve(), { once: true }));
+    const switching = new Promise<void>(resolve => window.addEventListener('finish-test-switch', () => resolve(), { once: true }));
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (['list_assistant_conversations', 'get_assistant_messages', 'delete_assistant_conversation', 'create_assistant_conversation', 'append_assistant_message', 'append_assistant_round', 'chat_work_assistant'].includes(command)) {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        if (command === 'list_assistant_conversations') {
+          if (!imported) return [];
+          return [
+            ...(!deleted ? [{ id: 10, title: '导入的历史对话', messageCount: appends }] : []),
+            { id: 30, title: '目标会话', messageCount: 1 },
+          ];
+        }
+        if (command === 'create_assistant_conversation') {
+          if (args.title !== '导入的历史对话') return 20;
+          if (++creates === 1 && failAt === 'create') {
+            document.body.dataset.legacyImportFailed = 'true';
+            throw new Error('synthetic create failure');
+          }
+          if (pauseAt === 'create') await migration;
+          imported = true;
+          return 10;
+        }
+        if (command === 'append_assistant_message') {
+          if (failAt === 'append-2' && appends === 1 && !failedAppend) {
+            failedAppend = true;
+            document.body.dataset.legacyImportFailed = 'true';
+            throw new Error('synthetic append failure');
+          }
+          if (pauseAt === `append-${appends + 1}`) await migration;
+          appends += 1;
+          if (appends === 2) document.body.dataset.legacyImportComplete = 'true';
+          return null;
+        }
+        if (command === 'get_assistant_messages') {
+          if (delaySwitch) await switching;
+          return [{ role: 'user', content: '目标会话原消息' }];
+        }
+        if (command === 'delete_assistant_conversation') { deleted = true; return null; }
+        if (command === 'chat_work_assistant') return { answer: '追问完整回答', usedAi: false };
+        return null;
+      }
+      return invoke(command, args);
+    };
+  }, options);
+}
+
+async function waitForLegacyImportPause(page: Page, pauseAt: 'create' | 'append-1' | 'append-2') {
+  const command = pauseAt === 'create' ? 'create_assistant_conversation' : 'append_assistant_message';
+  const count = pauseAt === 'append-2' ? 2 : 1;
+  await expect.poll(() => page.evaluate(command => window.__UI_NATIVE_CALLS__.filter(call => call.command === command).length, command)).toBe(count);
+}
+
+async function leaveAndReturnToAsk(page: Page) {
+  const lists = await page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'list_assistant_conversations').length);
+  await page.goto('/#/settings');
+  await expect(page.locator('.ask-workbench-shell')).toHaveCount(0);
+  await page.goto('/#/ask');
+  await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'list_assistant_conversations').length)).toBeGreaterThan(lists);
+}
+
+async function finishLegacyImport(page: Page) {
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-test-migration')));
+  await expect.poll(() => page.evaluate(() => document.body.dataset.legacyImportComplete)).toBe('true');
+}
+
+for (const pauseAt of ['create', 'append-1', 'append-2'] as const) {
+  for (const completion of ['before-remount', 'after-remount'] as const) {
+    test(`助手迁移 ${pauseAt} 卸载后 ${completion} 完成，重挂载复用同一导入且追问写回同 ID`, async ({ page }) => {
+      await prepareLegacyMigration(page, { pauseAt });
+      await page.goto('/#/ask');
+      await waitForLegacyImportPause(page, pauseAt);
+      await page.goto('/#/settings');
+      await expect(page.locator('.ask-workbench-shell')).toHaveCount(0);
+      if (completion === 'before-remount') await finishLegacyImport(page);
+      await page.goto('/#/ask');
+      await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'list_assistant_conversations').length)).toBeGreaterThanOrEqual(2);
+      if (completion === 'after-remount') await finishLegacyImport(page);
+      await expect(page.locator('.ask-workbench-shell .page-title-copy')).toContainText('导入的历史对话');
+      await page.locator('textarea').fill('重挂载后的追问');
+      await page.getByRole('button', { name: '发送消息', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_round').length)).toBe(1);
+      const calls = await page.evaluate(() => window.__UI_NATIVE_CALLS__);
+      expect(calls.filter(call => call.command === 'create_assistant_conversation')).toHaveLength(1);
+      expect(calls.filter(call => call.command === 'append_assistant_message').map(call => [call.args.conversationId, call.args.content])).toEqual([[10, '待迁移问题'], [10, '待迁移回答']]);
+      expect(calls.find(call => call.command === 'append_assistant_round')?.args).toMatchObject({
+        conversationId: 10, question: '重挂载后的追问', answer: '追问完整回答',
+      });
+      await expect(page.locator('.ask-chat-scroll')).toContainText('待迁移问题');
+      await expect(page.locator('.ask-chat-scroll')).toContainText('追问完整回答');
+    });
+  }
+}
+
+for (const action of ['new', 'send', 'switch', 'delete'] as const) {
+  test(`助手重挂载等待原迁移时 ${action}，迟到导入不得绑定用户已改变的上下文`, async ({ page }) => {
+    await prepareLegacyMigration(page, { pauseAt: 'append-2', delaySwitch: action === 'switch' });
+    await page.goto('/#/ask');
+    await waitForLegacyImportPause(page, 'append-2');
+    await leaveAndReturnToAsk(page);
+    if (action === 'new') {
+      await page.getByRole('button', { name: '新对话', exact: true }).click();
+      await expect(page.locator('.ask-chat-scroll')).not.toContainText('待迁移问题');
+    } else if (action === 'send') {
+      await page.locator('textarea').fill('导入仍在途时发送');
+      await page.getByRole('button', { name: '发送消息', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_round').length)).toBe(1);
+    } else {
+      await page.getByRole('button', { name: '历史会话', exact: true }).click();
+      const history = page.getByRole('dialog', { name: '历史会话', exact: true });
+      if (action === 'switch') {
+        await history.getByRole('button', { name: /目标会话/ }).click();
+        await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'get_assistant_messages').length)).toBe(1);
+      } else {
+        await history.locator('.ask-history-item').filter({ hasText: '导入的历史对话' }).getByRole('button', { name: '删除会话', exact: true }).click();
+        await expect(history.locator('.ask-history-item').filter({ hasText: '导入的历史对话' })).toHaveCount(0);
+        await page.keyboard.press('Escape');
+      }
+    }
+    await finishLegacyImport(page);
+    await expect(page.locator('.ask-workbench-shell .page-title-copy')).not.toContainText('导入的历史对话');
+    if (action === 'switch') {
+      await page.evaluate(() => window.dispatchEvent(new Event('finish-test-switch')));
+      await expect(page.locator('.ask-chat-scroll')).toContainText('目标会话原消息');
+    }
+    if (action === 'delete') await leaveAndReturnToAsk(page);
+    await page.locator('textarea').fill('上下文改变后的追问');
+    await page.getByRole('button', { name: '发送消息', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_round').length)).toBe(action === 'send' ? 2 : 1);
+    const rounds = await page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_round'));
+    expect(rounds.map(call => call.args.conversationId)).toEqual(action === 'send' ? [20, 20] : [action === 'switch' ? 30 : 20]);
+    const imports = await page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'create_assistant_conversation' && call.args.title === '导入的历史对话'));
+    expect(imports).toHaveLength(1);
+  });
+}
+
+for (const failAt of ['create', 'append-2'] as const) {
+  test(`助手迁移 ${failAt} 失败后重挂载可重试，不重复已成功的创建或写入`, async ({ page }) => {
+    await prepareLegacyMigration(page, { pauseAt: 'append-2', failAt });
+    await page.goto('/#/ask');
+    await expect.poll(() => page.evaluate(() => document.body.dataset.legacyImportFailed)).toBe('true');
+    await leaveAndReturnToAsk(page);
+    await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'append_assistant_message').length)).toBe(failAt === 'create' ? 2 : 3);
+    await finishLegacyImport(page);
+    await expect(page.locator('.ask-workbench-shell .page-title-copy')).toContainText('导入的历史对话');
+    const calls = await page.evaluate(() => window.__UI_NATIVE_CALLS__);
+    expect(calls.filter(call => call.command === 'create_assistant_conversation')).toHaveLength(failAt === 'create' ? 2 : 1);
+    expect(calls.filter(call => call.command === 'append_assistant_message').map(call => [call.args.conversationId, call.args.content])).toEqual(
+      failAt === 'create'
+        ? [[10, '待迁移问题'], [10, '待迁移回答']]
+        : [[10, '待迁移问题'], [10, '待迁移回答'], [10, '待迁移回答']],
+    );
+  });
+}
+
 async function domainSaveCount(page: Page): Promise<number> {
   return page.evaluate(() => window.__UI_NATIVE_CALLS__.filter(call => call.command === 'set_domain_semantic_rule').length);
 }

@@ -63,10 +63,6 @@ impl ActivityClock {
         self.observe(Sample::now())
     }
 
-    pub fn previous_sample(&self) -> Sample {
-        self.previous
-    }
-
     fn observe(&mut self, now: Sample) -> Option<Sample> {
         let previous = std::mem::replace(&mut self.previous, now);
         now.follows(previous).then_some(now)
@@ -493,7 +489,7 @@ mod tests {
                 let mut clock = ActivityClock {
                     previous: sample(base, 20, 0),
                 };
-                let observed = clock.previous_sample();
+                let observed = clock.previous;
                 let resumed = sample(base, 29_725, 0);
                 assert!(clock.observe(resumed).is_none());
                 // 保留最后一次正常采样前的 20 秒，但不是整个睡眠空档。

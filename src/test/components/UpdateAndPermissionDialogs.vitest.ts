@@ -1,4 +1,12 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
+import * as transitions from 'svelte/transition';
+import About from '../../routes/about/About.svelte';
+import Ask from '../../routes/ask/Ask.svelte';
+import { assistantStore } from '$lib/stores/assistant.ts';
+import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+import { resolveConfirm } from '$lib/stores/confirm.ts';
+import { runUpdateFlow, type GithubUpdateInfo } from '$lib/utils/updater.ts';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { setLocale } from '$lib/i18n/index.ts';
 import Toast from '$lib/components/Toast.svelte';
@@ -12,6 +20,8 @@ import {
   resetUpdaterStore,
   setUpdateError,
   setUpdateRestartRequired,
+  setAvailableUpdate,
+  updaterStore,
 } from '$lib/stores/updater.ts';
 
 const invokeMock = vi.fn<(command: string, args?: unknown) => Promise<unknown>>();
@@ -21,6 +31,11 @@ const openMock = vi.fn<(...args: unknown[]) => Promise<void>>(async () => {});
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (command: string, args?: unknown) => invokeMock(command, args),
+  Channel: class { onmessage?: (event: unknown) => void; },
+}));
+
+vi.mock('@tauri-apps/api/app', () => ({
+  getVersion: async () => '1.2.3',
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -50,6 +65,358 @@ afterEach(() => {
   try {
     window.sessionStorage.clear();
   } catch {}
+});
+
+describe('About explicit update checks with the real update flow and dialogs', () => {
+  const checkUpdate = vi.fn<() => Promise<GithubUpdateInfo>>();
+  const release = (autoUpdateReady = false, version = '1.2.4'): GithubUpdateInfo => ({
+    currentVersion: '1.2.3',
+    latestVersion: version,
+    available: true,
+    autoUpdateReady,
+    prerelease: false,
+    releaseUrl: `https://github.com/wm94i/Work-Review/releases/tag/v${version}`,
+    body: '- Synthetic update notes',
+    source: 'github.com',
+  });
+
+  beforeEach(() => {
+    setLocale('en');
+    checkUpdate.mockReset();
+    invokeMock.mockImplementation(async (command) => {
+      if (command === 'get_update_settings') {
+        return { autoCheck: true, includePrerelease: false, lastCheckTime: 0, checkIntervalHours: 24 };
+      }
+      if (command === 'check_github_update') return checkUpdate();
+      if (command === 'update_last_check_time') return null;
+      if (command === 'get_runtime_platform') return 'windows';
+      throw new Error(`Unexpected IPC: ${command}`);
+    });
+  });
+
+  afterEach(() => {
+    resolveConfirm(false);
+    // 检查与通知交互不得悄悄下载安装、退出或重启。
+    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([command]) =>
+      command === 'download_and_install_github_update' || command === 'quit_app_for_update',
+    )).toBe(false);
+  });
+
+  it('rechecks a manual cached release after closing/remounting, then sees recovery and a newer release', async () => {
+    const manual = release(false);
+    const ready = release(true);
+    const newer = release(true, '1.2.5');
+    checkUpdate.mockResolvedValueOnce(manual).mockResolvedValueOnce(ready).mockResolvedValueOnce(newer);
+    const about = render(About);
+    render(UpdateDialog);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates' }));
+    const openRelease = await screen.findByRole('button', { name: 'Open release page' });
+    expect(screen.queryByRole('button', { name: 'Update & restart' })).toBeNull();
+    // 保留手动发布页交互，关闭弹窗并不会清除有用的缓存。
+    await fireEvent.click(openRelease);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(openMock).toHaveBeenCalledWith(manual.releaseUrl);
+    expect(get(updaterStore).availableUpdate).toEqual(manual);
+
+    about.unmount();
+    render(About);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update v1.2.4' }));
+    await screen.findByRole('button', { name: 'Update & restart' });
+    expect(checkUpdate).toHaveBeenCalledTimes(2);
+    expect(get(updaterStore).availableUpdate).toEqual(ready);
+
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Later' })[0]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await fireEvent.click(screen.getByRole('button', { name: 'Update v1.2.4' }));
+    await waitFor(() => expect(screen.getByRole('dialog').textContent).toContain('v1.2.5'));
+    expect(checkUpdate).toHaveBeenCalledTimes(3);
+    expect(get(updaterStore).availableUpdate).toEqual(newer);
+  });
+
+  it('clears a cached reminder only after a successful no-update response', async () => {
+    setAvailableUpdate(release(true));
+    checkUpdate.mockResolvedValue({ ...release(false, '1.2.3'), available: false });
+    render(About);
+    render(UpdateDialog);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Update v1.2.4' }));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('You are already on the latest version'));
+    expect(checkUpdate).toHaveBeenCalledTimes(1);
+    expect(get(updaterStore).availableUpdate).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Check for Updates' })).toBeTruthy();
+  });
+
+  it.each([null, false, true])('reports failure without discarding the cache (%s) or claiming no update, and allows retry', async (cachedReadiness) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const cached = cachedReadiness === null ? null : release(cachedReadiness);
+    setAvailableUpdate(cached);
+    checkUpdate.mockRejectedValueOnce(new Error('network down')).mockResolvedValueOnce(release(true));
+    const { container } = render(About);
+    render(UpdateDialog);
+    render(ConfirmDialog);
+    render(Toast);
+
+    await fireEvent.click(screen.getByRole('button', { name: cached ? 'Update v1.2.4' : 'Check for Updates' }));
+    const acknowledge = await screen.findByRole('button', { name: 'OK' });
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('Online update failed');
+    expect(screen.queryByText('You are already on the latest version')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Update & restart' })).toBeNull();
+    expect(get(updaterStore).availableUpdate).toEqual(cached);
+    expect(get(updaterStore).modalOpen).toBe(false);
+    await fireEvent.click(acknowledge);
+    if (cached) {
+      const manual = await screen.findByRole('button', { name: 'Open release page' });
+      expect(screen.queryByRole('button', { name: 'Update & restart' })).toBeNull();
+      expect(get(updaterStore).availableUpdate).toEqual({ ...cached, autoUpdateReady: false });
+      await fireEvent.click(manual);
+      await waitFor(() => expect(openMock).toHaveBeenCalledWith(cached.releaseUrl));
+    }
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    const retry = await screen.findByRole('button', { name: cached ? 'Update v1.2.4' : 'Check for Updates' });
+    await waitFor(() => expect((retry as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(retry);
+    await screen.findByRole('button', { name: 'Update & restart' });
+    expect(checkUpdate).toHaveBeenCalledTimes(2);
+    expect(get(updaterStore).availableUpdate?.autoUpdateReady).toBe(true);
+  });
+
+  it.each(['cleared', 'unavailable', 'excluded-prerelease'])(
+    'does not reopen an inapplicable cache after failure (%s)', async (state) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      setAvailableUpdate(release(true));
+      checkUpdate.mockRejectedValue(new Error('network down'));
+      render(About);
+      render(UpdateDialog);
+      render(ConfirmDialog);
+      await fireEvent.click(screen.getByRole('button', { name: 'Update v1.2.4' }));
+      const acknowledge = await screen.findByRole('button', { name: 'OK' });
+      const current = state === 'cleared' ? null : {
+        ...release(true),
+        available: state !== 'unavailable',
+        prerelease: state === 'excluded-prerelease',
+      };
+      setAvailableUpdate(current);
+      await fireEvent.click(acknowledge);
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(get(updaterStore).availableUpdate).toEqual(current);
+      expect(get(updaterStore).modalOpen).toBe(false);
+      expect(openMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('uses the still-current cache instead of reviving a superseded release on failure', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    setAvailableUpdate(release(true));
+    checkUpdate.mockRejectedValue(new Error('network down'));
+    render(About);
+    render(UpdateDialog);
+    render(ConfirmDialog);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update v1.2.4' }));
+    const acknowledge = await screen.findByRole('button', { name: 'OK' });
+    const current = release(true, '1.2.5');
+    setAvailableUpdate(current);
+    await fireEvent.click(acknowledge);
+    await screen.findByRole('button', { name: 'Open release page' });
+    expect(get(updaterStore).availableUpdate).toEqual({ ...current, autoUpdateReady: false });
+    expect(screen.getByRole('dialog').textContent).toContain('v1.2.5');
+  });
+
+  it('keeps the cached reminder while pending and suppresses rapid duplicate clicks', async () => {
+    const cached = release(false);
+    setAvailableUpdate(cached);
+    let finish!: (info: GithubUpdateInfo) => void;
+    checkUpdate.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(About);
+    render(UpdateDialog);
+    const button = screen.getByRole('button', { name: 'Update v1.2.4' }) as HTMLButtonElement;
+    // 同一个刷新周期里的二次点击也必须被函数内的并发保护挡住。
+    button.click();
+    button.click();
+    await waitFor(() => expect(button.disabled).toBe(true));
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(checkUpdate).toHaveBeenCalledTimes(1);
+    expect(get(updaterStore).availableUpdate).toEqual(cached);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getAllByRole('checkbox').every((input) => (input as HTMLInputElement).disabled)).toBe(true);
+
+    finish(release(true));
+    await screen.findByRole('button', { name: 'Update & restart' });
+    await waitFor(() => expect(button.disabled).toBe(false));
+  });
+
+  it('does not bypass a concurrent shared update check or clear the cache when skipped', async () => {
+    const cached = release(false);
+    setAvailableUpdate(cached);
+    let finish!: (info: GithubUpdateInfo) => void;
+    checkUpdate.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const backgroundCheck = runUpdateFlow({ notifyOnly: true });
+    render(About);
+    render(UpdateDialog);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update v1.2.4' }));
+    expect(checkUpdate).toHaveBeenCalledTimes(1);
+    expect(get(updaterStore).availableUpdate).toEqual(cached);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    finish(release(true));
+    await backgroundCheck;
+  });
+});
+
+describe('Ask legacy import ownership across route remounts', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((yes) => { resolve = yes; });
+    return { promise, resolve };
+  }
+
+  const calls = (command: string) => invokeMock.mock.calls
+    .filter(([name]) => name === command)
+    .map(([, args]) => args as Record<string, unknown>);
+
+  function prepareImport(failAt?: 'create' | 'append-2') {
+    const pause = deferred<void>();
+    let created = false;
+    let creates = 0;
+    let written = 0;
+    let failedAppend = false;
+    let deleted = false;
+    invokeMock.mockImplementation(async (command, rawArgs) => {
+      const args = rawArgs as Record<string, unknown>;
+      if (command === 'get_config') return {};
+      if (command === 'list_assistant_conversations') return created ? [
+        ...(!deleted ? [{ id: 10, title: 'Imported conversation', messageCount: written }] : []),
+        { id: 30, title: 'Other conversation', messageCount: 1 },
+      ] : [];
+      if (command === 'create_assistant_conversation') {
+        if (args.title !== 'Imported conversation') return 20;
+        if (++creates === 1 && failAt === 'create') throw new Error('create failed');
+        created = true;
+        return 10;
+      }
+      if (command === 'append_assistant_message') {
+        if (written === 1) {
+          if (failAt === 'append-2' && !failedAppend) {
+            failedAppend = true;
+            throw new Error('append failed');
+          }
+          await pause.promise;
+        }
+        written += 1;
+        return null;
+      }
+      if (command === 'get_assistant_messages') return [{ role: 'user', content: 'Other conversation message' }];
+      if (command === 'delete_assistant_conversation') { deleted = true; return null; }
+      if (command === 'chat_work_assistant') return { answer: 'Follow-up answer', usedAi: false };
+      if (command === 'append_assistant_round') return null;
+      throw new Error(`Unexpected IPC: ${command}`);
+    });
+    return { ...pause, written: () => written };
+  }
+
+  async function remount(component: { unmount: () => void }) {
+    const lists = calls('list_assistant_conversations').length;
+    component.unmount();
+    const next = render(Ask);
+    await waitFor(() => expect(calls('list_assistant_conversations').length).toBeGreaterThan(lists));
+    return next;
+  }
+
+  async function sendFollowUp() {
+    const rounds = calls('append_assistant_round').length;
+    await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Follow-up question' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => expect(calls('append_assistant_round')).toHaveLength(rounds + 1));
+  }
+
+  beforeEach(() => {
+    // jsdom 没有 Web Animations，归属测试只关闭视觉过渡，不替换组件行为。
+    vi.spyOn(transitions, 'fly').mockReturnValue({ duration: 0 });
+    setLocale('en');
+    assistantStore.reset();
+    assistantStore.setConversation(null, [
+      { role: 'user', content: 'Legacy question' },
+      { role: 'assistant', content: 'Legacy answer' },
+    ]);
+  });
+
+  afterEach(() => {
+    cleanup();
+    assistantStore.reset();
+  });
+
+  it.each(['before', 'after'])('reattaches when import completes %s remount and persists follow-up to the same ID', async (completion) => {
+    const pause = prepareImport();
+    const original = get(assistantStore).messages;
+    const first = render(Ask);
+    await waitFor(() => expect(calls('append_assistant_message')).toHaveLength(2));
+    first.unmount();
+    if (completion === 'before') {
+      pause.resolve();
+      await waitFor(() => expect(pause.written()).toBe(2));
+      expect(get(assistantStore).conversationId).toBeNull();
+    }
+    render(Ask);
+    await waitFor(() => expect(calls('list_assistant_conversations').length).toBeGreaterThanOrEqual(2));
+    if (completion === 'after') pause.resolve();
+    await waitFor(() => expect(get(assistantStore).conversationId).toBe(10));
+    expect(get(assistantStore).messages).toBe(original);
+    await sendFollowUp();
+    expect(calls('create_assistant_conversation')).toHaveLength(1);
+    expect(calls('append_assistant_message').map(args => [args.conversationId, args.content])).toEqual([
+      [10, 'Legacy question'], [10, 'Legacy answer'],
+    ]);
+    expect(calls('append_assistant_round')[0]).toMatchObject({ conversationId: 10, answer: 'Follow-up answer' });
+  });
+
+  it.each(['new', 'send', 'switch', 'delete'])('does not rebind the old import after %s in the remounted component', async (action) => {
+    const pause = prepareImport();
+    const first = render(Ask);
+    await waitFor(() => expect(calls('append_assistant_message')).toHaveLength(2));
+    await remount(first);
+    if (action === 'new') {
+      await fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    } else if (action === 'send') {
+      await sendFollowUp();
+    } else {
+      await fireEvent.click(screen.getByRole('button', { name: 'History' }));
+      if (action === 'switch') {
+        await fireEvent.click(await screen.findByRole('button', { name: /Other conversation/ }));
+        await waitFor(() => expect(get(assistantStore).conversationId).toBe(30));
+      } else {
+        await fireEvent.click(screen.getAllByRole('button', { name: 'Delete conversation' })[0]);
+        await waitFor(() => expect(get(assistantStore).deletedConversationIds).toContain(10));
+        await fireEvent.keyDown(window, { key: 'Escape' });
+      }
+    }
+    const current = get(assistantStore);
+    const lists = calls('list_assistant_conversations').length;
+    pause.resolve();
+    await waitFor(() => expect(calls('list_assistant_conversations').length).toBeGreaterThan(lists));
+    expect(get(assistantStore).messages).toBe(current.messages);
+    expect(get(assistantStore).conversationId).toBe(current.conversationId);
+    await sendFollowUp();
+    expect(calls('append_assistant_round').map(args => args.conversationId)).toEqual(
+      action === 'send' ? [20, 20] : [action === 'switch' ? 30 : 20],
+    );
+  });
+
+  it.each(['create', 'append-2'] as const)('retries a failed %s after remount without duplicating confirmed writes', async (failAt) => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const pause = prepareImport(failAt);
+    const first = render(Ask);
+    await waitFor(() => expect(warning).toHaveBeenCalledWith('迁移历史对话失败:', expect.any(Error)));
+    await remount(first);
+    await waitFor(() => expect(calls('append_assistant_message')).toHaveLength(failAt === 'create' ? 2 : 3));
+    pause.resolve();
+    await waitFor(() => expect(get(assistantStore).conversationId).toBe(10));
+    expect(calls('create_assistant_conversation')).toHaveLength(failAt === 'create' ? 2 : 1);
+    expect(calls('append_assistant_message').filter(args => args.content === 'Legacy question')).toHaveLength(1);
+    await sendFollowUp();
+    expect(calls('append_assistant_round')[0].conversationId).toBe(10);
+  });
 });
 
 describe('Toast action, UpdateDialog & MacPermissionGuideDialog', () => {

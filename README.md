@@ -328,7 +328,7 @@ cargo build --release -p work-review-mcp-server
     "work-review": {
       "command": "/path/to/work-review-mcp-server",
       "env": {
-        "WORK_REVIEW_DB_PATH": "/path/to/work_review.db",
+        "WORK_REVIEW_DB_PATH": "/path/to/workreview.db",
         "WORK_REVIEW_CONFIG_PATH": "/path/to/config.json"
       }
     }

@@ -798,6 +798,23 @@ pub fn inspect_sqlite_backup_schema_version(db_path: &Path) -> Result<i32> {
 /// `idx_activities_timestamp_app` 范围扫描而非扫描全部未来行。
 const OVERLAP_QUERY_UPPER_SLACK_SECS: i64 = 86_400;
 
+// Unix 的 Path::is_absolute 无法识别 Windows 路径，因此按跨平台白名单验证。
+pub fn normalize_screenshot_relative_path(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let rest = normalized.strip_prefix("screenshots/")?;
+    if rest.is_empty()
+        || normalized.split('/').any(|part| {
+            part.is_empty()
+                || part.starts_with('.')
+                || part.contains(':')
+                || part.chars().any(char::is_control)
+        })
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// 数据库管理器
 ///
 /// 内部维护写连接与 WAL 只读连接（内存库共享单连接），并用 `Arc<Mutex<Connection>>`
@@ -903,6 +920,41 @@ impl Database {
         conn.execute_batch("PRAGMA wal_checkpoint(FULL);")?;
         conn.execute_batch(&format!("VACUUM INTO '{target}';"))?;
         Ok(())
+    }
+
+    // 快照仅用单连接和回滚日志，避免为路径转换引入 WAL 或执行 schema 迁移。
+    pub fn normalize_screenshot_paths_for_backup(db_path: &Path) -> Result<usize> {
+        let mut conn =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE;")?;
+        let tx = conn.transaction()?;
+        let changes = {
+            let mut stmt = tx.prepare(
+                "SELECT id, screenshot_path FROM activities WHERE instr(screenshot_path, char(92)) > 0",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut changes = Vec::new();
+            for row in rows {
+                let (id, path) = row?;
+                if let Some(normalized) = normalize_screenshot_relative_path(&path) {
+                    changes.push((id, normalized));
+                }
+            }
+            changes
+        };
+        let mut updated = 0;
+        for (id, path) in changes {
+            updated += tx.execute(
+                "UPDATE activities SET screenshot_path = ?1 WHERE id = ?2",
+                params![path, id],
+            )?;
+        }
+        tx.commit()?;
+        conn.close()
+            .map_err(|(_, error)| AppError::Database(error))?;
+        Ok(updated)
     }
 
     /// 释放底层磁盘数据库文件句柄（用于 Windows 原地恢复备份前的原子目录替换）。
@@ -7283,6 +7335,140 @@ mod tests {
             "ALTER TABLE missing_items ADD COLUMN label TEXT"
         )
         .is_err());
+    }
+
+    #[test]
+    fn 截图相对路径规范化应跨平台拒绝绝对路径与遍历() {
+        use super::normalize_screenshot_relative_path as normalize;
+        for path in [
+            "screenshots/2026-11-20/shot.jpg",
+            r"screenshots\2026-11-20\shot.jpg",
+            r"screenshots\2026-11-20/shot.jpg",
+        ] {
+            assert_eq!(
+                normalize(path).as_deref(),
+                Some("screenshots/2026-11-20/shot.jpg")
+            );
+        }
+        for path in [
+            "",
+            "screenshots",
+            "screenshots/",
+            "/screenshots/shot.jpg",
+            r"\screenshots\shot.jpg",
+            r"C:\screenshots\shot.jpg",
+            r"C:screenshots\shot.jpg",
+            r"\\server\share\screenshots\shot.jpg",
+            r"\\?\C:\screenshots\shot.jpg",
+            "screenshots/../shot.jpg",
+            r"screenshots\..\shot.jpg",
+            "screenshots/./shot.jpg",
+            "screenshots//shot.jpg",
+            "screenshots/.hidden/shot.jpg",
+            "screenshots/shot.jpg:stream",
+            "screenshots/shot\0.jpg",
+            "other/shot.jpg",
+        ] {
+            assert!(normalize(path).is_none(), "must reject {path:?}");
+        }
+    }
+
+    #[test]
+    fn 备份库截图路径规范化仅更新合法反斜杠路径且幂等() {
+        let db = in_memory_db();
+        let paths = [
+            r"screenshots\2026-11-20\shot.jpg",
+            "screenshots/2026-11-20/shot.jpg",
+            r"screenshots\2026-11-20/mixed.jpg",
+            r"C:\Users\test\shot.jpg",
+            r"screenshots\..\private.jpg",
+            r"\\server\share\shot.jpg",
+            "",
+        ];
+        for (index, path) in paths.iter().enumerate() {
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO activities (id, timestamp, app_name, window_title, screenshot_path, category, duration, screenshot_url)
+                 VALUES (?1, 1, 'Editor', 'keep title', ?2, 'development', 30, 'https://example.com/shot.jpg')",
+                params![index as i64 + 1, path],
+            ).unwrap();
+        }
+        let snapshot_path = temp_db_path("normalized-snapshot");
+        db.backup_to(&snapshot_path).unwrap();
+        assert_eq!(
+            Database::normalize_screenshot_paths_for_backup(&snapshot_path).unwrap(),
+            2
+        );
+        assert_eq!(
+            Database::normalize_screenshot_paths_for_backup(&snapshot_path).unwrap(),
+            0
+        );
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(
+                !std::path::PathBuf::from(format!("{}{suffix}", snapshot_path.display())).exists()
+            );
+        }
+        let conn = rusqlite::Connection::open(&snapshot_path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        for (index, original) in paths.iter().enumerate() {
+            assert_eq!(
+                db.get_activity_by_id(index as i64 + 1)
+                    .unwrap()
+                    .unwrap()
+                    .screenshot_path,
+                *original
+            );
+            let activity = conn.query_row(
+                "SELECT id, timestamp, app_name, window_title, screenshot_path, ocr_text, category, duration, browser_url, executable_path, semantic_category, semantic_confidence, screenshot_url FROM activities WHERE id = ?1",
+                [index as i64 + 1], super::activity_from_row,
+            ).unwrap();
+            let expected = super::normalize_screenshot_relative_path(original)
+                .unwrap_or_else(|| original.to_string());
+            assert_eq!(activity.screenshot_path, expected);
+            assert_eq!(activity.window_title, "keep title");
+            assert_eq!(activity.duration, 30);
+            assert_eq!(
+                activity.screenshot_url.as_deref(),
+                Some("https://example.com/shot.jpg")
+            );
+        }
+        drop(conn);
+        std::fs::remove_file(snapshot_path).unwrap();
+    }
+
+    #[test]
+    fn 快照路径转换不创建缺失库也不迁移已有schema() {
+        let path = temp_db_path("minimal-snapshot");
+        assert!(Database::normalize_screenshot_paths_for_backup(&path).is_err());
+        assert!(!path.exists());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE activities (id INTEGER PRIMARY KEY, screenshot_path TEXT); PRAGMA user_version=7;").unwrap();
+        conn.execute(
+            "INSERT INTO activities VALUES (1, ?1)",
+            [r"screenshots\day\shot.jpg"],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            Database::normalize_screenshot_paths_for_backup(&path).unwrap(),
+            1
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let schema: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((schema, tables), (7, 1));
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

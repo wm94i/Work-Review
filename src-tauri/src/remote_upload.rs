@@ -82,6 +82,7 @@ pub(crate) fn clear_ensured_webdav_dirs_cache() {
     }
 }
 
+// 归档路径可能在等待上传许可时被替换，必须先在维护锁内读取字节。
 pub async fn upload_screenshot(
     config: &RemoteStorageConfig,
     local_path: &Path,
@@ -96,12 +97,31 @@ pub async fn upload_screenshot(
         .await
         .map_err(|e| AppError::Screenshot(format!("读取截图文件失败: {e}")))?;
 
+    upload_screenshot_body(client, config, &file_bytes, relative_path).await
+}
+
+pub(crate) async fn upload_screenshot_bytes(
+    config: &RemoteStorageConfig,
+    file_bytes: &[u8],
+    relative_path: &str,
+) -> Result<String> {
+    let _permit = upload_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| AppError::Screenshot("远程上传并发限制器已关闭".to_string()))?;
+    upload_screenshot_body(upload_client()?, config, file_bytes, relative_path).await
+}
+
+async fn upload_screenshot_body(
+    client: &Client,
+    config: &RemoteStorageConfig,
+    file_bytes: &[u8],
+    relative_path: &str,
+) -> Result<String> {
     match config.provider {
-        RemoteStorageProvider::S3 => {
-            upload_s3(client, &config.s3, &file_bytes, relative_path).await
-        }
+        RemoteStorageProvider::S3 => upload_s3(client, &config.s3, file_bytes, relative_path).await,
         RemoteStorageProvider::WebDav => {
-            upload_webdav(client, &config.webdav, &file_bytes, relative_path).await
+            upload_webdav(client, &config.webdav, file_bytes, relative_path).await
         }
         RemoteStorageProvider::None => Err(AppError::Config("远程存储未配置".into())),
     }

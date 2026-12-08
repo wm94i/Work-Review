@@ -450,6 +450,8 @@ mod tests {
         let state = Arc::new(Mutex::new(AppState {
             config: config.clone(),
             config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            data_epoch: 0,
+            is_data_maintenance: false,
             database: db,
             privacy_filter: PrivacyFilter::from_config(&config.privacy),
             screenshot_service: crate::screenshot::ScreenshotService::new(&dir, &config.storage),

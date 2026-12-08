@@ -342,7 +342,7 @@ pub fn get_localhost_api_status(state: &Arc<Mutex<AppState>>) -> Result<Localhos
             state.localhost_api_runtime.bound_port,
             state.localhost_api_runtime.last_error.clone(),
             state.is_recording,
-            state.is_paused,
+            state.is_paused || state.is_data_maintenance,
             state.data_dir.clone(),
         )
     };
@@ -658,7 +658,7 @@ fn handle_device_info(state: &Arc<Mutex<AppState>>) -> Result<HttpResponse> {
         let s = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
         (
             s.is_recording,
-            s.is_paused,
+            s.is_paused || s.is_data_maintenance,
             s.config.localhost_api_host.clone(),
             s.config.localhost_api_port,
         )
@@ -1211,7 +1211,7 @@ async fn route_request(
                     &serde_json::json!({
                         "status": "ok",
                         "recording": s.is_recording,
-                        "paused": s.is_paused,
+                        "paused": s.is_paused || s.is_data_maintenance,
                         "version": env!("CARGO_PKG_VERSION"),
                     }),
                 )),

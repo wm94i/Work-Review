@@ -14,6 +14,7 @@ pub async fn pause_recording(
     let mut state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
     state.is_paused = true;
     state.pause_until = None;
+    state.screenshot_service.cancel_pending_captures();
     log::info!("暂停录制");
     drop(state);
     crate::emit_recording_state_changed(&app);
@@ -42,5 +43,8 @@ pub async fn get_recording_state(
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<(bool, bool), AppError> {
     let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    Ok((state.is_recording, state.is_paused))
+    Ok((
+        state.is_recording,
+        state.is_paused || state.is_data_maintenance,
+    ))
 }

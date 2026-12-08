@@ -1789,6 +1789,8 @@ mod tests {
         let state = std::sync::Arc::new(std::sync::Mutex::new(crate::AppState {
             config: config.clone(),
             config_load_status: work_review_core::config::ConfigLoadStatus::Loaded,
+            data_epoch: 0,
+            is_data_maintenance: false,
             database: db.clone(),
             privacy_filter: work_review_core::privacy::PrivacyFilter::from_config(&config.privacy),
             screenshot_service: crate::screenshot::ScreenshotService::new(&dir, &config.storage),

@@ -18,7 +18,7 @@ use work_review_core::privacy::{sanitize_activity_for_external, PrivacyAction, P
 
 use super::config::{
     commit_migration_stage, path_for_display, remove_migration_path,
-    try_acquire_data_maintenance_lock,
+    try_acquire_data_maintenance_lock, RecordingMaintenanceGuard,
 };
 use super::report::validate_export_dir;
 use super::shared::{collect_privacy_filters, filter_activities_by_privacy, is_iso_date};
@@ -770,6 +770,8 @@ fn write_verified_backup_bundle(
 ) -> Result<(usize, u64), AppError> {
     let db_target = dest_dir.join("workreview.db");
     database.backup_to(&db_target)?;
+    // 只规范化快照，线上库保持不变；必须在计算 manifest 哈希前完成并落盘。
+    Database::normalize_screenshot_paths_for_backup(&db_target)?;
 
     let backup_config = if include_secrets {
         config.clone()
@@ -1158,9 +1160,8 @@ fn prepare_restore_backup_stage(
             })?;
             probe_db.release_file_handles()?;
         }
-        for sidecar in ["workreview.db-wal", "workreview.db-shm"] {
-            let _ = std::fs::remove_file(stage_dir.join(sidecar));
-        }
+        // 必须先验证原始哈希，再修改暂存库，以兼容旧 v1 Windows 备份。
+        Database::normalize_screenshot_paths_for_backup(&staged_db_path)?;
 
         Ok(())
     })();
@@ -1265,127 +1266,111 @@ pub async fn restore_backup(
     }
 
     let maintenance_guard = try_acquire_data_maintenance_lock()?;
-
-    struct RecordingPauseGuard {
-        state: Arc<Mutex<AppState>>,
-        previous_paused: bool,
-        armed: bool,
-    }
-    impl RecordingPauseGuard {
-        fn disarm(&mut self) {
-            self.armed = false;
-        }
-    }
-    impl Drop for RecordingPauseGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.is_paused = self.previous_paused;
-                }
-            }
-        }
-    }
-
-    let (previous_paused, live_data_dir, live_database, live_config) = {
-        let mut guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        let prev = guard.is_paused;
-        guard.is_paused = true;
-        (
-            prev,
-            guard.data_dir.clone(),
-            guard.database.clone(),
-            guard.config.clone(),
-        )
-    };
-    let mut pause_guard = RecordingPauseGuard {
-        state: state.inner().clone(),
-        previous_paused,
-        armed: true,
-    };
-
     let backup_path = PathBuf::from(trimmed);
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare_restore_backup_stage(&backup_path, &live_data_dir, &live_database, &live_config)
-    })
-    .await
-    .map_err(|e| AppError::Unknown(format!("恢复备份准备任务异常: {e}")))??;
+    let state = state.inner().clone();
+    let app_for_restart = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let pause_guard = RecordingMaintenanceGuard::new(&state, &maintenance_guard)?;
+        let (live_data_dir, live_database, live_config) = {
+            let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+            (
+                guard.data_dir.clone(),
+                guard.database.clone(),
+                guard.config.clone(),
+            )
+        };
 
-    // 最终切换窗口全程持有 AppState 锁，避免释放句柄后至重开库前有并发请求读写数据库或配置。
-    let result = {
-        let mut guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        guard.database.release_file_handles()?;
+        let prepared = prepare_restore_backup_stage(
+            &backup_path,
+            &live_data_dir,
+            &live_database,
+            &live_config,
+        )?;
 
-        if let Err(err) = commit_migration_stage(
-            &prepared.stage_dir,
-            &prepared.live_canonical,
-            RESTORE_PRESERVED_ENTRIES,
-        ) {
-            if let Ok(reopened) = Database::new(&prepared.live_canonical.join("workreview.db")) {
-                guard.database = reopened;
-            }
-            return Err(err);
-        }
+        // 最终切换窗口全程持有 AppState 锁，避免释放句柄后至重开库前有并发请求读写数据库或配置。
+        let result = {
+            let mut guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+            guard.database.release_file_handles()?;
 
-        match Database::new(&prepared.live_canonical.join("workreview.db")) {
-            Ok(reopened_db) => {
-                let data_dir = prepared.live_canonical.clone();
-                guard.database = reopened_db;
-                guard.privacy_filter =
-                    PrivacyFilter::from_config(&prepared.restored_config.privacy);
-                guard.screenshot_service =
-                    ScreenshotService::new(&data_dir, &prepared.restored_config.storage);
-                guard
-                    .screenshot_service
-                    .update_privacy(&prepared.restored_config.privacy);
-                guard.storage_manager =
-                    StorageManager::new(&data_dir, prepared.restored_config.storage.clone());
-                guard.config = prepared.restored_config;
-                RestoreBackupResult {
-                    restored_from: path_for_display(&prepared.canonical_backup),
-                    safety_backup_dir: path_for_display(&prepared.safety_dir),
-                    restored_files: prepared.restored_files,
-                    schema_version: prepared.schema_version,
+            if let Err(err) = commit_migration_stage(
+                &prepared.stage_dir,
+                &prepared.live_canonical,
+                RESTORE_PRESERVED_ENTRIES,
+            ) {
+                if let Ok(reopened) = Database::new(&prepared.live_canonical.join("workreview.db"))
+                {
+                    guard.database = reopened;
                 }
+                return Err(err);
             }
-            Err(open_err) => {
-                // 新库打开失败时自动从安全备份回滚并恢复旧库句柄
-                let rollback_note = match rollback_live_data_dir_from_safety(
-                    &prepared.safety_dir,
-                    &prepared.live_canonical,
-                ) {
-                    Ok(()) => match Database::new(&prepared.live_canonical.join("workreview.db")) {
-                        Ok(old_db) => {
-                            guard.database = old_db;
-                            "已自动回滚至恢复前数据".to_string()
+
+            match Database::new(&prepared.live_canonical.join("workreview.db")) {
+                Ok(reopened_db) => {
+                    let data_dir = prepared.live_canonical.clone();
+                    guard.database = reopened_db;
+                    guard.privacy_filter =
+                        PrivacyFilter::from_config(&prepared.restored_config.privacy);
+                    guard.screenshot_service =
+                        ScreenshotService::new(&data_dir, &prepared.restored_config.storage);
+                    guard
+                        .screenshot_service
+                        .update_privacy(&prepared.restored_config.privacy);
+                    guard.storage_manager =
+                        StorageManager::new(&data_dir, prepared.restored_config.storage.clone());
+                    guard.config = prepared.restored_config;
+                    RestoreBackupResult {
+                        restored_from: path_for_display(&prepared.canonical_backup),
+                        safety_backup_dir: path_for_display(&prepared.safety_dir),
+                        restored_files: prepared.restored_files,
+                        schema_version: prepared.schema_version,
+                    }
+                }
+                Err(open_err) => {
+                    // 新库打开失败时自动从安全备份回滚并恢复旧库句柄
+                    let rollback_note = match rollback_live_data_dir_from_safety(
+                        &prepared.safety_dir,
+                        &prepared.live_canonical,
+                    ) {
+                        Ok(()) => {
+                            match Database::new(&prepared.live_canonical.join("workreview.db")) {
+                                Ok(old_db) => {
+                                    guard.database = old_db;
+                                    "已自动回滚至恢复前数据".to_string()
+                                }
+                                Err(reopen_old_err) => format!(
+                                    "已回滚文件但重开旧库失败（{reopen_old_err}），安全备份位于 {}",
+                                    path_for_display(&prepared.safety_dir)
+                                ),
+                            }
                         }
-                        Err(reopen_old_err) => format!(
-                            "已回滚文件但重开旧库失败（{reopen_old_err}），安全备份位于 {}",
+                        Err(rb_err) => format!(
+                            "自动回滚失败（{rb_err}），请从安全备份手动恢复：{}",
                             path_for_display(&prepared.safety_dir)
                         ),
-                    },
-                    Err(rb_err) => format!(
-                        "自动回滚失败（{rb_err}），请从安全备份手动恢复：{}",
-                        path_for_display(&prepared.safety_dir)
-                    ),
-                };
-                return Err(AppError::Config(format!(
-                    "切换后打开恢复数据库失败（{open_err}）；{rollback_note}"
-                )));
+                    };
+                    return Err(AppError::Config(format!(
+                        "切换后打开恢复数据库失败（{open_err}）；{rollback_note}"
+                    )));
+                }
             }
-        }
-    };
+        };
 
-    // 恢复成功后保持录制暂停与维护互斥锁直到进程重启，避免 600ms 窗口内写入脏数据。
-    pause_guard.disarm();
-    maintenance_guard.keep_locked_until_exit();
+        // 恢复成功后保持录制暂停与维护互斥锁直到进程重启，避免 600ms 窗口内写入脏数据。
+        pause_guard.keep_paused_until_exit();
+        maintenance_guard.keep_locked_until_exit();
 
-    let app_for_restart = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        app_for_restart.restart();
-    });
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            app_for_restart.restart();
+        });
 
-    Ok(result)
+        Ok(result)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("恢复备份任务异常: {e}")))
+    .and_then(|result| result);
+    crate::emit_recording_state_changed(&app);
+    result
 }
 
 #[cfg(test)]
@@ -1567,6 +1552,147 @@ mod tests {
         drop(db);
         drop(reopened);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 新备份与旧windows_v1备份应在正确哈希边界规范化截图路径() {
+        let root = temp_test_dir("portable-screenshot-paths");
+        let source = root.join("source");
+        let exports = root.join("backups");
+        std::fs::create_dir_all(source.join("screenshots/2026-11-20")).unwrap();
+        std::fs::create_dir_all(&exports).unwrap();
+        let windows = r"screenshots\2026-11-20\windows.jpg";
+        let portable = "screenshots/2026-11-20/windows.jpg";
+        let forward = "screenshots/2026-11-20/forward.jpg";
+        let unsafe_path = r"C:\private\shot.jpg";
+        let traversal = r"screenshots\..\private.jpg";
+        std::fs::write(source.join(portable), b"windows shot").unwrap();
+        std::fs::write(source.join(forward), b"forward shot").unwrap();
+        let db = Database::new(&source.join("workreview.db")).unwrap();
+        let config = AppConfig::default();
+        let paths = [windows, forward, unsafe_path, traversal];
+        let ids: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                db.insert_activity(&Activity {
+                    id: None,
+                    timestamp: chrono::Local::now().timestamp(),
+                    app_name: "Editor".into(),
+                    window_title: "synthetic portable screenshot".into(),
+                    screenshot_path: (*path).into(),
+                    ocr_text: None,
+                    category: "development".into(),
+                    duration: 30,
+                    browser_url: None,
+                    executable_path: None,
+                    semantic_category: None,
+                    semantic_confidence: None,
+                    screenshot_url: None,
+                })
+                .unwrap()
+            })
+            .collect();
+        let read_paths = |path: &Path| -> Vec<String> {
+            let conn = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT screenshot_path FROM activities ORDER BY id")
+                .unwrap();
+            let paths = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            paths
+        };
+
+        for legacy in [false, true] {
+            let created =
+                create_backup_from_parts(&db, &config, &source, &exports, true, false).unwrap();
+            let backup = PathBuf::from(created.backup_dir);
+            let backup_db = backup.join("workreview.db");
+            let (_, mut manifest) = verify_backup_dir(&backup).unwrap();
+            assert_eq!(manifest.format_version, 1);
+            assert_eq!(
+                read_paths(&backup_db),
+                [portable, forward, unsafe_path, traversal]
+            );
+            // 创建备份不得顺便迁移真实源数据库，也不得破坏非法历史路径。
+            for (id, original) in ids.iter().zip(paths) {
+                assert_eq!(
+                    db.get_activity_by_id(*id).unwrap().unwrap().screenshot_path,
+                    original
+                );
+            }
+
+            let live = root.join(if legacy {
+                "legacy-target"
+            } else {
+                "new-target"
+            });
+            let live_db = Database::new(&live.join("workreview.db")).unwrap();
+            if legacy {
+                // 合成旧 v1 Windows 包：manifest 一直用正斜杠，但 DB 内仍是反斜杠。
+                let conn = rusqlite::Connection::open(&backup_db).unwrap();
+                conn.execute(
+                    "UPDATE activities SET screenshot_path = ?1 WHERE id = ?2",
+                    rusqlite::params![windows, ids[0]],
+                )
+                .unwrap();
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                    .unwrap();
+                drop(conn);
+                // 修改后的原始 DB 必须先按旧 manifest 拒绝，不能先规范化而掩盖篡改。
+                let err =
+                    restore_backup_into_data_dir(&backup, &live, &live_db, &config).unwrap_err();
+                assert!(err.to_string().contains("哈希校验失败"));
+                let entry = manifest
+                    .files
+                    .iter_mut()
+                    .find(|entry| entry.path == "workreview.db")
+                    .unwrap();
+                (entry.size, entry.sha256) = sha256_file(&backup_db).unwrap();
+                std::fs::write(
+                    backup.join("manifest.json"),
+                    serde_json::to_vec_pretty(&manifest).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(read_paths(&backup_db)[0], windows);
+            }
+            let (_, verified) = verify_backup_dir(&backup).unwrap();
+            let entry = verified
+                .files
+                .iter()
+                .find(|entry| entry.path == "workreview.db")
+                .unwrap();
+            assert_eq!(
+                sha256_file(&backup_db).unwrap(),
+                (entry.size, entry.sha256.clone())
+            );
+            let original_bytes = std::fs::read(&backup_db).unwrap();
+            let manifest_bytes = std::fs::read(backup.join("manifest.json")).unwrap();
+            let (restored, _) =
+                restore_backup_into_data_dir(&backup, &live, &live_db, &config).unwrap();
+            assert_eq!(
+                read_paths(&live.join("workreview.db")),
+                [portable, forward, unsafe_path, traversal]
+            );
+            assert_eq!(std::fs::read(live.join(portable)).unwrap(), b"windows shot");
+            assert_eq!(std::fs::read(live.join(forward)).unwrap(), b"forward shot");
+            // 恢复规范化只作用于 stage，源备份和其 manifest 在恢复后仍能按原始哈希校验。
+            assert_eq!(std::fs::read(&backup_db).unwrap(), original_bytes);
+            assert_eq!(
+                std::fs::read(backup.join("manifest.json")).unwrap(),
+                manifest_bytes
+            );
+            verify_backup_dir(&backup).unwrap();
+            verify_backup_dir(Path::new(&restored.safety_backup_dir)).unwrap();
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1904,6 +2030,9 @@ mod tests {
 
     #[test]
     fn 数据维护互斥锁应拦截并发进入并在释放后恢复可用() {
+        let _serial = super::super::config::DATA_MAINTENANCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let g1 = try_acquire_data_maintenance_lock().expect("first lock");
         assert!(try_acquire_data_maintenance_lock().is_err());
         drop(g1);
