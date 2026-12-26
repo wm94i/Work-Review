@@ -75,14 +75,14 @@ export function extractReleaseHighlights(
     }
     if (inCodeFence || !trimmed) continue;
 
-    // 遇到文末 macOS 安装样板段即截断（兼容中英文标题），避免在弹窗里重复大段终端命令
-    if (/^#{1,6}\s+macOS\s+(?:安装|install)/i.test(trimmed)) {
+    // 遇到文末 macOS 安装或升级样板段即截断（兼容简繁中英文标题），避免在弹窗里重复大段终端命令
+    if (/^#{1,6}\s+(?:macOS\s+(?:安装|安裝|install)|(?:Upgrading|Before updating|升级|升級).*)/i.test(trimmed)) {
       break;
     }
 
-    // 跳过顶部语言切换链接、水平分隔线与纯标题
+    // 跳过顶部/底部语言切换链接、水平分隔线与纯标题
     if (
-      /^\*\*\[(?:English|繁體中文)/.test(trimmed)
+      /^(?:\*\*)?\[(?:English|繁體中文|中文变更记录|簡體中文變更記錄)/.test(trimmed)
       || /^---+$/.test(trimmed)
       || /^#{1,6}\s+/.test(trimmed)
     ) {

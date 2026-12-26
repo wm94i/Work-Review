@@ -8,11 +8,19 @@
   import UpdateDialog from './lib/components/UpdateDialog.svelte';
   import MacPermissionGuideDialog from './lib/components/MacPermissionGuideDialog.svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { emitTo, listen } from '@tauri-apps/api/event';
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { cache, getLocalDate } from './lib/stores/cache.ts';
   import { recordingStore } from './lib/stores/recording.ts';
-  import { applyLocaleToDocument, initializeLocale, locale, t } from '$lib/i18n/index.ts';
+  import {
+    applyLocaleToDocument,
+    initializeLocale,
+    locale,
+    localePreference,
+    syncSystemLocale,
+    t,
+  } from '$lib/i18n/index.ts';
+  import { get } from 'svelte/store';
   import { preloadAppIcons, type AppIconInvoke } from './lib/stores/iconCache.ts';
   import { showToast } from './lib/stores/toast.ts';
   import { openUpdateModal, setAvailableUpdate } from './lib/stores/updater.ts';
@@ -482,10 +490,27 @@
       };
     }
 
-    initializeLocale();
+    const initialLocale = initializeLocale();
     unsubscribeLocale = locale.subscribe((nextLocale) => {
       applyLocaleToDocument(nextLocale);
     });
+    if (get(localePreference) === 'system') {
+      invoke('set_app_locale', { locale: initialLocale }).catch((error) => {
+        console.warn('同步系统语言到后端失败:', error);
+      });
+    }
+
+    const handleSystemLanguageChange = () => {
+      const nextLocale = syncSystemLocale();
+      if (!nextLocale) return;
+      emitTo('avatar', 'locale-changed', nextLocale).catch((error) => {
+        console.warn('同步桌宠语言失败:', error);
+      });
+      invoke('set_app_locale', { locale: nextLocale }).catch((error) => {
+        console.warn('同步后端语言失败:', error);
+      });
+    };
+    window.addEventListener('languagechange', handleSystemLanguageChange);
 
     let disposed = false;
     const pendingCleanup: Array<() => void> = [];
@@ -503,6 +528,7 @@
 
     // 同步注册的 locale subscription 立即可清理
     pendingCleanup.push(() => unsubscribeLocale());
+    pendingCleanup.push(() => window.removeEventListener('languagechange', handleSystemLanguageChange));
     pendingCleanup.push(() => window.removeEventListener('dragover', preventFileDrop));
     pendingCleanup.push(() => window.removeEventListener('drop', preventFileDrop));
     pendingCleanup.push(() => window.removeEventListener('contextmenu', preventNativeContextMenu));

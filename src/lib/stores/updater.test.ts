@@ -93,6 +93,42 @@ test('extractReleaseHighlights 应正确处理 CRLF、英文 macOS 段落、未�
     extractReleaseHighlights('- Visible before fence\n```bash\necho hidden\n- also hidden'),
     ['Visible before fence'],
   );
+
+  const localizedEnglishNotes = [
+    '# Work Review v1.2.3',
+    '',
+    '**[中文变更记录](../../CHANGELOG.md) | [繁體中文](./v1.2.3-tw.md)**',
+    '',
+    '---',
+    '',
+    '## Performance & Settings',
+    '- **Non-blocking Storage Stats (#198)**: Cache historical date folders.',
+    '- **JPEG Quality Control**: Expose screenshot quality selector.',
+    '',
+    '## Upgrading & macOS Notes',
+    '- Existing installations upgrade in place.',
+  ].join('\n');
+
+  assert.deepEqual(extractReleaseHighlights(localizedEnglishNotes), [
+    'Non-blocking Storage Stats (#198): Cache historical date folders.',
+    'JPEG Quality Control: Expose screenshot quality selector.',
+  ]);
+
+  const localizedTraditionalNotes = [
+    '# Work Review v1.2.3',
+    '',
+    '**[簡體中文變更記錄](../../CHANGELOG.md) | [English](./v1.2.3-en.md)**',
+    '',
+    '## 效能與設定改進',
+    '- **儲存統計非阻塞載入 (#198)**：不阻塞設定頁首屏。',
+    '',
+    '## 升級與 macOS 說明',
+    '- 既有安裝可直接覆蓋升級。',
+  ].join('\n');
+
+  assert.deepEqual(extractReleaseHighlights(localizedTraditionalNotes), [
+    '儲存統計非阻塞載入 (#198)：不阻塞設定頁首屏。',
+  ]);
 });
 
 test('updaterStore 应在下载/安装/交接期间保持繁忙态不切换版本，force 关闭应生效', () => {

@@ -59,6 +59,7 @@ export default {
       },
       localeButtonTitle: 'Switch language',
       localeNames: {
+        system: 'System',
         zhCN: 'Simplified Chinese',
         zhTW: 'Traditional Chinese',
         en: 'English',
@@ -482,6 +483,7 @@ export default {
       prereleaseBadge: 'Test build',
       prereleaseRiskNote: 'Test versions may be unstable. Back up your full data directory before updating.',
       manualDownloadNote: 'Version v{version} is available. This install mode requires downloading the update manually from the release page.',
+      verificationFallbackNote: 'Version v{version} is available, but GitHub official verification is temporarily unreachable (network restrictions or API rate limits). Retry later or download manually from the release page.',
       releaseNotesTitle: 'What changed',
       viewFullNotes: 'View full release notes',
       macosUpgradeNote: 'Work Review will restart after installation. Because public builds use ad-hoc signing, macOS may ask you to re-enable permissions after restarting.',

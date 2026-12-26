@@ -727,3 +727,20 @@ test('Connection refused (os error 61) 与 dns error 应归类为网络失败，
   assert.equal(timeoutHarness.toasts.at(-1)?.message, 'updater.timeout');
 });
 
+test('检查更新时应将当前界面语言透传给 check_github_update', async () => {
+  const { setLocale } = await import('$lib/i18n/index.ts');
+  setLocale('en');
+  try {
+    const harness = createHarness({
+      checkedRelease: releaseInfo({ available: false, autoUpdateReady: false }),
+    });
+    await createUpdateFlow(harness.dependencies)();
+    assert.deepEqual(
+      harness.commands.find(({ command }) => command === 'check_github_update')?.args,
+      { locale: 'en' },
+    );
+  } finally {
+    setLocale('zh-CN');
+  }
+});
+

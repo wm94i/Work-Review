@@ -59,6 +59,7 @@ export default {
       },
       localeButtonTitle: '切換語言',
       localeNames: {
+        system: '跟隨系統',
         zhCN: '簡體中文',
         zhTW: '繁體中文',
         en: '英文',
@@ -473,6 +474,7 @@ export default {
       prereleaseBadge: '測試版',
       prereleaseRiskNote: '測試版可能不穩定，更新前請先備份完整資料目錄。',
       manualDownloadNote: '偵測到新版本 v{version}，目前安裝模式需前往發布頁手動下載更新。',
+      verificationFallbackNote: '偵測到新版本 v{version}，但目前網路暫時無法直連 GitHub 完成官方校驗（可能受網路或介面限流影響），可稍後重試或前往發布頁手動下載。',
       releaseNotesTitle: '更新內容',
       viewFullNotes: '查看完整發布頁',
       macosUpgradeNote: '安裝完成後將自動重新啟動；因公開包採用臨時簽章，重啟後如系統提示權限失效，可按引導一鍵前往系統設定恢復。',

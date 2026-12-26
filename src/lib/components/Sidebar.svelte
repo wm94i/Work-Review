@@ -5,10 +5,11 @@
   import {
     getLocaleLabel,
     locale,
-    setLocale,
+    localePreference,
+    setLocalePreference,
     t,
     type InterpolationParams,
-    type Locale,
+    type LocalePreference,
   } from '$lib/i18n/index.ts';
   import { updaterStore } from '$lib/stores/updater.ts';
 
@@ -21,7 +22,7 @@
   }
 
   interface LocaleOption {
-    value: Locale;
+    value: LocalePreference;
     label: string;
     fullLabelKey: string;
   }
@@ -53,11 +54,13 @@
   ];
 
   const currentLocale = $derived($locale);
+  const currentLocalePreference = $derived($localePreference);
   const translate = $derived((key: string, params: InterpolationParams = {}) => {
     void currentLocale;
     return t(key, params);
   });
   const localeOptionsBase: LocaleOption[] = [
+    { value: 'system', label: 'AUTO', fullLabelKey: 'sidebar.localeNames.system' },
     { value: 'zh-CN', label: 'ZH', fullLabelKey: 'sidebar.localeNames.zhCN' },
     { value: 'en', label: 'EN', fullLabelKey: 'sidebar.localeNames.en' },
     { value: 'zh-TW', label: 'TW', fullLabelKey: 'sidebar.localeNames.zhTW' },
@@ -69,7 +72,11 @@
       fullLabel: translate(option.fullLabelKey),
     })),
   );
-  const currentLocaleLabel = $derived(getLocaleLabel(currentLocale));
+  const currentLocaleLabel = $derived(
+    currentLocalePreference === 'system'
+      ? translate('sidebar.localeNames.system')
+      : getLocaleLabel(currentLocale),
+  );
   const availableUpdate = $derived($updaterStore.availableUpdate);
 
   function cycleTheme(): void {
@@ -83,8 +90,8 @@
     localeMenuOpen = !localeMenuOpen;
   }
 
-  function selectLocale(nextLocale: Locale): void {
-    const normalizedLocale = setLocale(nextLocale);
+  function selectLocale(nextLocale: LocalePreference): void {
+    const normalizedLocale = setLocalePreference(nextLocale);
     localeMenuOpen = false;
     emitTo('avatar', 'locale-changed', normalizedLocale).catch((error) => {
       console.warn('同步桌宠语言失败:', error);
@@ -292,9 +299,9 @@
               {#each localeOptions as option (option.value)}
                 <button
                   type="button"
-                  class="flex w-full items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2 text-start text-xs font-medium transition-colors {currentLocale === option.value ? 'bg-slate-200/80 text-slate-900 dark:bg-[#30363d] dark:text-[#e6edf3]' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:text-[#adbac7] dark:hover:bg-[#21262d]/80 dark:hover:text-[#e6edf3]'}"
+                  class="flex w-full items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2 text-start text-xs font-medium transition-colors {currentLocalePreference === option.value ? 'bg-slate-200/80 text-slate-900 dark:bg-[#30363d] dark:text-[#e6edf3]' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:text-[#adbac7] dark:hover:bg-[#21262d]/80 dark:hover:text-[#e6edf3]'}"
                   role="menuitemradio"
-                  aria-checked={currentLocale === option.value}
+                  aria-checked={currentLocalePreference === option.value}
                   onclick={() => selectLocale(option.value)}
                 >
                   <span class="font-semibold tracking-[0.08em] text-slate-500 dark:text-[#7d8590]">{option.label}</span>

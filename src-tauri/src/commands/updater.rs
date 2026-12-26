@@ -23,6 +23,7 @@ const GITHUB_RELEASES_API: &str =
 const UPDATE_STATUS_EVENT: &str = "update-status";
 
 const GITHUB_RELEASE_URL_PREFIX: &str = "https://github.com/wm94i/Work-Review/releases/";
+const GITHUB_RAW_RELEASE_NOTES_BASE: &str = "https://raw.githubusercontent.com/wm94i/Work-Review";
 
 const UPDATER_JSON_ENDPOINTS: &[&str] = &[
     "https://github.com/wm94i/Work-Review/releases/latest/download/updater.json",
@@ -30,7 +31,7 @@ const UPDATER_JSON_ENDPOINTS: &[&str] = &[
     "https://gh-proxy.cn/https://github.com/wm94i/Work-Review/releases/latest/download/updater-ghproxy.json",
 ];
 
-// 仅用于检查更新（发现版本与说明）时的只读兜底镜像；安装校验摘要仍只信任官方 api.github.com。
+// 仅用于检查更新（发现版本与说明）时的只读兜底镜像；安装校验锚点只信任官方 github.com / api.github.com。
 const GITHUB_API_MIRROR_PREFIXES: &[&str] = &["https://gh-proxy.com/"];
 
 const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
@@ -38,6 +39,10 @@ const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
 const UPDATE_REQUEST_TIMEOUT_SECS: u64 = 35;
 
 const UPDATE_CONNECT_TIMEOUT_SECS: u64 = 12;
+
+const LOCALIZED_NOTES_TIMEOUT_SECS: u64 = 6;
+
+const MAX_LOCALIZED_NOTES_BYTES: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -110,11 +115,16 @@ struct UpdateManifest {
     version: String,
     body: Option<String>,
     download_url: Url,
+    signature: String,
+    raw_json: serde_json::Value,
 }
 
 struct InstallableUpdateCandidate {
     info: GithubUpdateInfo,
     download_url: Option<Url>,
+    from_official_manifest: bool,
+    signature: Option<String>,
+    raw_json: Option<serde_json::Value>,
 }
 
 #[async_trait::async_trait]
@@ -125,6 +135,9 @@ trait UpdateCheckNetwork: Sync {
         endpoint: &str,
         list: bool,
     ) -> Result<Vec<GithubReleaseResponse>, AppError>;
+    async fn fetch_localized_notes(&self, _version: &str, _lang: &str) -> Option<String> {
+        None
+    }
 }
 
 struct GithubUpdateNetwork<'a>(&'a AppHandle);
@@ -140,6 +153,8 @@ impl UpdateCheckNetwork for GithubUpdateNetwork<'_> {
                     version: update.version,
                     body: update.body,
                     download_url: update.download_url,
+                    signature: update.signature,
+                    raw_json: update.raw_json,
                 })
             })
     }
@@ -156,6 +171,120 @@ impl UpdateCheckNetwork for GithubUpdateNetwork<'_> {
                 .await
                 .map(|release| vec![release])
         }
+    }
+
+    async fn fetch_localized_notes(&self, version: &str, lang: &str) -> Option<String> {
+        fetch_localized_release_notes_text(version, lang).await
+    }
+}
+
+fn is_official_github_updater_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with(GITHUB_RELEASE_URL_PREFIX)
+}
+
+fn localized_notes_lang(locale: Option<&str>) -> Option<&'static str> {
+    let raw = locale?.trim().to_ascii_lowercase();
+    if raw.starts_with("zh-tw") || raw.starts_with("zh-hk") {
+        return Some("tw");
+    }
+    if raw.starts_with("en") || raw.starts_with("ar") {
+        return Some("en");
+    }
+    None
+}
+
+fn extract_localized_manifest_notes(raw_json: &serde_json::Value, lang: &str) -> Option<String> {
+    let field = match lang {
+        "en" => "notes_en",
+        "tw" => "notes_tw",
+        _ => return None,
+    };
+    raw_json
+        .get(field)
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
+}
+
+async fn fetch_text_with_direct_fallback(url: &str, timeout_secs: u64) -> Option<String> {
+    let build_client = |no_proxy: bool| {
+        let mut builder = reqwest::Client::builder()
+            .user_agent("WorkReview-Updater")
+            .timeout(Duration::from_secs(timeout_secs))
+            .connect_timeout(Duration::from_secs(timeout_secs));
+        if no_proxy {
+            builder = builder.no_proxy();
+        }
+        builder.build().ok()
+    };
+
+    let first = build_client(false)?.get(url).send().await;
+    let resp = match first {
+        Ok(resp) => resp,
+        Err(err) if should_retry_direct_without_proxy(&err) => {
+            build_client(true)?.get(url).send().await.ok()?
+        }
+        Err(_) => return None,
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_LOCALIZED_NOTES_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+async fn fetch_localized_release_notes_text(version: &str, lang: &str) -> Option<String> {
+    let normalized = normalize_version(version);
+    Version::parse(normalized).ok()?;
+    if lang != "en" && lang != "tw" {
+        return None;
+    }
+    let official_url = format!(
+        "{GITHUB_RAW_RELEASE_NOTES_BASE}/v{normalized}/docs/release-notes/v{normalized}-{lang}.md"
+    );
+    if let Some(text) =
+        fetch_text_with_direct_fallback(&official_url, LOCALIZED_NOTES_TIMEOUT_SECS).await
+    {
+        return Some(text);
+    }
+    for prefix in GITHUB_API_MIRROR_PREFIXES {
+        let mirror_url = format!("{prefix}{official_url}");
+        if let Some(text) =
+            fetch_text_with_direct_fallback(&mirror_url, LOCALIZED_NOTES_TIMEOUT_SECS).await
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+async fn apply_localized_notes(
+    network: &impl UpdateCheckNetwork,
+    info: &mut GithubUpdateInfo,
+    manifest_raw: Option<&serde_json::Value>,
+    locale: Option<&str>,
+) {
+    if !info.available {
+        return;
+    }
+    let Some(lang) = localized_notes_lang(locale) else {
+        return;
+    };
+    if let Some(notes) = manifest_raw.and_then(|raw| extract_localized_manifest_notes(raw, lang)) {
+        info.body = Some(notes);
+        return;
+    }
+    if let Some(notes) = network
+        .fetch_localized_notes(&info.latest_version, lang)
+        .await
+    {
+        info.body = Some(notes);
     }
 }
 
@@ -437,11 +566,26 @@ async fn check_installable_update(
     expected_version: Option<&str>,
     include_prerelease: bool,
 ) -> Option<InstallableUpdateCandidate> {
+    check_installable_update_from_endpoints(
+        network,
+        UPDATER_JSON_ENDPOINTS,
+        expected_version,
+        include_prerelease,
+    )
+    .await
+}
+
+async fn check_installable_update_from_endpoints(
+    network: &impl UpdateCheckNetwork,
+    endpoints: &[&str],
+    expected_version: Option<&str>,
+    include_prerelease: bool,
+) -> Option<InstallableUpdateCandidate> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let mut last_failure = None;
     let mut no_update_source = None;
 
-    for endpoint in UPDATER_JSON_ENDPOINTS {
+    for endpoint in endpoints {
         let source_label = update_source_label(endpoint);
         for manifest_endpoint in build_updater_manifest_candidates(endpoint, expected_version) {
             let endpoint_url = match Url::parse(&manifest_endpoint) {
@@ -469,6 +613,8 @@ async fn check_installable_update(
                         ));
                         continue;
                     }
+                    let from_official_manifest =
+                        is_official_github_updater_endpoint(&manifest_endpoint);
                     return Some(InstallableUpdateCandidate {
                         info: GithubUpdateInfo {
                             current_version: update.current_version,
@@ -480,12 +626,15 @@ async fn check_installable_update(
                             ),
                             latest_version: update.version,
                             available: true,
-                            // 清单成功不代表可安装，必须再确认官方目标版本及对应包摘要。
+                            // 清单成功不代表可安装，必须再确认官方目标版本或官方直连签名锚点。
                             auto_update_ready: false,
                             body: update.body,
                             source: Some(source_label),
                         },
                         download_url: Some(update.download_url),
+                        from_official_manifest,
+                        signature: Some(update.signature),
+                        raw_json: Some(update.raw_json),
                     });
                 }
                 Ok(None) if expected_version.is_none() => {
@@ -515,6 +664,9 @@ async fn check_installable_update(
                 source: Some(source),
             },
             download_url: None,
+            from_official_manifest: false,
+            signature: None,
+            raw_json: None,
         });
     }
 
@@ -523,6 +675,28 @@ async fn check_installable_update(
     }
 
     None
+}
+
+async fn check_official_manifest_only(
+    network: &impl UpdateCheckNetwork,
+    expected_version: &str,
+    include_prerelease: bool,
+) -> Option<InstallableUpdateCandidate> {
+    check_installable_update_from_endpoints(
+        network,
+        &UPDATER_JSON_ENDPOINTS[..1],
+        Some(expected_version),
+        include_prerelease,
+    )
+    .await
+    .filter(|candidate| {
+        candidate.info.available
+            && candidate.from_official_manifest
+            && candidate
+                .signature
+                .as_deref()
+                .is_some_and(|sig| !sig.trim().is_empty())
+    })
 }
 
 impl Default for UpdateSettings {
@@ -740,20 +914,26 @@ fn ensure_installer_update_allowed(portable_mode: bool) -> Result<(), AppError> 
 /// 正式版优先检查安装清单；测试版需本机启用，并按 SemVer 选择已发布的候选。
 #[tauri::command]
 pub async fn check_github_update(
+    locale: Option<String>,
     app: AppHandle,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<GithubUpdateInfo, AppError> {
-    let data_dir = state
-        .lock()
-        .map_err(|e| AppError::Unknown(e.to_string()))?
-        .data_dir
-        .clone();
+    let (data_dir, config_locale) = {
+        let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+        (guard.data_dir.clone(), guard.config.locale.clone())
+    };
     let settings = load_update_settings_from_dir(&data_dir)?;
     let portable_mode = crate::data_dir::is_portable_mode()?;
+    let effective_locale = locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(config_locale.as_str());
     check_github_update_with_network(
         &GithubUpdateNetwork(&app),
         settings.include_prerelease,
         portable_mode,
+        Some(effective_locale),
     )
     .await
 }
@@ -762,27 +942,49 @@ async fn check_github_update_with_network(
     network: &impl UpdateCheckNetwork,
     include_prerelease: bool,
     portable_mode: bool,
+    locale: Option<&str>,
 ) -> Result<GithubUpdateInfo, AppError> {
     let installer_allowed = ensure_installer_update_allowed(portable_mode).is_ok();
     if installer_allowed && !include_prerelease {
-        if let Some(candidate) = check_installable_update(network, None, false).await {
+        if let Some(mut candidate) = check_installable_update(network, None, false).await {
             if !candidate.info.available {
                 return Ok(candidate.info);
             }
+            let manifest_raw = candidate.raw_json.clone();
             // 快速路径只请求一次目标 tag，不再请求 latest，也不将只读 API 镜像当作信任来源。
             let trusted_release_url = format!(
                 "https://api.github.com/repos/wm94i/Work-Review/releases/tags/v{}",
                 normalize_version(&candidate.info.latest_version)
             );
-            match network.fetch_releases(&trusted_release_url, false).await {
+            let mut info = match network.fetch_releases(&trusted_release_url, false).await {
                 Ok(releases) => {
                     if let Some(release) = releases.first() {
-                        return Ok(confirm_candidate_readiness(candidate, release, false));
+                        confirm_candidate_readiness(candidate, release, false)
+                    } else {
+                        candidate.info
                     }
                 }
-                Err(error) => log::warn!("官方目标版本校验不可用，降级手动更新: {error}"),
-            }
-            return Ok(candidate.info);
+                Err(error) => {
+                    // 官方 api.github.com 限流/不可达时：若清单本身直连自官方 github.com 且含有效 Minisign 签名，
+                    // 可直接作为官方 HTTPS 信任锚点；镜像清单仍严格降级手动。
+                    if candidate.from_official_manifest
+                        && candidate
+                            .signature
+                            .as_deref()
+                            .is_some_and(|sig| !sig.trim().is_empty())
+                    {
+                        log::warn!(
+                            "官方 api.github.com 校验暂不可用（将使用官方 github.com 清单签名作为信任锚点）: {error}"
+                        );
+                        candidate.info.auto_update_ready = true;
+                    } else {
+                        log::warn!("官方目标版本校验不可用，降级手动更新: {error}");
+                    }
+                    candidate.info
+                }
+            };
+            apply_localized_notes(network, &mut info, manifest_raw.as_ref(), locale).await;
+            return Ok(info);
         }
     }
 
@@ -799,20 +1001,31 @@ async fn check_github_update_with_network(
     let latest_version = normalize_version(&release.tag_name).to_string();
     let release_url = canonical_official_release_url(&release.html_url, &latest_version);
     let available = is_update_allowed(&current_version, &latest_version, include_prerelease, None);
-    // 复用已获得的官方 release 及其资产摘要，不额外探测 API；镜像发现只能手动更新。
-    if available && installer_allowed && official_api_reachable {
-        if let Some(candidate) =
-            check_installable_update(network, Some(&latest_version), include_prerelease).await
+    // 复用已获得的官方 release 及其资产摘要；若官方 api.github.com 限流但可直连官方 github.com 获取目标 tag 清单，
+    // 同样以官方 HTTPS 清单签名作为信任锚点（绝不信任仅镜像返回的清单）。
+    if available && installer_allowed {
+        if official_api_reachable {
+            if let Some(candidate) =
+                check_installable_update(network, Some(&latest_version), include_prerelease).await
+            {
+                let manifest_raw = candidate.raw_json.clone();
+                let mut info = confirm_candidate_readiness(candidate, release, include_prerelease);
+                apply_localized_notes(network, &mut info, manifest_raw.as_ref(), locale).await;
+                return Ok(info);
+            }
+        } else if let Some(mut candidate) =
+            check_official_manifest_only(network, &latest_version, include_prerelease).await
         {
-            return Ok(confirm_candidate_readiness(
-                candidate,
-                release,
-                include_prerelease,
-            ));
+            let manifest_raw = candidate.raw_json.clone();
+            candidate.info.prerelease |= release.prerelease;
+            candidate.info.auto_update_ready = true;
+            let mut info = candidate.info;
+            apply_localized_notes(network, &mut info, manifest_raw.as_ref(), locale).await;
+            return Ok(info);
         }
     }
 
-    Ok(GithubUpdateInfo {
+    let mut info = GithubUpdateInfo {
         current_version,
         prerelease: release.prerelease
             || parse_release_version(&latest_version)
@@ -832,7 +1045,14 @@ async fn check_github_update_with_network(
             }
             .to_string(),
         ),
-    })
+    };
+    apply_localized_notes(network, &mut info, None, locale).await;
+    Ok(info)
+}
+
+enum TrustedInstallAnchor {
+    ApiRelease(GithubReleaseResponse),
+    OfficialManifestSignature(String),
 }
 
 /// 逐个尝试更新源进行在线更新，避免某个代理只返回 updater.json 但下载失败时直接中断。
@@ -862,18 +1082,66 @@ pub async fn download_and_install_github_update(
             "目标版本不是新版本，或未启用接收测试版".to_string(),
         ));
     }
-    // 镜像提供的有效旧签名不能证明目标版本；摘要只信任 GitHub 官方 HTTPS API。
+    // 镜像提供的有效旧签名不能证明目标版本；优先使用官方 api.github.com 摘要，
+    // 若官方 API 遭遇限流/不可达，回退直连官方 github.com 目标 tag 的 updater.json 获取官方签名锚点。
     let trusted_release_url = format!(
         "https://api.github.com/repos/wm94i/Work-Review/releases/tags/v{}",
         normalize_version(expected)
     );
-    let trusted_release: GithubReleaseResponse =
-        fetch_github_json_with_direct_fallback(&trusted_release_url).await?;
-    if !release_matches_update(&trusted_release, expected, settings.include_prerelease) {
-        return Err(AppError::Unknown(
-            "官方发行版与确认版本或渠道不符".to_string(),
-        ));
-    }
+    let trusted_anchor = match fetch_github_json_with_direct_fallback::<GithubReleaseResponse>(
+        &trusted_release_url,
+    )
+    .await
+    {
+        Ok(trusted_release) => {
+            if !release_matches_update(&trusted_release, expected, settings.include_prerelease) {
+                return Err(AppError::Unknown(
+                    "官方发行版与确认版本或渠道不符".to_string(),
+                ));
+            }
+            TrustedInstallAnchor::ApiRelease(trusted_release)
+        }
+        Err(api_err) => {
+            log::warn!(
+                "官方 api.github.com 校验失败，尝试直连官方 github.com 清单建立信任锚点: {api_err}"
+            );
+            let official_manifest_url = build_versioned_updater_endpoint(
+                UPDATER_JSON_ENDPOINTS[0],
+                expected,
+            )
+            .ok_or_else(|| {
+                AppError::Unknown("目标版本号格式无效，无法构造官方更新清单地址".to_string())
+            })?;
+            let parsed_url = Url::parse(&official_manifest_url)
+                .map_err(|e| AppError::Unknown(format!("解析官方更新清单地址失败: {e}")))?;
+            let official_update = check_updater_endpoint_with_direct_fallback(&app, parsed_url)
+                .await
+                .map_err(|e| {
+                    AppError::Unknown(format!(
+                        "无法连接 GitHub 官方接口或官方清单完成安全校验（API: {api_err}；清单: {e}）"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    AppError::Unknown("官方更新清单未返回适用于当前平台的可安装更新包".to_string())
+                })?;
+            if !is_update_allowed(
+                env!("CARGO_PKG_VERSION"),
+                &official_update.version,
+                settings.include_prerelease,
+                Some(expected),
+            ) || !update_asset_matches_manifest(
+                &official_update.download_url,
+                &official_manifest_url,
+                expected,
+            ) || official_update.signature.trim().is_empty()
+            {
+                return Err(AppError::Unknown(
+                    "官方更新清单返回的版本、包地址或签名与确认目标不符".to_string(),
+                ));
+            }
+            TrustedInstallAnchor::OfficialManifestSignature(official_update.signature)
+        }
+    };
     let mut attempted_sources = Vec::new();
     let mut failures = Vec::new();
 
@@ -943,12 +1211,26 @@ pub async fn download_and_install_github_update(
             continue;
         };
 
-        let Some(expected_digest) = trusted_asset_digest(&trusted_release, &update.download_url)
-        else {
-            failures.push(format!(
-                "{source_label}: 缺少 GitHub 官方 SHA-256 校验信息，已拒绝安装"
-            ));
-            continue;
+        let expected_digest = match &trusted_anchor {
+            TrustedInstallAnchor::ApiRelease(trusted_release) => {
+                let Some(digest) = trusted_asset_digest(trusted_release, &update.download_url)
+                else {
+                    failures.push(format!(
+                        "{source_label}: 缺少 GitHub 官方 SHA-256 校验信息，已拒绝安装"
+                    ));
+                    continue;
+                };
+                Some(digest)
+            }
+            TrustedInstallAnchor::OfficialManifestSignature(official_signature) => {
+                if update.signature.trim() != official_signature.trim() {
+                    failures.push(format!(
+                        "{source_label}: 镜像签名与 GitHub 官方清单签名不符，已拒绝安装"
+                    ));
+                    continue;
+                }
+                None
+            }
         };
 
         emit_update_status(
@@ -1003,21 +1285,27 @@ pub async fn download_and_install_github_update(
             )
             .await;
         let installed = match downloaded {
-            Ok(bytes) => verify_asset_digest(&bytes, expected_digest).and_then(|()| {
-                emit_update_status(
-                    &app,
-                    "installing",
-                    format!("下载及校验完成，正在安装（{source_label}）..."),
-                    Some(source_label.clone()),
-                    Some(update.version.clone()),
-                    None,
-                    None,
-                    Some(100),
-                );
-                update
-                    .install(bytes)
-                    .map_err(|error| AppError::Unknown(error.to_string()))
-            }),
+            Ok(bytes) => {
+                let digest_check = match expected_digest {
+                    Some(digest) => verify_asset_digest(&bytes, digest),
+                    None => Ok(()),
+                };
+                digest_check.and_then(|()| {
+                    emit_update_status(
+                        &app,
+                        "installing",
+                        format!("下载及校验完成，正在安装（{source_label}）..."),
+                        Some(source_label.clone()),
+                        Some(update.version.clone()),
+                        None,
+                        None,
+                        Some(100),
+                    );
+                    update
+                        .install(bytes)
+                        .map_err(|error| AppError::Unknown(error.to_string()))
+                })
+            }
             Err(error) => Err(AppError::Unknown(error.to_string())),
         };
         match installed {
@@ -1090,6 +1378,7 @@ mod tests {
     enum NetworkStep {
         Manifest(String, Result<Option<UpdateManifest>, String>),
         Releases(String, bool, Result<serde_json::Value, String>),
+        LocalizedNotes(String, String, Option<String>),
     }
 
     struct MockUpdateNetwork(Mutex<VecDeque<NetworkStep>>);
@@ -1112,7 +1401,7 @@ mod tests {
                     assert_eq!(endpoint.as_str(), expected);
                     result
                 }
-                _ => panic!("预期 API 请求却收到了清单请求"),
+                _ => panic!("预期非清单请求却收到了清单请求"),
             }
         }
 
@@ -1132,12 +1421,31 @@ mod tests {
                         Ok(vec![serde_json::from_value(json).unwrap()])
                     }
                 }
-                _ => panic!("预期清单请求却收到了 API 请求"),
+                _ => panic!("预期非 API 请求却收到了 API 请求"),
             }
+        }
+
+        async fn fetch_localized_notes(&self, version: &str, lang: &str) -> Option<String> {
+            let mut queue = self.0.lock().unwrap();
+            if matches!(queue.front(), Some(NetworkStep::LocalizedNotes(_, _, _))) {
+                match queue.pop_front().unwrap() {
+                    NetworkStep::LocalizedNotes(expected_version, expected_lang, result) => {
+                        assert_eq!(version, expected_version);
+                        assert_eq!(lang, expected_lang);
+                        return result;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            None
         }
     }
 
-    fn manifest_step(endpoint: &str, version: &str) -> NetworkStep {
+    fn manifest_step_with_raw(
+        endpoint: &str,
+        version: &str,
+        raw_json: serde_json::Value,
+    ) -> NetworkStep {
         let pinned = build_versioned_updater_endpoint(endpoint, version)
             .unwrap_or_else(|| endpoint.to_string());
         let (directory, _) = pinned.rsplit_once('/').unwrap();
@@ -1148,8 +1456,14 @@ mod tests {
                 version: version.to_string(),
                 body: Some("synthetic manifest notes".to_string()),
                 download_url: Url::parse(&format!("{directory}/setup.exe")).unwrap(),
+                signature: "synthetic-official-minisign".to_string(),
+                raw_json,
             })),
         )
+    }
+
+    fn manifest_step(endpoint: &str, version: &str) -> NetworkStep {
+        manifest_step_with_raw(endpoint, version, serde_json::json!({}))
     }
 
     fn manifest_failure(endpoint: &str) -> NetworkStep {
@@ -1183,8 +1497,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 正式清单成功但官方api断网或限流时必须降级手动且不请求信任镜像() {
+    async fn 官方api限流时直连官方清单仍可自动更新而仅镜像清单必须降级手动() {
         for source in 0..UPDATER_JSON_ENDPOINTS.len() {
+            let expected_ready =
+                is_official_github_updater_endpoint(UPDATER_JSON_ENDPOINTS[source]);
             for error in [
                 "network unavailable",
                 "HTTP 403 rate limit",
@@ -1198,11 +1514,11 @@ mod tests {
                 steps.push(api_failure(&trusted_tag_endpoint("99.1.0"), false, error));
                 let network = MockUpdateNetwork::new(steps);
 
-                let info = check_github_update_with_network(&network, false, false)
+                let info = check_github_update_with_network(&network, false, false, None)
                     .await
                     .unwrap();
                 assert!(info.available);
-                assert!(!info.auto_update_ready);
+                assert_eq!(info.auto_update_ready, expected_ready);
                 assert_eq!(info.latest_version, "99.1.0");
                 assert_eq!(
                     info.release_url,
@@ -1229,7 +1545,7 @@ mod tests {
             ));
             let network = MockUpdateNetwork::new(steps);
 
-            let info = check_github_update_with_network(&network, false, false)
+            let info = check_github_update_with_network(&network, false, false, None)
                 .await
                 .unwrap();
             assert!(info.available && info.auto_update_ready);
@@ -1273,7 +1589,7 @@ mod tests {
                 manifest_step(UPDATER_JSON_ENDPOINTS[0], "99.1.0"),
                 api_step(&trusted_tag_endpoint("99.1.0"), false, json),
             ]);
-            let info = check_github_update_with_network(&network, false, false)
+            let info = check_github_update_with_network(&network, false, false, None)
                 .await
                 .unwrap();
             assert!(info.available);
@@ -1294,7 +1610,7 @@ mod tests {
                 release_json("99.1.0"),
             ),
         ]);
-        let info = check_github_update_with_network(&network, false, false)
+        let info = check_github_update_with_network(&network, false, false, None)
             .await
             .unwrap();
         assert!(info.auto_update_ready);
@@ -1325,7 +1641,7 @@ mod tests {
             manifest_failure(&official),
             manifest_step(&mirror, version),
         ]);
-        let info = check_github_update_with_network(&network, true, false)
+        let info = check_github_update_with_network(&network, true, false, None)
             .await
             .unwrap();
         assert!(info.available && info.auto_update_ready && info.prerelease);
@@ -1335,7 +1651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 只读api镜像发现即使提供摘要也不可获得自动安装权限() {
+    async fn 只读api镜像发现时若官方github清单不可达则绝不可获得自动安装权限() {
         for include_prerelease in [false, true] {
             let endpoint = if include_prerelease {
                 GITHUB_RELEASES_API
@@ -1371,8 +1687,11 @@ mod tests {
                     json
                 },
             ));
+            let pinned_official =
+                build_versioned_updater_endpoint(UPDATER_JSON_ENDPOINTS[0], version).unwrap();
+            steps.push(manifest_failure(&pinned_official));
             let network = MockUpdateNetwork::new(steps);
-            let info = check_github_update_with_network(&network, include_prerelease, false)
+            let info = check_github_update_with_network(&network, include_prerelease, false, None)
                 .await
                 .unwrap();
             assert!(info.available);
@@ -1389,6 +1708,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 预发布通道官方api限流经镜像发现正式版后若官方github清单可达仍可一键更新() {
+        let version = "99.1.0";
+        let pinned_official =
+            build_versioned_updater_endpoint(UPDATER_JSON_ENDPOINTS[0], version).unwrap();
+        let network = MockUpdateNetwork::new([
+            api_failure(GITHUB_RELEASES_API, true, "HTTP 403 rate limit"),
+            api_step(
+                &format!("https://gh-proxy.com/{GITHUB_RELEASES_API}"),
+                true,
+                serde_json::json!([release_json(version)]),
+            ),
+            manifest_step_with_raw(
+                &pinned_official,
+                version,
+                serde_json::json!({
+                    "notes_en": "# v99.1.0\n- English release note from manifest",
+                    "notes_tw": "# v99.1.0\n- 繁體更新說明"
+                }),
+            ),
+        ]);
+        let info = check_github_update_with_network(&network, true, false, Some("en"))
+            .await
+            .unwrap();
+        assert!(info.available && info.auto_update_ready);
+        assert!(!info.prerelease);
+        assert_eq!(info.source.as_deref(), Some("github.com"));
+        assert_eq!(
+            info.body.as_deref(),
+            Some("# v99.1.0\n- English release note from manifest")
+        );
+        network.assert_finished();
+    }
+
+    #[tokio::test]
+    async fn 历史版本清单缺少多语言字段时按当前界面语言拉取对应更新说明() {
+        let version = "99.1.0";
+        let network = MockUpdateNetwork::new([
+            manifest_step(UPDATER_JSON_ENDPOINTS[0], version),
+            api_step(&trusted_tag_endpoint(version), false, release_json(version)),
+            NetworkStep::LocalizedNotes(
+                version.to_string(),
+                "tw".to_string(),
+                Some("# v99.1.0\n- 繁體中文精選更新".to_string()),
+            ),
+        ]);
+        let info = check_github_update_with_network(&network, false, false, Some("zh-TW"))
+            .await
+            .unwrap();
+        assert!(info.available && info.auto_update_ready);
+        assert_eq!(info.body.as_deref(), Some("# v99.1.0\n- 繁體中文精選更新"));
+        network.assert_finished();
+    }
+
+    #[tokio::test]
     async fn 正式latest清单失败后可复用官方发现摘要检查固定tag清单() {
         let mut steps: Vec<_> = UPDATER_JSON_ENDPOINTS
             .iter()
@@ -1402,7 +1775,7 @@ mod tests {
         let pinned = build_versioned_updater_endpoint(UPDATER_JSON_ENDPOINTS[0], "99.1.0").unwrap();
         steps.push(manifest_step(&pinned, "99.1.0"));
         let network = MockUpdateNetwork::new(steps);
-        let info = check_github_update_with_network(&network, false, false)
+        let info = check_github_update_with_network(&network, false, false, None)
             .await
             .unwrap();
         assert!(info.available && info.auto_update_ready);
@@ -1423,7 +1796,7 @@ mod tests {
             steps.push(manifest_step(&pinned, "99.2.0-rc.3"));
         }
         let network = MockUpdateNetwork::new(steps);
-        let info = check_github_update_with_network(&network, true, false)
+        let info = check_github_update_with_network(&network, true, false, None)
             .await
             .unwrap();
         assert!(info.available && info.prerelease);
@@ -1439,7 +1812,7 @@ mod tests {
                 .iter()
                 .map(|endpoint| NetworkStep::Manifest(endpoint.to_string(), Ok(None))),
         );
-        let info = check_github_update_with_network(&network, false, false)
+        let info = check_github_update_with_network(&network, false, false, None)
             .await
             .unwrap();
         assert!(!info.available && !info.auto_update_ready);
@@ -1453,7 +1826,7 @@ mod tests {
             false,
             release_json("99.1.0"),
         )]);
-        let info = check_github_update_with_network(&network, false, true)
+        let info = check_github_update_with_network(&network, false, true, None)
             .await
             .unwrap();
         assert!(info.available && !info.auto_update_ready);

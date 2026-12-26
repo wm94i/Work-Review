@@ -458,6 +458,14 @@ jobs:
           DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
           VER="${VERSION#v}"
           NOTES="$(cat release_notes.md)"
+          NOTES_EN=""
+          NOTES_TW=""
+          if [[ -f "docs/release-notes/v${VER}-en.md" ]]; then
+            NOTES_EN="$(cat "docs/release-notes/v${VER}-en.md")"
+          fi
+          if [[ -f "docs/release-notes/v${VER}-tw.md" ]]; then
+            NOTES_TW="$(cat "docs/release-notes/v${VER}-tw.md")"
+          fi
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
           MAC_AARCH64_FILE="$(find all-artifacts -type f -name '*_aarch64.app.tar.gz' | sort | head -n 1 || true)"
@@ -489,8 +497,12 @@ jobs:
           json="$(jq -n \
             --arg version "$VER" \
             --arg notes "$NOTES" \
+            --arg notes_en "$NOTES_EN" \
+            --arg notes_tw "$NOTES_TW" \
             --arg pub_date "$PUB_DATE" \
-            '{version: $version, notes: $notes, pub_date: $pub_date, platforms: {}}')"
+            '{version: $version, notes: $notes, pub_date: $pub_date, platforms: {}}
+             | if $notes_en != "" then .notes_en = $notes_en else . end
+             | if $notes_tw != "" then .notes_tw = $notes_tw else . end')"
 
           add_platform() {
             local platform_key="$1"

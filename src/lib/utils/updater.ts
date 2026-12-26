@@ -1,3 +1,4 @@
+import { get } from 'svelte/store';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { listen as tauriListen } from '@tauri-apps/api/event';
 import { relaunch as relaunchApp } from '@tauri-apps/plugin-process';
@@ -5,7 +6,7 @@ import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { confirm as openConfirm, type ConfirmOptions } from '$lib/stores/confirm.ts';
 import { resolveExternalHref } from '$lib/actions/externalLinks.ts';
 import { showToast as defaultShowToast, type ToastType } from '$lib/stores/toast.ts';
-import { t } from '$lib/i18n/index.ts';
+import { locale as localeStore, t } from '$lib/i18n/index.ts';
 
 const UPDATE_STATUS_EVENT = 'update-status';
 
@@ -242,7 +243,9 @@ export function createUpdateFlow(dependencies: UpdateFlowDependencies): RunUpdat
     try {
       onStatusChange(translate('updater.checking'));
 
-      const releaseInfo = await invoke<GithubUpdateInfo>('check_github_update');
+      const releaseInfo = await invoke<GithubUpdateInfo>('check_github_update', {
+        locale: get(localeStore),
+      });
       await invoke<void>('update_last_check_time').catch((error) => {
         warn('记录更新检查时间失败:', error);
       });

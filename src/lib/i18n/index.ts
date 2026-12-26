@@ -9,6 +9,8 @@ const DEFAULT_LOCALE: Locale = 'zh-CN';
 
 export const SUPPORTED_LOCALES = ['zh-CN', 'en', 'zh-TW', 'ar'] as const;
 export type Locale = typeof SUPPORTED_LOCALES[number];
+export const SYSTEM_LOCALE_PREFERENCE = 'system' as const;
+export type LocalePreference = typeof SYSTEM_LOCALE_PREFERENCE | Locale;
 
 export type TranslationValue =
   | string
@@ -187,9 +189,14 @@ const MESSAGES = {
 
 
 export const locale = writable<Locale>(DEFAULT_LOCALE);
+export const localePreference = writable<LocalePreference>(DEFAULT_LOCALE);
 
 function isSupportedLocale(value: string): value is Locale {
   return SUPPORTED_LOCALES.some((localeCode) => localeCode === value);
+}
+
+function isSystemLocalePreference(value?: string | null): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === SYSTEM_LOCALE_PREFERENCE;
 }
 
 function normalizeLocale(value?: string | null): Locale {
@@ -202,19 +209,25 @@ function normalizeLocale(value?: string | null): Locale {
     return normalized;
   }
 
-  if (normalized.toLowerCase().startsWith('zh-tw') || normalized.toLowerCase().startsWith('zh-hk')) {
+  const lower = normalized.toLowerCase();
+  if (
+    lower.startsWith('zh-tw')
+    || lower.startsWith('zh-hk')
+    || lower.startsWith('zh-mo')
+    || lower.startsWith('zh-hant')
+  ) {
     return 'zh-TW';
   }
 
-  if (normalized.toLowerCase().startsWith('zh')) {
+  if (lower.startsWith('zh')) {
     return 'zh-CN';
   }
 
-  if (normalized.toLowerCase().startsWith('en')) {
+  if (lower.startsWith('en')) {
     return 'en';
   }
 
-  if (normalized.toLowerCase().startsWith('ar')) {
+  if (lower.startsWith('ar')) {
     return 'ar';
   }
 
@@ -233,13 +246,13 @@ function getStoredLocale(): string | null {
   }
 }
 
-function persistLocale(nextLocale: Locale): void {
+function persistLocale(nextPreference: LocalePreference): void {
   if (typeof window === 'undefined') {
     return;
   }
 
   try {
-    window.localStorage.setItem(LOCALE_STORAGE_KEY, nextLocale);
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, nextPreference);
   } catch {
     // ignore persistence errors
   }
@@ -261,17 +274,66 @@ function detectBrowserLocale(): Locale {
 }
 
 export function initializeLocale(preferredLocale?: string | null): Locale {
-  const nextLocale = normalizeLocale(preferredLocale || getStoredLocale() || detectBrowserLocale());
+  const trimmedPreferred = typeof preferredLocale === 'string' ? preferredLocale.trim() : '';
+  if (trimmedPreferred) {
+    return setLocalePreference(trimmedPreferred);
+  }
+
+  const stored = getStoredLocale();
+  const trimmedStored = typeof stored === 'string' ? stored.trim() : '';
+  if (isSystemLocalePreference(trimmedStored)) {
+    const detected = detectBrowserLocale();
+    localePreference.set(SYSTEM_LOCALE_PREFERENCE);
+    locale.set(detected);
+    persistLocale(SYSTEM_LOCALE_PREFERENCE);
+    return detected;
+  }
+
+  const nextLocale = normalizeLocale(trimmedStored || detectBrowserLocale());
+  localePreference.set(nextLocale);
   locale.set(nextLocale);
   persistLocale(nextLocale);
   return nextLocale;
 }
 
-export function setLocale(nextLocale?: string | null): Locale {
-  const normalized = normalizeLocale(nextLocale);
+export function setLocalePreference(preference?: string | null): Locale {
+  if (isSystemLocalePreference(preference)) {
+    const detected = detectBrowserLocale();
+    localePreference.set(SYSTEM_LOCALE_PREFERENCE);
+    locale.set(detected);
+    persistLocale(SYSTEM_LOCALE_PREFERENCE);
+    return detected;
+  }
+
+  const normalized = normalizeLocale(preference);
+  localePreference.set(normalized);
   locale.set(normalized);
   persistLocale(normalized);
   return normalized;
+}
+
+export function setLocale(nextLocale?: string | null): Locale {
+  return setLocalePreference(nextLocale);
+}
+
+export function applySyncedLocale(nextLocale?: string | null): Locale {
+  const normalized = normalizeLocale(nextLocale);
+  locale.set(normalized);
+  return normalized;
+}
+
+export function syncSystemLocale(): Locale | null {
+  if (get(localePreference) !== SYSTEM_LOCALE_PREFERENCE) {
+    return null;
+  }
+
+  const detected = detectBrowserLocale();
+  if (detected === get(locale)) {
+    return null;
+  }
+
+  locale.set(detected);
+  return detected;
 }
 
 export function cycleLocale(): Locale {

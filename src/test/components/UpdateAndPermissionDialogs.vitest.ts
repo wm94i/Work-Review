@@ -536,6 +536,51 @@ describe('Toast action, UpdateDialog & MacPermissionGuideDialog', () => {
     });
   });
 
+  it('distinguishes GitHub verification fallback copy from unsupported install mode copy', async () => {
+    setLocale('zh-CN');
+    invokeMock.mockResolvedValue('macos');
+
+    const first = render(UpdateDialog);
+    openUpdateModal({
+      currentVersion: '1.2.3-rc.2',
+      latestVersion: '1.2.3',
+      available: true,
+      autoUpdateReady: false,
+      prerelease: false,
+      releaseUrl: 'https://github.com/wm94i/Work-Review/releases/tag/v1.2.3',
+      body: '### 修复\n- 优化更新校验',
+      source: 'github-release-mirror',
+    });
+
+    const macDialog = await screen.findByRole('dialog');
+    await waitFor(() => {
+      expect(macDialog.textContent).toContain('无法直连 GitHub 完成官方校验');
+      expect(macDialog.textContent).not.toContain('当前安装模式需前往发布页手动下载更新');
+    });
+
+    first.unmount();
+    resetUpdaterStore();
+    invokeMock.mockResolvedValue('linux');
+
+    render(UpdateDialog);
+    openUpdateModal({
+      currentVersion: '1.2.2',
+      latestVersion: '1.2.3',
+      available: true,
+      autoUpdateReady: false,
+      prerelease: false,
+      releaseUrl: 'https://github.com/wm94i/Work-Review/releases/tag/v1.2.3',
+      body: '### 修复\n- 优化更新校验',
+      source: 'github-release-api',
+    });
+
+    const linuxDialog = await screen.findByRole('dialog');
+    await waitFor(() => {
+      expect(linuxDialog.textContent).toContain('当前安装模式需前往发布页手动下载更新');
+      expect(linuxDialog.textContent).not.toContain('无法直连 GitHub 完成官方校验');
+    });
+  });
+
   it('opens MacPermissionGuideDialog after macOS update, invokes settings and auto-closes when granted on focus', async () => {
     setLocale('zh-CN');
     let granted = false;

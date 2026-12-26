@@ -166,6 +166,59 @@ test('语言设置、循环和文档方向应使用规范化后的 locale', asyn
   });
 });
 
+test('跟随系统语言偏好应持久化 system、响应语言变更并支持跨窗口同步不覆盖存储', async () => {
+  const storage = createStorage();
+  const mockNavigator = {
+    languages: ['en-US'],
+    language: 'en-US',
+  };
+
+  await withEnvironment({
+    window: { localStorage: storage },
+    navigator: mockNavigator,
+  }, async () => {
+    const i18n = await importFresh('system-preference');
+
+    assert.equal(i18n.setLocalePreference('system'), 'en');
+    assert.equal(get(i18n.localePreference), 'system');
+    assert.equal(get(i18n.locale), 'en');
+    assert.deepEqual(storage.writes.at(-1), ['work-review.locale', 'system']);
+
+    // 系统语言未变化时 syncSystemLocale 返回 null
+    assert.equal(i18n.syncSystemLocale(), null);
+
+    // 模拟系统语言切换为繁体中文（macOS BCP-47 zh-Hant-TW）
+    mockNavigator.languages = ['zh-Hant-TW'];
+    mockNavigator.language = 'zh-Hant-TW';
+    assert.equal(i18n.syncSystemLocale(), 'zh-TW');
+    assert.equal(get(i18n.locale), 'zh-TW');
+    assert.equal(get(i18n.localePreference), 'system');
+
+    // 桌宠等子窗口收到广播同步具体语言时，不得把共享 localStorage 中的 system 覆盖掉
+    const writesBeforeSync = storage.writes.length;
+    assert.equal(i18n.applySyncedLocale('zh-CN'), 'zh-CN');
+    assert.equal(get(i18n.locale), 'zh-CN');
+    assert.equal(storage.writes.length, writesBeforeSync);
+    assert.equal(storage.getItem('work-review.locale'), 'system');
+
+    // 重启后重新初始化应保持 system 偏好，并按当前系统语言解析
+    const reloaded = await importFresh('system-preference-reload');
+    assert.equal(reloaded.initializeLocale(), 'zh-TW');
+    assert.equal(get(reloaded.localePreference), 'system');
+    assert.equal(get(reloaded.locale), 'zh-TW');
+    assert.equal(storage.getItem('work-review.locale'), 'system');
+
+    // 切换到固定语言后，syncSystemLocale 应忽略后续系统语言变更
+    assert.equal(reloaded.setLocalePreference('en'), 'en');
+    assert.equal(get(reloaded.localePreference), 'en');
+    assert.deepEqual(storage.writes.at(-1), ['work-review.locale', 'en']);
+    mockNavigator.languages = ['ar-SA'];
+    mockNavigator.language = 'ar-SA';
+    assert.equal(reloaded.syncSystemLocale(), null);
+    assert.equal(get(reloaded.locale), 'en');
+  });
+});
+
 test('SSR 与 localStorage 读写异常不应中断语言初始化', async () => {
   await withEnvironment({}, async () => {
     const i18n = await importFresh('ssr');

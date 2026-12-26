@@ -11,6 +11,7 @@
   import AvatarPopover from '../../lib/components/Avatar/AvatarPopover.svelte';
   import {
     applyLocaleToDocument,
+    applySyncedLocale,
     initializeLocale,
     locale,
     t,
@@ -1098,7 +1099,7 @@
       const localeOff = await listen('locale-changed', (event) => {
         const nextLocale = event.payload;
         if (typeof nextLocale === 'string' && nextLocale) {
-          initializeLocale(nextLocale);
+          applySyncedLocale(nextLocale);
         }
       });
       if (!registerUnlisten(localeOff, (fn) => { unlistenLocaleChanged = fn; })) return;

@@ -37,6 +37,16 @@
 
   let runtimePlatform = $state('');
   let relaunching = $state(false);
+  const isVerificationFallback = $derived(
+    Boolean(release)
+    && !release?.autoUpdateReady
+    && !isPortable
+    && (
+      release?.source === 'github-release-mirror'
+      || runtimePlatform === 'macos'
+      || runtimePlatform === 'windows'
+    ),
+  );
 
   $effect(() => {
     if (!uiState.modalOpen || runtimePlatform) {
@@ -208,7 +218,10 @@
             </div>
           {:else if !release.autoUpdateReady}
             <p class="text-sm leading-6 text-slate-600 dark:text-[#adbac7]">
-              {tr('updater.manualDownloadNote', { version: release.latestVersion })}
+              {tr(
+                isVerificationFallback ? 'updater.verificationFallbackNote' : 'updater.manualDownloadNote',
+                { version: release.latestVersion },
+              )}
             </p>
           {/if}
 

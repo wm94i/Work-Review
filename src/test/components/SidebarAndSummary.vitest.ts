@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { mockIPC } from '@tauri-apps/api/mocks';
 import { push } from 'svelte-spa-router';
-import { setLocale, t } from '$lib/i18n/index.ts';
+import { locale, localePreference, setLocale, t } from '$lib/i18n/index.ts';
 import Sidebar from '$lib/components/Sidebar.svelte';
 import Summary from '../../routes/timeline/Summary.svelte';
 
@@ -49,6 +51,63 @@ describe('Sidebar & Summary (Svelte 5 + svelte-spa-router v5 behavioral tests)',
     const themeBtn = screen.getByRole('button', { name: t('sidebar.themeTitle.system') });
     await fireEvent.click(themeBtn);
     expect(onThemeChange).toHaveBeenCalledWith('light');
+  });
+
+  it('supports switching to follow-system locale in Sidebar menu and syncs resolved concrete locale', async () => {
+    setLocale('zh-CN');
+    const ipcCalls: Array<{ cmd: string; payload: unknown }> = [];
+    mockIPC((cmd, payload) => {
+      ipcCalls.push({ cmd, payload });
+      return null;
+    });
+
+    const originalLanguages = Object.getOwnPropertyDescriptor(navigator, 'languages');
+    const originalLanguage = Object.getOwnPropertyDescriptor(navigator, 'language');
+    Object.defineProperty(navigator, 'languages', {
+      configurable: true,
+      value: ['en-US'],
+    });
+    Object.defineProperty(navigator, 'language', {
+      configurable: true,
+      value: 'en-US',
+    });
+
+    try {
+      render(Sidebar, {
+        props: {
+          isRecording: true,
+          isPaused: false,
+          theme: 'system',
+        },
+      });
+
+      const localeButton = screen.getByRole('button', { name: t('sidebar.localeButtonTitle') });
+      await fireEvent.click(localeButton);
+
+      const systemOption = await screen.findByRole('menuitemradio', { name: /AUTO\s+跟随系统/ });
+      expect(systemOption.getAttribute('aria-checked')).toBe('false');
+
+      await fireEvent.click(systemOption);
+
+      await waitFor(() => {
+        expect(get(localePreference)).toBe('system');
+        expect(get(locale)).toBe('en');
+        expect(localeButton.textContent).toContain('System');
+      });
+
+      expect(ipcCalls).toContainEqual({
+        cmd: 'set_app_locale',
+        payload: { locale: 'en' },
+      });
+    } finally {
+      if (originalLanguages) {
+        Object.defineProperty(navigator, 'languages', originalLanguages);
+      }
+      if (originalLanguage) {
+        Object.defineProperty(navigator, 'language', originalLanguage);
+      }
+      setLocale('zh-CN');
+    }
   });
 
   it('redirects legacy Summary route with date to /timeline?date=...&summary=1', async () => {

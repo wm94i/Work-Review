@@ -59,6 +59,7 @@ export default {
       },
       localeButtonTitle: '切换语言',
       localeNames: {
+        system: '跟随系统',
         zhCN: '简体中文',
         zhTW: '繁體中文',
         en: '英语',
@@ -473,6 +474,7 @@ export default {
       prereleaseBadge: '测试版',
       prereleaseRiskNote: '测试版可能不稳定，更新前请先备份完整数据目录。',
       manualDownloadNote: '检测到新版本 v{version}，当前安装模式需前往发布页手动下载更新。',
+      verificationFallbackNote: '检测到新版本 v{version}，但当前网络暂时无法直连 GitHub 完成官方校验（可能受网络或接口限流影响），可稍后重试或前往发布页手动下载。',
       releaseNotesTitle: '更新内容',
       viewFullNotes: '查看完整发布页',
       macosUpgradeNote: '安装完成后将自动重启；因公开包采用临时签名，重启后如系统提示权限失效，可按引导一键前往系统设置恢复。',
