@@ -856,7 +856,10 @@
     void loadStorageStats();
   }
 
-  async function handleDataDirChanged() {
+  async function handleDataDirChanged(event?: CustomEvent<{ dataDir?: string }>) {
+    if (event?.detail?.dataDir) {
+      dataDir = event.detail.dataDir;
+    }
     storageStats = null;
     try {
       dataDir = await invoke<string>('get_data_dir');

@@ -284,11 +284,8 @@ fn followup_activities(
     let filter = work_review_core::privacy::PrivacyFilter::from_config(privacy);
     rows.into_iter()
         .filter(|row| {
-            filter.check_privacy_full(
-                &row.app_name,
-                &row.window_title,
-                row.browser_url.as_deref(),
-            ) == work_review_core::privacy::PrivacyAction::Record
+            filter.check_privacy_full(&row.app_name, &row.window_title, row.browser_url.as_deref())
+                == work_review_core::privacy::PrivacyAction::Record
         })
         .collect()
 }

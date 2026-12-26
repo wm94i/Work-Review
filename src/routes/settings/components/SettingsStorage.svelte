@@ -494,10 +494,11 @@
     isMigrating = true;
     try {
       const result = await invoke<ChangeDataDirResult>('change_data_dir', { targetDir: nextDir });
-      if (!result.oldDataDir) {
+      if (!result.oldDataDir || result.oldDataDir === result.dataDir) {
         showToast(t('settingsStorage.alreadyCurrentDir'));
         return;
       }
+      dataDir = result.dataDir;
       cleanupCandidateDir = result.oldDataDir;
       showToast(t('settingsStorage.migrated'), 'success');
       dispatch('dataDirChanged', result);

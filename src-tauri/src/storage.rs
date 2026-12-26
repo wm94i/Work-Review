@@ -639,7 +639,8 @@ mod tests {
 
     #[test]
     fn 存储统计应单遍累计多日截图并在失效缓存后反映最新变化() {
-        let dir = std::env::temp_dir().join(format!("storage-stats-cache-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("storage-stats-cache-{}", uuid::Uuid::new_v4()));
         let old_dir = dir.join("screenshots/2020-01-01");
         let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
         let today_dir = dir.join("screenshots").join(&today);

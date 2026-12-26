@@ -4098,10 +4098,7 @@ fn get_browser_url_via_system_events(process_name: &str) -> Option<String> {
     .ok()?;
 
     if !output.status.success() {
-        log::warn!(
-            "获取浏览器 UI URL 失败: status={:?}",
-            output.status.code()
-        );
+        log::warn!("获取浏览器 UI URL 失败: status={:?}", output.status.code());
         return None;
     }
 
@@ -4201,10 +4198,7 @@ fn get_browser_url_uncached_macos(app_name: &str, window_title: &str) -> Option<
         }
         log::debug!("浏览器 AppleScript 返回空或无效 URL，尝试窗口标题兜底");
     } else {
-        log::warn!(
-            "获取浏览器 URL 失败: status={:?}",
-            output.status.code()
-        );
+        log::warn!("获取浏览器 URL 失败: status={:?}", output.status.code());
     }
 
     infer_browser_page_hint(window_title)
