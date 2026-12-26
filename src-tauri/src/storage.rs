@@ -5,6 +5,29 @@ use work_review_core::config::StorageConfig;
 use work_review_core::database::Database;
 use work_review_core::error::{AppError, Result};
 
+/// 受管子目录不得指向其他位置。文件已不存在时由调用方处理缺失情况。
+pub(crate) fn ensure_no_link(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT，包括目录联接
+    };
+    #[cfg(not(windows))]
+    let linked = meta.is_symlink();
+    if linked {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "拒绝访问存储目录中的链接",
+        ));
+    }
+    Ok(())
+}
+
 /// 递归遍历目录（替代 walkdir）
 fn walk_dir_recursive(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -19,10 +42,12 @@ fn walk_dir_recursive(dir: &Path) -> Vec<PathBuf> {
                     }
                 };
                 let path = entry.path();
-                if path.is_dir() {
-                    files.extend(walk_dir_recursive(&path));
-                } else {
-                    files.push(path);
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() && ensure_no_link(&path).is_ok() => {
+                        files.extend(walk_dir_recursive(&path));
+                    }
+                    Ok(kind) if kind.is_file() => files.push(path),
+                    _ => {}
                 }
             }
         }
@@ -61,6 +86,8 @@ impl StorageManager {
         database: &Database,
         _maintenance_guard: &crate::commands::DataMaintenanceGuard,
     ) -> Result<CleanupResult> {
+        ensure_no_link(&self.data_dir.join("screenshots"))?;
+        ensure_no_link(&self.data_dir.join("ocr_logs"))?;
         // 元数据清理须由用户显式开启；先完成数据库事务，失败时不继续删文件。
         self.cleanup_old_metadata(database)?;
 
@@ -130,7 +157,8 @@ impl StorageManager {
             let entry = entry?;
             let path = entry.path();
 
-            if path.is_dir() {
+            if entry.file_type()?.is_dir() {
+                ensure_no_link(&path)?;
                 // 目录名格式: YYYY-MM-DD
                 if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
                     if let Ok(date) = NaiveDate::parse_from_str(dir_name, "%Y-%m-%d") {
@@ -179,7 +207,7 @@ impl StorageManager {
             let entry = entry?;
             let path = entry.path();
 
-            if path.is_file() {
+            if entry.file_type()?.is_file() {
                 if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
                     if let Ok(date) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") {
                         if date < cutoff_date {
@@ -215,7 +243,9 @@ impl StorageManager {
         // 收集所有日期目录并排序
         let mut date_dirs: Vec<_> = fs::read_dir(&screenshots_dir)?
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_dir())
+            .filter(|e| {
+                e.file_type().is_ok_and(|kind| kind.is_dir()) && ensure_no_link(&e.path()).is_ok()
+            })
             .filter_map(|e| {
                 e.path()
                     .file_name()
@@ -286,6 +316,7 @@ impl StorageManager {
         let screenshots_dir = self.data_dir.join("screenshots");
 
         let mut stats = StorageStats::default();
+        ensure_no_link(&screenshots_dir)?;
 
         if !screenshots_dir.exists() {
             return Ok(stats);
@@ -329,6 +360,34 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use work_review_core::database::Activity;
+
+    #[cfg(unix)]
+    #[test]
+    fn 后台清理与空间统计不得跟随截图链接() {
+        let _serial = crate::commands::DATA_MAINTENANCE_TEST_LOCK.lock().unwrap();
+        let maintenance = crate::commands::try_acquire_data_maintenance_lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("cleanup-link-{}", uuid::Uuid::new_v4()));
+        let private = dir.join("other/2020-01-01/keep.jpg");
+        fs::create_dir_all(private.parent().unwrap()).unwrap();
+        fs::write(&private, b"keep").unwrap();
+        std::os::unix::fs::symlink(dir.join("other"), dir.join("screenshots")).unwrap();
+        let manager = StorageManager::new(
+            &dir,
+            StorageConfig {
+                screenshot_retention_days: 1,
+                ..Default::default()
+            },
+        );
+        let db = Database::new(Path::new(":memory:")).unwrap();
+        let result = manager.cleanup(&db, &maintenance);
+        let stats = manager.get_stats();
+        drop(maintenance);
+        drop(_serial);
+        assert!(private.is_file());
+        assert!(result.is_err());
+        assert!(stats.is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn 删除截图目录时应先清空本地路径并保留远程地址() {
@@ -403,7 +462,7 @@ mod tests {
             .earliest()
             .unwrap()
             .timestamp();
-        let insert = |timestamp| {
+        let insert = |timestamp, duration| {
             db.insert_activity(&Activity {
                 id: None,
                 timestamp,
@@ -412,7 +471,7 @@ mod tests {
                 screenshot_path: String::new(),
                 ocr_text: Some("Private OCR".into()),
                 category: "development".into(),
-                duration: 1,
+                duration,
                 browser_url: Some("https://example.org".into()),
                 executable_path: None,
                 semantic_category: None,
@@ -421,9 +480,11 @@ mod tests {
             })
             .unwrap()
         };
-        let old_id = insert(boundary - 1);
-        let boundary_id = insert(boundary);
-        let recent_id = insert(Local::now().timestamp());
+        // timestamp 是终点：截至午夜的最后一秒属于前日，午夜采样点和紧随的第一秒属于保留日。
+        let old_id = insert(boundary, 1);
+        let boundary_id = insert(boundary, 0);
+        let first_second_id = insert(boundary + 1, 1);
+        let recent_id = insert(Local::now().timestamp(), 1);
         let mut config = StorageConfig::default();
         let mut manager = StorageManager::new(&dir, config.clone());
 
@@ -454,6 +515,7 @@ mod tests {
         manager.cleanup(&db, &maintenance).unwrap();
         assert!(db.get_activity_by_id(old_id).unwrap().is_none());
         assert!(db.get_activity_by_id(boundary_id).unwrap().is_some());
+        assert!(db.get_activity_by_id(first_second_id).unwrap().is_some());
         assert!(db.get_activity_by_id(recent_id).unwrap().is_some());
         manager.cleanup(&db, &maintenance).unwrap();
         assert!(db.get_activity_by_id(recent_id).unwrap().is_some());

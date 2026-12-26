@@ -57,6 +57,7 @@
     thumbnail?: string | null;
     thumbnailLoading?: boolean;
     _privacyLevel?: PrivacyLevel;
+    groupDuration?: number;
   }
 
   interface TimelineFocusPayload {
@@ -85,7 +86,8 @@
   }
 
   interface CleanupResult {
-    deleted?: number;
+    deleted: number;
+    failed_screenshot_paths: string[];
   }
 
   type ProjectRuleField = 'app' | 'title' | 'domain' | 'url_path' | 'executable_path';
@@ -999,7 +1001,9 @@
 
   // 加载更多
   async function loadMore() {
-    if (loadingMore || !hasMore) return;
+    if (loadingMore) return;
+    if (hasActiveFilter) return loadMatches();
+    if (!hasMore) return;
     const requestId = ++loadMoreRequestId;
     const requestDate = selectedDate;
     const requestOffset = offset;
@@ -1185,6 +1189,8 @@
     const previewThumbnail = getTimelineThumbnail(activity);
     selectedActivity = {
       ...activity,
+      groupDuration: activity.duration,
+      duration: activity.latest_duration ?? activity.duration,
       thumbnail: getTimelineThumbnail(activity),
       thumbnailLoading: !!activity.screenshot_path,
     };
@@ -1209,11 +1215,14 @@
     const [freshActivity, thumbnail, privacyLevel, resolvedProject] = await Promise.all([freshActivityPromise, fullImagePromise, loadPrivacyLevel(activity), projectPromise]);
     if (requestId !== viewActivityRequestId) return;
 
-    const resolvedActivity = freshActivity || activity;
+    const resolvedActivity = freshActivity
+      ? activityForSelectedDay(freshActivity)
+      : { ...activity, duration: activity.latest_duration ?? activity.duration };
 
     selectedActivityProject = resolvedProject;
     selectedActivity = {
       ...resolvedActivity,
+      groupDuration: activity.duration,
       thumbnail: thumbnail || previewThumbnail,
       thumbnailLoading: false,
       _privacyLevel: privacyLevel,
@@ -1329,6 +1338,17 @@
     detailTrigger = null;
   }
 
+  async function finishCleanup(result: CleanupResult, summary: string) {
+    cache.invalidate('activities');
+    await loadTimeline();
+    const failed = result.failed_screenshot_paths.length;
+    if (failed) {
+      showToast(`${summary} ${t('settingsStorage.clearPartial', { count: failed })}`, 'warning', 8000);
+    } else {
+      showToast(summary, 'success');
+    }
+  }
+
   // 删除单条活动记录（连带截图）
   async function deleteActivity(activity: TimelineActivity | null): Promise<void> {
     if (!activity?.id) return;
@@ -1338,17 +1358,15 @@
       message: t('timeline.deleteActivityMessage', {
         appName: getPreferredTimelineAppName(activity) || activity.app_name,
         time: formatTimelineAnchor(activity.timestamp),
-      }),
+      }) + ' ' + t('timeline.cleanupRecordsHint'),
       confirmText: t('timeline.confirmDelete'),
       cancelText: t('timeline.cancel'),
     });
     if (!ok) return;
     try {
-      await invoke('delete_activity', { id: activity.id });
+      const res = await invoke<CleanupResult>('delete_activity', { id: activity.id });
       closeDetail();
-      cache.invalidate('overview');
-      await loadTimeline();
-      showToast(t('timeline.activityDeleted'), 'success');
+      await finishCleanup(res, t('timeline.activityDeleted'));
     } catch (e) {
       showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     }
@@ -1400,6 +1418,14 @@
     return Math.floor(new Date(y, m - 1, d, hh, mm, 0).getTime() / 1000);
   }
 
+  // 实时事件和详情是原始行，列表由后端按所选本地日裁剪。
+  function activityForSelectedDay(activity: TimelineActivity): TimelineActivity {
+    const start = localDateToTs(selectedDate, '');
+    const end = localEndDateToExclusiveTs(selectedDate, '');
+    const duration = Math.min(activity.timestamp, end) - Math.max(activity.timestamp - activity.duration, start);
+    return { ...activity, duration: Math.max(0, duration) };
+  }
+
   // 后端按半开区间 [start_ts, end_ts) 清理：结束边界推进到下一分钟 / 次日 00:00（兼顾 DST 与 :59 秒）
   function localEndDateToExclusiveTs(dateStr: string, timeStr: string): number {
     if (!dateStr) return 0;
@@ -1417,7 +1443,7 @@
     const ok = await confirm({
       tone: 'warning',
       title: t('timeline.deleteByDateTitle'),
-      message: t('timeline.deleteByDateMessage', { date: selectedDate }),
+      message: t('timeline.deleteByDateMessage', { date: selectedDate }) + ' ' + t('timeline.cleanupRecordsHint'),
       confirmText: t('timeline.confirmDelete'),
       cancelText: t('timeline.cancel'),
     });
@@ -1427,12 +1453,7 @@
       const res = await invoke<CleanupResult>('delete_activities_by_date', {
         date: selectedDate,
       });
-      cache.invalidate('overview');
-      await loadTimeline();
-      showToast(
-        t('timeline.deletedByDate', { count: res?.deleted ?? 0, date: selectedDate }),
-        'success',
-      );
+      await finishCleanup(res, t('timeline.deletedByDate', { count: res.deleted, date: selectedDate }));
     } catch (e) {
       showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
@@ -1458,7 +1479,7 @@
       message: t('timeline.deleteByRangeMessage', {
         start: `${cleanupRangeStart}${cleanupRangeStartTime ? ' ' + cleanupRangeStartTime : ''}`,
         end: `${cleanupRangeEnd}${cleanupRangeEndTime ? ' ' + cleanupRangeEndTime : ''}`,
-      }),
+      }) + ' ' + t('timeline.cleanupRecordsHint'),
       confirmText: t('timeline.confirmDelete'),
       cancelText: t('timeline.cancel'),
     });
@@ -1466,9 +1487,7 @@
     cleanupBusy = true;
     try {
       const res = await invoke<CleanupResult>('delete_activities_by_range', { startTs, endTs });
-      cache.invalidate('overview');
-      await loadTimeline();
-      showToast(t('timeline.deletedByRange', { count: res?.deleted ?? 0 }), 'success');
+      await finishCleanup(res, t('timeline.deletedByRange', { count: res.deleted }));
     } catch (e) {
       showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
@@ -1481,7 +1500,7 @@
     const ok = await confirm({
       tone: 'warning',
       title: t('timeline.deleteByAppTitle'),
-      message: t('timeline.deleteByAppMessage', { appName: cleanupApp }),
+      message: t('timeline.deleteByAppMessage', { appName: cleanupApp }) + ' ' + t('timeline.cleanupRecordsHint'),
       confirmText: t('timeline.confirmDelete'),
       cancelText: t('timeline.cancel'),
     });
@@ -1491,12 +1510,7 @@
       const res = await invoke<CleanupResult>('delete_activities_by_app', {
         appName: cleanupApp,
       });
-      cache.invalidate('overview');
-      await loadTimeline();
-      showToast(
-        t('timeline.deletedByApp', { count: res?.deleted ?? 0, appName: cleanupApp }),
-        'success',
-      );
+      await finishCleanup(res, t('timeline.deletedByApp', { count: res.deleted, appName: cleanupApp }));
     } catch (e) {
       showToast(formatUserError(e, t('common.saveFailedRetry')), 'error');
     } finally {
@@ -1504,7 +1518,7 @@
     }
   }
 
-  // 快捷筛选（按应用 / 窗口标题 / 网址关键词及分类即时过滤已加载记录）
+  // 在后台筛选全天记录，保留未筛选列表的分页位置。
   let filterQuery = '';
   let filterCategory = 'all';
 
@@ -1523,6 +1537,11 @@
       seen.add(key);
       list.push({ key, name: getCategoryMeta(key).name });
     }
+    if (hasMore) {
+      for (const cat of $categoryStore) {
+        if (!seen.has(cat.key)) list.push({ key: cat.key, name: getCategoryMeta(cat.key).name });
+      }
+    }
     return list;
   })();
 
@@ -1532,20 +1551,53 @@
 
   $: normalizedFilterQuery = filterQuery.trim().toLowerCase();
   $: hasActiveFilter = normalizedFilterQuery.length > 0 || filterCategory !== 'all';
-  $: filteredActivities = hasActiveFilter
-    ? activities.filter((item) => {
-        if (filterCategory !== 'all' && (item.category || 'other') !== filterCategory) {
-          return false;
-        }
-        if (!normalizedFilterQuery) return true;
-        return [
-          item.app_name,
-          getTimelineAppName(item),
-          item.window_title,
-          item.browser_url || '',
-        ].some((val) => Boolean(val && val.toLowerCase().includes(normalizedFilterQuery)));
-      })
-    : activities;
+  let matches: TimelineActivity[] = [];
+  let moreMatches = false;
+  let filterTimer: ReturnType<typeof setTimeout> | undefined;
+  $: filteredActivities = hasActiveFilter ? matches : activities;
+
+  async function loadMatches() {
+    const requestId = ++loadMoreRequestId;
+    const date = selectedDate;
+    loadingMore = true;
+    loadMoreError = null;
+    try {
+      const page = await timelineGateway.getPage({
+        date, limit: PAGE_SIZE, offset: matches.length,
+        query: normalizedFilterQuery, category: filterCategory === 'all' ? undefined : filterCategory,
+      });
+      if (requestId !== loadMoreRequestId || date !== selectedDate) return;
+      const seen = new Set(matches.map(item => item.id));
+      matches = [...matches, ...page.filter(item => !seen.has(item.id))];
+      moreMatches = page.length === PAGE_SIZE;
+      page.forEach(item => loadThumbnail(item.screenshot_path));
+      preloadAppIcons(page, invokeAppIcon);
+    } catch (e) {
+      if (requestId !== loadMoreRequestId || date !== selectedDate) return;
+      loadMoreError = formatUserError(e, t('common.loadFailedRetry'));
+      moreMatches = true;
+    } finally {
+      if (requestId === loadMoreRequestId) loadingMore = false;
+    }
+  }
+
+  function resetMatches(active: boolean) {
+    clearTimeout(filterTimer);
+    filterTimer = undefined;
+    loadMoreRequestId += 1;
+    matches = [];
+    moreMatches = false;
+    loadMoreError = null;
+    loadingMore = active;
+    if (active) filterTimer = setTimeout(loadMatches, 180);
+  }
+
+  // 日期、筛选条件或原始列表变化时使在途响应失效，避免旧结果写到新列表。
+  $: {
+    normalizedFilterQuery;
+    filterCategory;
+    if (hasActiveFilter || filterTimer !== undefined) resetMatches(hasActiveFilter && !loading && activities.length > 0);
+  }
 
   // 记录上次加载的日期
   let lastLoadedDate: string | null = null;
@@ -1562,7 +1614,7 @@
     loadTimeline();
   }
 
-  $: featuredActivityIds = new Set(selectFeaturedActivityIds(activities));
+  $: featuredActivityIds = new Set(selectFeaturedActivityIds(filteredActivities));
 
   // 检查是否是今天（随 currentTime 响应跨午夜翻转，避免次日截图混入昨日列表）
   $: todayDateStr = formatLocalDateString(currentTime);
@@ -1648,7 +1700,7 @@
           if (newActivity.screenshot_path) {
             loadThumbnail(newActivity.screenshot_path);
           }
-          activities = upsertTimelineActivity(activities, newActivity);
+          activities = upsertTimelineActivity(activities, activityForSelectedDay(newActivity));
           cache.invalidate('overview');
         }
       });
@@ -1666,6 +1718,8 @@
 
   onDestroy(() => {
     componentDestroyed = true;
+    loadMoreRequestId += 1;
+    clearTimeout(filterTimer);
     if (unlisten) unlisten();
     if (clockInterval) clearInterval(clockInterval);
     if (handleVisibilityChange) document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -1812,7 +1866,7 @@
         {/if}
         {#if hasActiveFilter}
           <span class="timeline-filter-meta">
-            {t('timeline.filterCount', { shown: filteredActivities.length, total: activities.length })}
+            {loadingMore && !matches.length ? t('common.loading') : t('timeline.filterCount', { shown: matches.length })}
           </span>
           <button
             type="button"
@@ -1825,7 +1879,7 @@
       </div>
 
       <!-- 时间线列表 -->
-      {#if filteredActivities.length === 0 && hasActiveFilter}
+      {#if filteredActivities.length === 0 && hasActiveFilter && !loadingMore && !loadMoreError}
         <div class="timeline-filter-empty">
           <p>{t('timeline.filterEmpty')}</p>
           <button type="button" class="page-control-btn" on:click={clearTimelineFilter}>
@@ -1939,7 +1993,7 @@
       {/if}
 
       <!-- 加载更多按钮 -->
-      {#if hasMore}
+      {#if hasActiveFilter ? moreMatches : hasMore}
         <div class="timeline-load-more">
           {#if loadMoreError}
             <div class="mb-2 flex items-center justify-center gap-2 text-xs text-red-600 dark:text-red-300" role="alert">
@@ -1965,7 +2019,7 @@
             {/if}
           </button>
         </div>
-      {:else if activities.length > 0}
+      {:else if filteredActivities.length > 0}
         <div class="timeline-load-more timeline-load-more-end">
           {t('timeline.noMore')}
         </div>
@@ -2047,7 +2101,11 @@
                   <path stroke-linecap="round" stroke-linejoin="round" d="M10 2h4m-2 11l3-3m5 3a8 8 0 11-16 0 8 8 0 0116 0z" />
                 </svg>
                 <span class="sr-only">{t('timeline.detail.duration')}</span>
-                {formatDuration(selectedActivity.duration)}
+                {#if selectedActivity.groupDuration && selectedActivity.groupDuration > selectedActivity.duration}
+                  {t('timeline.detail.visitDuration', { current: formatDuration(selectedActivity.duration), total: formatDuration(selectedActivity.groupDuration) })}
+                {:else}
+                  {formatDuration(selectedActivity.duration)}
+                {/if}
               </span>
               <span class="timeline-detail-meta-divider" aria-hidden="true"></span>
               <span class="timeline-detail-meta-category" style={`--chip-color: ${info.color}`}>
@@ -2489,6 +2547,7 @@
             <button
               type="button"
               class="timeline-detail-delete"
+              disabled={!selectedActivity.id}
               title={t('timeline.deleteActivity')}
               on:click={() => deleteActivity(selectedActivity)}
             >

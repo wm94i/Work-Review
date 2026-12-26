@@ -112,7 +112,7 @@ pub async fn decide(
     let parsed = match parse_reply(&content) {
         Some(p) => p,
         None => {
-            log::debug!("桌宠主动开口返回非 JSON，跳过: {content}");
+            log::debug!("桌宠主动开口返回非 JSON，跳过 (len={})", content.len());
             return fallback(now_ms, generation);
         }
     };

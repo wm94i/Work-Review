@@ -3,7 +3,7 @@
 use crate::AppState;
 use std::sync::{Arc, Mutex};
 use tauri::State;
-use work_review_core::database::Activity;
+use work_review_core::database::{Activity, TimelineEntry};
 use work_review_core::error::AppError;
 
 use super::shared::{collect_privacy_filters, filter_activities_by_privacy};
@@ -15,39 +15,48 @@ pub(crate) fn get_timeline_inner(
     offset: Option<u32>,
     state: &Arc<Mutex<AppState>>,
 ) -> Result<Vec<Activity>, AppError> {
+    Ok(timeline_page(&date, limit, offset, None, None, state)?
+        .into_iter()
+        .map(|entry| entry.activity)
+        .collect())
+}
+
+fn timeline_page(
+    date: &str,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    query: Option<&str>,
+    category: Option<&str>,
+    state: &Mutex<AppState>,
+) -> Result<Vec<TimelineEntry>, AppError> {
     let (database, ignored_apps, excluded_domains) = {
         let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
         let (ignored_apps, excluded_domains) = collect_privacy_filters(&guard);
         (guard.database.clone(), ignored_apps, excluded_domains)
     };
-    let clamped_limit = limit.map(|l| l.clamp(1, 50_000));
-    let has_privacy_filters = !ignored_apps.is_empty() || !excluded_domains.is_empty();
-    let paged = if has_privacy_filters {
-        // 先按隐私规则过滤再执行分页切片：避免 SQL LIMIT 先截断后过滤导致单页条数 < PAGE_SIZE，
-        // 从而让前端误判 hasMore = false 并截断当日剩余全部时间线记录。
-        let all_day = database.get_timeline(&date, Some(50_000), Some(0))?;
-        let filtered = filter_activities_by_privacy(all_day, &ignored_apps, &excluded_domains);
-        let offset_val = offset.unwrap_or(0) as usize;
-        let result: Vec<Activity> = match clamped_limit {
-            Some(limit_val) => filtered
-                .into_iter()
-                .skip(offset_val)
-                .take(limit_val as usize)
-                .collect(),
-            None => filtered.into_iter().skip(offset_val).collect(),
-        };
-        log::info!(
-            "隐私过滤: 需过滤应用 {:?}, 域名 {:?}，本页结果 {} 条",
-            ignored_apps,
-            excluded_domains,
-            result.len()
-        );
-        result
-    } else {
-        database.get_timeline(&date, clamped_limit, offset)?
-    };
-
-    Ok(paged)
+    let query = query.unwrap_or_default().trim().to_lowercase();
+    database.get_timeline_page(
+        date,
+        limit.unwrap_or(1000).clamp(1, 50_000),
+        offset.unwrap_or(0),
+        |item| {
+            let key = if item.category.is_empty() {
+                "other"
+            } else {
+                &item.category
+            };
+            super::shared::activity_visible(item, &ignored_apps, &excluded_domains)
+                && category.is_none_or(|c| c == key)
+                && (query.is_empty()
+                    || [
+                        item.app_name.as_str(),
+                        item.window_title.as_str(),
+                        item.browser_url.as_deref().unwrap_or_default(),
+                    ]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&query)))
+        },
+    )
 }
 
 /// 获取指定日期的时间线
@@ -56,12 +65,23 @@ pub async fn get_timeline(
     date: String,
     limit: Option<u32>,
     offset: Option<u32>,
+    query: Option<String>,
+    category: Option<String>,
     state: State<'_, Arc<Mutex<AppState>>>,
-) -> Result<Vec<Activity>, AppError> {
+) -> Result<Vec<TimelineEntry>, AppError> {
     let state_arc = state.inner().clone();
-    tokio::task::spawn_blocking(move || get_timeline_inner(date, limit, offset, &state_arc))
-        .await
-        .map_err(|e| AppError::Unknown(format!("时间线查询任务异常: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        timeline_page(
+            &date,
+            limit,
+            offset,
+            query.as_deref(),
+            category.as_deref(),
+            &state_arc,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("时间线查询任务异常: {e}")))?
 }
 
 /// 获取单个活动（用于刷新详情页，获取最新 OCR 结果）
@@ -198,12 +218,12 @@ pub async fn get_screenshot_thumbnail(
     path: String,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<String, AppError> {
-    super::shared::validate_relative_path(&path)?;
-    let (full_path, screenshot_service) = {
+    let (data_dir, screenshot_service) = {
         let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        (guard.data_dir.join(&path), guard.screenshot_service.clone())
+        (guard.data_dir.clone(), guard.screenshot_service.clone())
     };
     tokio::task::spawn_blocking(move || {
+        let full_path = crate::screenshot::checked_screenshot_path(&data_dir, &path)?;
         screenshot_service.generate_thumbnail_base64(&full_path, 400)
     })
     .await
@@ -216,14 +236,16 @@ pub async fn get_screenshot_full(
     path: String,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<String, AppError> {
-    super::shared::validate_relative_path(&path)?;
-    let (full_path, screenshot_service) = {
+    let (data_dir, screenshot_service) = {
         let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        (guard.data_dir.join(&path), guard.screenshot_service.clone())
+        (guard.data_dir.clone(), guard.screenshot_service.clone())
     };
-    tokio::task::spawn_blocking(move || screenshot_service.generate_full_image_base64(&full_path))
-        .await
-        .map_err(|e| AppError::Unknown(format!("原图加载任务异常: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let full_path = crate::screenshot::checked_screenshot_path(&data_dir, &path)?;
+        screenshot_service.generate_full_image_base64(&full_path)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("原图加载任务异常: {e}")))?
 }
 
 #[cfg(test)]
@@ -321,6 +343,27 @@ mod tests {
             15,
             "两页合计应覆盖全部 15 条正常记录且无重复"
         );
+        let page = timeline_page(
+            "2026-06-22",
+            Some(1),
+            Some(0),
+            Some("wInDoW 0"),
+            Some("development"),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].activity.window_title, "Window 0");
+        let json = serde_json::to_value(&page[0]).unwrap();
+        assert_eq!(json["latest_duration"], 60);
+        assert_eq!(json["duration"], 60);
+        for (query, category) in [("SecretApp", None), ("Window 0", Some("other"))] {
+            assert!(
+                timeline_page("2026-06-22", Some(12), None, Some(query), category, &state)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         let _ = std::fs::remove_dir_all(&cleanup_dir);
     }
 }

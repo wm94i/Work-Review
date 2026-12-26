@@ -31,7 +31,7 @@ export interface CacheState {
   config: unknown | null;
 }
 
-export type CacheInvalidationType = 'overview' | 'timeline' | 'report';
+export type CacheInvalidationType = 'overview' | 'timeline' | 'report' | 'activities';
 export type CacheValidityKey = 'overview' | 'timeline' | 'reports';
 
 export interface CacheStore {
@@ -311,6 +311,10 @@ function createCache(): CacheStore {
 
     invalidate(type, date = null) {
       update((state) => {
+        if (type === 'activities') {
+          // 按应用或区间清理可能跨日期、跨语言；不能顺带清掉配置和生成锁。
+          return { ...createInitialState(), config: state.config, reportGenerating: state.reportGenerating };
+        }
         if (type === 'overview') {
           return {
             ...state,

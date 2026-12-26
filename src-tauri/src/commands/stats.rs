@@ -910,19 +910,12 @@ pub(crate) fn get_focus_metrics_inner(
         date_from.as_deref(),
         date_to.as_deref(),
     )?;
-    let raw_activities = ctx.database.get_activities_in_range_without_ocr(
-        Some(&start_date),
-        Some(&end_date),
-        10_000,
-    )?;
-    let activities = super::shared::filter_activities_by_privacy(
-        raw_activities,
+    ctx.database.get_focus_metrics_filtered(
+        &start_date,
+        &end_date,
         &ctx.ignored_apps,
         &ctx.excluded_domains,
-    );
-    Ok(work_review_core::work_intelligence::compute_focus_metrics(
-        &activities,
-    ))
+    )
 }
 
 /// 获取专注度与上下文切换/打断指标
@@ -1305,7 +1298,9 @@ fn remove_screenshot_directory(
     directory: &std::path::Path,
     result: &mut OldActivitiesCleanupResult,
 ) {
-    let entries = match std::fs::read_dir(directory) {
+    let entries = match crate::storage::ensure_no_link(directory)
+        .and_then(|()| std::fs::read_dir(directory))
+    {
         Ok(entries) => entries,
         Err(error) => {
             record_screenshot_cleanup_failure(data_dir, directory, &error, result);
@@ -1360,7 +1355,9 @@ where
         ..Default::default()
     };
     let screenshots_dir = data_dir.join("screenshots");
-    let entries = match std::fs::read_dir(&screenshots_dir) {
+    let entries = match crate::storage::ensure_no_link(&screenshots_dir)
+        .and_then(|()| std::fs::read_dir(&screenshots_dir))
+    {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(result),
         Err(error) => {
@@ -1412,10 +1409,12 @@ where
 pub async fn clear_old_activities(
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<serde_json::Value, AppError> {
-    let data_dir = {
-        let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        state.data_dir.clone()
-    };
+    let _maintenance = super::try_acquire_data_maintenance_lock()?;
+    let data_dir = state
+        .lock()
+        .map_err(|e| AppError::Unknown(e.to_string()))?
+        .data_dir
+        .clone();
 
     // 获取要保留的日期（今天和昨天）
     let today_date = chrono::Local::now().date_naive();
@@ -1448,26 +1447,54 @@ pub async fn clear_old_activities(
     }))
 }
 
-/// 按相对 data_dir 的路径删除截图文件（连带同目录 `.thumb.jpg` 缓存），返回成功删除的原图文件数
-fn remove_screenshot_files(data_dir: &std::path::Path, paths: Vec<String>) -> usize {
-    let mut removed = 0usize;
-    for p in paths {
-        if p.is_empty() {
-            continue;
-        }
-        let path = data_dir.join(&p);
-        if path.exists() {
-            match std::fs::remove_file(&path) {
-                Ok(_) => removed += 1,
-                Err(e) => log::warn!("删除截图文件失败 {}: {e}", path.display()),
+/// 原图和缩略图分别删除。已不存在视为幂等成功，但不计入删除数。
+fn remove_screenshot_files(
+    data_dir: &std::path::Path,
+    paths: Vec<String>,
+) -> OldActivitiesCleanupResult {
+    let mut result = OldActivitiesCleanupResult::default();
+    for raw in paths {
+        let path = match crate::screenshot::checked_screenshot_path(data_dir, &raw) {
+            Ok(path) => path,
+            Err(_) => {
+                result.failed_screenshot_paths.push(raw);
+                continue;
+            }
+        };
+        let thumb = crate::screenshot::ScreenshotService::thumbnail_cache_path(&path);
+        for file in [&path, &thumb] {
+            match std::fs::remove_file(file) {
+                Ok(()) => result.deleted_screenshots += usize::from(file == &path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => record_screenshot_cleanup_failure(data_dir, file, &e, &mut result),
             }
         }
-        let thumb_path = crate::screenshot::ScreenshotService::thumbnail_cache_path(&path);
-        if thumb_path != path && thumb_path.exists() {
-            let _ = std::fs::remove_file(&thumb_path);
-        }
     }
-    removed
+    result
+}
+
+fn delete_with_screenshots(
+    state: &Mutex<AppState>,
+    delete: impl FnOnce(&work_review_core::database::Database) -> Result<(usize, Vec<String>), AppError>,
+) -> Result<serde_json::Value, AppError> {
+    // 数据库提交到文件删除之间不能发生换库或恢复。
+    let _maintenance = super::try_acquire_data_maintenance_lock()?;
+    let (data_dir, paths, deleted) = {
+        let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+        let (deleted, paths) = delete(&guard.database)?;
+        (guard.data_dir.clone(), paths, deleted)
+    };
+    let cleanup = remove_screenshot_files(&data_dir, paths);
+    log::info!(
+        "清理活动: {deleted} 条记录, {} 张截图, {} 个路径失败",
+        cleanup.deleted_screenshots,
+        cleanup.failed_screenshot_paths.len()
+    );
+    Ok(serde_json::json!({
+        "deleted": deleted,
+        "removed_screenshots": cleanup.deleted_screenshots,
+        "failed_screenshot_paths": cleanup.failed_screenshot_paths,
+    }))
 }
 
 /// 删除单条活动记录（连带删除对应截图文件，OCR 文本随行删除）
@@ -1476,14 +1503,7 @@ pub async fn delete_activity(
     id: i64,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<serde_json::Value, AppError> {
-    let (data_dir, paths, deleted) = {
-        let s = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        let (deleted, paths) = s.database.delete_activity_by_id(id)?;
-        (s.data_dir.clone(), paths, deleted)
-    };
-    let removed = remove_screenshot_files(&data_dir, paths);
-    log::info!("删除单条活动 id={id}: {deleted} 条记录, {removed} 张截图");
-    Ok(serde_json::json!({ "deleted": deleted, "removed_screenshots": removed }))
+    delete_with_screenshots(state.inner(), |db| db.delete_activity_by_id(id))
 }
 
 /// 删除指定日期（本地时区全天）的全部活动记录（连带截图）
@@ -1492,14 +1512,7 @@ pub async fn delete_activities_by_date(
     date: String,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<serde_json::Value, AppError> {
-    let (data_dir, paths, deleted) = {
-        let s = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        let (deleted, paths) = s.database.delete_activities_by_date(&date)?;
-        (s.data_dir.clone(), paths, deleted)
-    };
-    let removed = remove_screenshot_files(&data_dir, paths);
-    log::info!("按日期删除 {date}: {deleted} 条记录, {removed} 张截图");
-    Ok(serde_json::json!({ "deleted": deleted, "removed_screenshots": removed }))
+    delete_with_screenshots(state.inner(), |db| db.delete_activities_by_date(&date))
 }
 
 /// 删除指定时间段 [start_ts, end_ts)（Unix 秒）内的全部活动记录（连带截图）
@@ -1509,14 +1522,9 @@ pub async fn delete_activities_by_range(
     end_ts: i64,
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<serde_json::Value, AppError> {
-    let (data_dir, paths, deleted) = {
-        let s = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        let (deleted, paths) = s.database.delete_activities_by_range(start_ts, end_ts)?;
-        (s.data_dir.clone(), paths, deleted)
-    };
-    let removed = remove_screenshot_files(&data_dir, paths);
-    log::info!("按时间段删除 [{start_ts}, {end_ts}): {deleted} 条记录, {removed} 张截图");
-    Ok(serde_json::json!({ "deleted": deleted, "removed_screenshots": removed }))
+    delete_with_screenshots(state.inner(), |db| {
+        db.delete_activities_by_range(start_ts, end_ts)
+    })
 }
 
 /// 删除指定应用的活动记录；start_ts/end_ts 同时给定时只删该时间段内的，否则删该应用全部（连带截图）
@@ -1528,17 +1536,13 @@ pub async fn delete_activities_by_app(
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<serde_json::Value, AppError> {
     let date_range = match (start_ts, end_ts) {
-        (Some(s), Some(e)) => Some((s, e)),
-        _ => None,
+        (Some(s), Some(e)) if s < e => Some((s, e)),
+        (None, None) => None,
+        _ => return Err(AppError::Config("请指定完整且有效的清理区间".into())),
     };
-    let (data_dir, paths, deleted) = {
-        let s = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        let (deleted, paths) = s.database.delete_activities_by_app(&app_name, date_range)?;
-        (s.data_dir.clone(), paths, deleted)
-    };
-    let removed = remove_screenshot_files(&data_dir, paths);
-    log::info!("按应用删除 {app_name}: {deleted} 条记录, {removed} 张截图");
-    Ok(serde_json::json!({ "deleted": deleted, "removed_screenshots": removed }))
+    delete_with_screenshots(state.inner(), |db| {
+        db.delete_activities_by_app(&app_name, date_range)
+    })
 }
 
 #[cfg(test)]
@@ -1553,6 +1557,60 @@ mod tests {
             "work-review-clear-old-activities-{label}-{}",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn 专注度应覆盖万条之后的记录并按实际跨日交集统计() {
+        use chrono::TimeZone;
+        let state = crate::tasks::recording::recording_continuity_tests::test_state();
+        let db = state.lock().unwrap().database.clone();
+        let midnight = chrono::Local
+            .with_ymd_and_hms(2026, 8, 5, 0, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let mut activity = work_review_core::database::Activity {
+            id: None,
+            timestamp: midnight + 120,
+            app_name: "Code".into(),
+            window_title: "test".into(),
+            screenshot_path: String::new(),
+            ocr_text: None,
+            category: "development".into(),
+            duration: 300,
+            browser_url: None,
+            executable_path: None,
+            semantic_category: None,
+            semantic_confidence: None,
+            screenshot_url: None,
+        };
+        db.insert_activity(&activity).unwrap();
+        let total = |from: &str, to: &str| {
+            get_focus_metrics_inner(
+                Some("range".into()),
+                None,
+                Some(from.into()),
+                Some(to.into()),
+                &state,
+            )
+            .unwrap()
+            .total_duration
+        };
+        assert_eq!(total("2026-08-04", "2026-08-04"), 180);
+        assert_eq!(total("2026-08-05", "2026-08-05"), 120);
+        activity.duration = 1;
+        for i in 1..=10_000 {
+            activity.timestamp = midnight + 120 + i;
+            db.insert_activity(&activity).unwrap();
+        }
+        assert_eq!(total("2026-08-04", "2026-08-05"), 10_300);
+        state.lock().unwrap().config.privacy.app_rules.push(
+            work_review_core::config::AppPrivacyRule {
+                app_name: "Code".into(),
+                level: work_review_core::config::PrivacyLevel::Ignored,
+            },
+        );
+        assert_eq!(total("2026-08-04", "2026-08-05"), 0);
     }
 
     #[test]
@@ -1630,6 +1688,48 @@ mod tests {
             Some("休息娱乐"),
             "空规则列表应原样返回"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 清理历史不能跟随截图根目录链接() {
+        let root = clear_old_activities_test_dir("linked-shots");
+        std::fs::create_dir_all(root.join("private/2026-08-01")).unwrap();
+        let private = root.join("private/2026-08-01/keep.jpg");
+        std::fs::write(&private, b"keep").unwrap();
+        std::os::unix::fs::symlink(root.join("private"), root.join("screenshots")).unwrap();
+        let result = clear_old_activities_storage(
+            &root,
+            NaiveDate::from_ymd_opt(2026, 8, 2).unwrap(),
+            || Ok(1),
+        )
+        .unwrap();
+        assert!(private.is_file());
+        assert_eq!(result.failed_screenshot_paths, ["screenshots"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 时间线清理只删除截图目录内的文件并报告缩略图失败() {
+        let root = clear_old_activities_test_dir("timeline");
+        let shots = root.join("screenshots/day");
+        std::fs::create_dir_all(shots.join("ok.thumb.jpg")).unwrap();
+        std::fs::write(shots.join("ok.jpg"), b"synthetic").unwrap();
+        let private = root.join("private.jpg");
+        std::fs::write(&private, b"keep").unwrap();
+        let result = remove_screenshot_files(
+            &root,
+            vec![
+                "screenshots/day/ok.jpg".into(),
+                "screenshots/day/gone.jpg".into(),
+                "screenshots/../private.jpg".into(),
+            ],
+        );
+        assert!(private.is_file());
+        assert!(!shots.join("ok.jpg").exists());
+        assert_eq!(result.deleted_screenshots, 1);
+        assert_eq!(result.failed_screenshot_paths.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

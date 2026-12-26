@@ -729,7 +729,7 @@ pub enum RemoteStorageProvider {
 }
 
 /// S3 兼容存储（MinIO）配置
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct S3Config {
     #[serde(default)]
     pub endpoint: String,
@@ -752,7 +752,7 @@ fn default_s3_region() -> String {
 }
 
 /// WebDAV 存储配置
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct WebDavConfig {
     #[serde(default)]
     pub url: String,
@@ -767,7 +767,7 @@ pub struct WebDavConfig {
 }
 
 /// 远程存储配置
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct RemoteStorageConfig {
     #[serde(default)]
     pub provider: RemoteStorageProvider,
@@ -971,6 +971,21 @@ pub fn sync_parent_directory(parent: &Path) -> io::Result<()> {
 pub fn sync_parent_directory(_parent: &Path) -> io::Result<()> {
     // 非 Unix 平台无通用目录句柄 fsync 接口（Windows 同卷重命名依赖 NTFS 日志）。
     Ok(())
+}
+
+/// 同目录原子替换；主配置保留上一版，独立目录偏好无需备份。
+pub fn write_config_file(path: &Path, content: &[u8], keep_backup: bool) -> io::Result<()> {
+    let parent = config_parent(path);
+    std::fs::create_dir_all(parent)?;
+    let (mut pending, mut file) = PendingConfigFile::create(path)?;
+    file.write_all(content)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    if keep_backup {
+        update_config_backup(path)?;
+    }
+    commit_pending_config(&mut pending, path, parent, sync_parent_directory)
 }
 
 fn commit_pending_config<F>(
@@ -2316,19 +2331,7 @@ impl AppConfig {
 
     /// 保存配置到文件
     pub fn save(&self, path: &Path) -> Result<()> {
-        let content = serde_json::to_vec_pretty(self)?;
-        let parent = config_parent(path);
-        std::fs::create_dir_all(parent)?;
-
-        let (mut pending_config, mut config_file) = PendingConfigFile::create(path)?;
-        config_file.write_all(&content)?;
-        config_file.flush()?;
-        config_file.sync_all()?;
-        drop(config_file);
-
-        update_config_backup(path)?;
-
-        commit_pending_config(&mut pending_config, path, parent, sync_parent_directory)?;
+        write_config_file(path, &serde_json::to_vec_pretty(self)?, true)?;
         Ok(())
     }
 

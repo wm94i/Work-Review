@@ -164,8 +164,6 @@
   let isCleaningPreviousDir = false;
   let cleanupCandidateDir = '';
   let localizedScreenshotModes: LocalizedScreenshotMode[] = [];
-  let screenshotIntervalLabel = '';
-  let retentionDaysLabel = '';
   let storageRetentionLabel = '';
   let keepForever = false;
   let isTestingRemote = false;
@@ -449,9 +447,17 @@
     
     isClearing = true;
     try {
-      await invoke<ClearOldActivitiesResult>('clear_old_activities');
-      showToast(t('settingsStorage.clearDone'), 'success');
-      cache.clear();
+      const result = await invoke<ClearOldActivitiesResult>('clear_old_activities');
+      const failed = result.failed_screenshot_paths.length;
+      const summary = t('settingsStorage.clearDone', {
+        activities: result.deleted_activities, screenshots: result.deleted_screenshots,
+      });
+      if (failed) {
+        showToast(`${summary} ${t('settingsStorage.clearPartial', { count: failed })}`, 'warning', 8000);
+      } else {
+        showToast(summary, 'success');
+      }
+      cache.invalidate('activities');
       dispatch('clearCache');
     } catch (e) {
       showToast(t('settingsStorage.clearFailed', { error: formatUserError(e, t('common.loadFailedRetry')) }), 'error');
@@ -486,7 +492,11 @@
     isMigrating = true;
     try {
       const result = await invoke<ChangeDataDirResult>('change_data_dir', { targetDir: nextDir });
-      cleanupCandidateDir = result?.oldDataDir || dataDir;
+      if (!result.oldDataDir) {
+        showToast(t('settingsStorage.alreadyCurrentDir'));
+        return;
+      }
+      cleanupCandidateDir = result.oldDataDir;
       showToast(t('settingsStorage.migrated'), 'success');
       dispatch('dataDirChanged', result);
     } catch (e) {
@@ -932,8 +942,6 @@
   $: usingDefaultDataDir = dataDir && defaultDataDir && dataDir === defaultDataDir;
   $: {
     currentLocale;
-    screenshotIntervalLabel = t('settingsStorage.secondsValue', { count: config?.screenshot_interval ?? 0 });
-    retentionDaysLabel = t('settingsStorage.daysValue', { count: config?.storage?.screenshot_retention_days ?? 0 });
     keepForever = config?.storage?.screenshot_retention_days === 0;
     storageRetentionLabel = t('settingsStorage.daysValue', { count: storageStats?.retention_days ?? 0 });
   }

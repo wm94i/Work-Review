@@ -185,76 +185,71 @@ fn is_focus_work_category(category: &str) -> bool {
     )
 }
 
+pub(crate) struct FocusSlice {
+    app_display: String,
+    app_key: String,
+    category: String,
+    start: i64,
+    end: i64,
+    duration: i64,
+}
+
+impl FocusSlice {
+    pub(crate) fn new(app: &str, category: String, start: i64, end: i64) -> Self {
+        let mut display = crate::categorize::normalize_display_app_name(app);
+        if display.trim().is_empty() {
+            display = app.trim().to_string();
+        }
+        Self {
+            app_key: display.to_lowercase(),
+            app_display: display,
+            category,
+            start,
+            end,
+            duration: end - start,
+        }
+    }
+}
+
 /// 基于隐私过滤后的活动流计算专注度、上下文切换与高频打断源指标。
 pub fn compute_focus_metrics(activities: &[Activity]) -> FocusMetrics {
-    if activities.is_empty() {
-        return FocusMetrics::default();
-    }
+    compute_focus_from_slices(
+        activities
+            .iter()
+            .filter(|a| a.duration > 0)
+            .map(|a| {
+                FocusSlice::new(
+                    &a.app_name,
+                    a.category.clone(),
+                    a.timestamp.saturating_sub(a.duration),
+                    a.timestamp,
+                )
+            })
+            .collect(),
+    )
+}
 
-    struct Slice {
-        app_display: String,
-        app_key: String,
-        category: String,
-        start: i64,
-        end: i64,
-        duration: i64,
-    }
-
-    let mut slices: Vec<Slice> = activities
-        .iter()
-        .filter(|a| a.duration > 0)
-        .map(|a| {
-            let dur = a.duration.max(1);
-            let display = crate::categorize::normalize_display_app_name(&a.app_name);
-            let display = if display.trim().is_empty() {
-                a.app_name.trim().to_string()
-            } else {
-                display
-            };
-            Slice {
-                app_key: display.to_lowercase(),
-                app_display: display,
-                category: a.category.clone(),
-                start: a.timestamp - dur,
-                end: a.timestamp,
-                duration: dur,
-            }
-        })
-        .collect();
-
+pub(crate) fn compute_focus_from_slices(mut slices: Vec<FocusSlice>) -> FocusMetrics {
     if slices.is_empty() {
         return FocusMetrics::default();
     }
     slices.sort_by_key(|s| (s.start, s.end));
 
-    // 1. 合并相邻同应用连续切片（gap <= 180s），得到每个“停留片段”
-    struct Run {
-        app_display: String,
-        app_key: String,
-        category: String,
-        start: i64,
-        end: i64,
-        duration: i64,
-    }
-
-    let mut runs: Vec<Run> = Vec::with_capacity(slices.len());
+    // 1. 同一浏览器也会在工作与娱乐之间切换，只合并应用和分类都相同的切片。
+    let mut runs: Vec<FocusSlice> = Vec::new();
     for slice in slices {
         if let Some(last) = runs.last_mut() {
             let gap = slice.start - last.end;
-            if last.app_key == slice.app_key && gap <= FOCUS_STREAK_GAP_SECONDS {
+            if last.app_key == slice.app_key
+                && last.category == slice.category
+                && gap <= FOCUS_STREAK_GAP_SECONDS
+            {
                 last.end = last.end.max(slice.end);
                 last.duration += slice.duration;
                 continue;
             }
         }
-        runs.push(Run {
-            app_display: slice.app_display,
-            app_key: slice.app_key,
-            category: slice.category,
-            start: slice.start,
-            end: slice.end,
-            duration: slice.duration,
-        });
+        runs.push(slice);
     }
 
     let total_duration: i64 = runs.iter().map(|r| r.duration).sum();
@@ -1791,20 +1786,28 @@ fn add_score<S: Into<String>>(matches: &mut [IntentMatch], label: &str, delta: i
 
 fn build_todo_sources(activity: &Activity) -> Vec<(String, i32, String)> {
     let mut candidates = Vec::new();
-    let mut texts = vec![activity.window_title.clone()];
-    if let Some(ocr_text) = &activity.ocr_text {
-        texts.push(ocr_text.clone());
-    }
-    if let Some(url) = &activity.browser_url {
-        texts.push(url.clone());
-    }
+    let texts = [
+        Some(activity.window_title.as_str()),
+        activity.ocr_text.as_deref(),
+        activity.browser_url.as_deref(),
+    ];
+    let checked = |line: &str| {
+        let item = line.trim_start_matches([' ', '\t', '-', '*', '+', '•']);
+        item.starts_with("[x]") || item.starts_with("[X]")
+    };
 
     let checkbox_regex = checkbox_regex();
     let explicit_regex = explicit_todo_regex();
     let action_regex = action_todo_regex();
 
-    for text in texts {
-        for capture in checkbox_regex.captures_iter(&text) {
+    // 已勾选行也可能包含 TODO 或动作词，需在所有提取规则之前过滤。
+    for text in texts
+        .into_iter()
+        .flatten()
+        .flat_map(str::lines)
+        .filter(|line| !checked(line))
+    {
+        for capture in checkbox_regex.captures_iter(text) {
             if let Some(matched) = capture.get(1) {
                 candidates.push((
                     truncate_text(matched.as_str(), TODO_TEXT_LIMIT),
@@ -1814,7 +1817,7 @@ fn build_todo_sources(activity: &Activity) -> Vec<(String, i32, String)> {
             }
         }
 
-        for capture in explicit_regex.captures_iter(&text) {
+        for capture in explicit_regex.captures_iter(text) {
             // capture.get(2) 取实际待办文本，跳过 "TODO:" / "待办：" 等前缀
             if let Some(matched) = capture.get(2).or_else(|| capture.get(0)) {
                 candidates.push((
@@ -1825,7 +1828,7 @@ fn build_todo_sources(activity: &Activity) -> Vec<(String, i32, String)> {
             }
         }
 
-        for capture in action_regex.captures_iter(&text) {
+        for capture in action_regex.captures_iter(text) {
             if let Some(matched) = capture.get(0) {
                 candidates.push((
                     truncate_text(&clean_todo_text(matched.as_str()), TODO_TEXT_LIMIT),
@@ -1837,10 +1840,11 @@ fn build_todo_sources(activity: &Activity) -> Vec<(String, i32, String)> {
     }
 
     let title_lower = activity.window_title.to_lowercase();
-    if title_lower.contains("issue")
-        || title_lower.contains("bug")
-        || title_lower.contains("pr #")
-        || title_lower.contains("任务")
+    if !checked(&title_lower)
+        && (title_lower.contains("issue")
+            || title_lower.contains("bug")
+            || title_lower.contains("pr #")
+            || title_lower.contains("任务"))
     {
         candidates.push((
             truncate_text(&activity.window_title, TODO_TEXT_LIMIT),
@@ -1854,7 +1858,7 @@ fn build_todo_sources(activity: &Activity) -> Vec<(String, i32, String)> {
 
 fn checkbox_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"(?m)\[[ xX]?\]\s*([^\n]{2,80})").expect("checkbox regex"))
+    REGEX.get_or_init(|| Regex::new(r"\[ ?\]\s*([^\n]{2,80})").expect("checkbox regex"))
 }
 
 fn explicit_todo_regex() -> &'static Regex {
@@ -2100,6 +2104,66 @@ mod tests {
                 || result.sessions[0].intent_label == "编码开发"
         );
         assert!(!result.summary.is_empty());
+    }
+
+    #[test]
+    fn 代码下标不是已勾选标记() {
+        let note = activity(
+            1_700_000_000,
+            "Notes",
+            "TODO: 支持 array[x] 下标",
+            120,
+            None,
+            None,
+        );
+        assert_eq!(extract_todos(&[note]).items.len(), 1);
+    }
+
+    #[test]
+    fn 已勾选项即使含动作词也不能重新进入待办() {
+        let notes = activity(
+            1_700_000_000,
+            "Notes",
+            "[X] 修复任务 #37",
+            120,
+            None,
+            Some("- [x] 发布版本\n- [X] TODO: 确认上线\n- [ ] 编写文档\n[] 回访客户"),
+        );
+        let result = extract_todos(&[notes]);
+        let mut titles: Vec<_> = result
+            .items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["回访客户", "编写文档"]);
+    }
+
+    #[test]
+    fn 同一浏览器切换工作与娱乐不能继承上一段的分类() {
+        let mut work = activity(
+            300,
+            "Chrome",
+            "工作资料",
+            300,
+            Some("https://docs.example"),
+            None,
+        );
+        work.category = "browser".into();
+        let mut video = activity(
+            1800,
+            "Chrome",
+            "娱乐视频",
+            1500,
+            Some("https://video.example"),
+            None,
+        );
+        video.category = "entertainment".into();
+        let metrics = compute_focus_metrics(&[work, video]);
+        assert_eq!(metrics.total_duration, 1800);
+        assert_eq!(metrics.longest_focus_seconds, 300);
+        assert_eq!(metrics.deep_focus_sessions, 0);
+        assert_eq!(metrics.context_switches, 0);
     }
 
     #[test]

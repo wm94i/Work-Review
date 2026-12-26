@@ -54,11 +54,21 @@ pub(crate) fn default_data_dir() -> PathBuf {
         .unwrap_or_else(system_data_dir)
 }
 
-fn load_preference(path: &Path) -> Option<PathBuf> {
-    let content = fs::read_to_string(path).ok()?;
-    let preference: DataDirPreference = serde_json::from_str(&content).ok()?;
-    let directory = preference.data_dir.trim();
-    (!directory.is_empty()).then(|| PathBuf::from(directory))
+fn load_preference(path: &Path) -> io::Result<Option<PathBuf>> {
+    let content = match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // 文件本身存在但链接已断开时，不得误判为首次启动。
+            crate::storage::ensure_no_link(path)?;
+            return Ok(None);
+        }
+        result => result?,
+    };
+    let preference: DataDirPreference =
+        serde_json::from_slice(&content).map_err(io::Error::other)?;
+    if preference.data_dir.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "数据目录为空"));
+    }
+    Ok(Some(PathBuf::from(preference.data_dir)))
 }
 
 fn validate_portable_target(portable: &Path, target: &Path) -> io::Result<()> {
@@ -99,19 +109,19 @@ fn save_preference_at(
         return Ok(());
     }
     if directory == default {
-        if preference.exists() {
-            fs::remove_file(preference)?;
-        }
-        return Ok(());
+        return match fs::remove_file(preference) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
     }
-    if let Some(parent) = preference.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let content = serde_json::to_string_pretty(&DataDirPreference {
-        data_dir: directory.to_string_lossy().to_string(),
+    let content = serde_json::to_vec_pretty(&DataDirPreference {
+        data_dir: directory
+            .to_str()
+            .ok_or_else(|| io::Error::other("无法保存非 Unicode 数据目录"))?
+            .to_string(),
     })
     .map_err(io::Error::other)?;
-    fs::write(preference, content)
+    work_review_core::config::write_config_file(preference, &content, false)
 }
 
 fn ensure_data_dir(path: &Path) -> io::Result<PathBuf> {
@@ -146,6 +156,14 @@ fn ensure_portable_dir(directory: &Path) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
+/// 仅查询下次启动会选中的目录，不创建目录或执行旧版迁移。
+pub(crate) fn configured_data_dir() -> io::Result<PathBuf> {
+    if let Some(portable) = portable_dir_at(&std::env::current_exe()?)? {
+        return Ok(portable);
+    }
+    Ok(load_preference(&preference_path())?.unwrap_or_else(system_data_dir))
+}
+
 pub(crate) fn resolve_data_dir() -> io::Result<PathBuf> {
     resolve_at(
         &std::env::current_exe()?,
@@ -163,7 +181,15 @@ fn resolve_at(executable: &Path, default: &Path, preference: &Path) -> io::Resul
             ))
         });
     }
-    let custom_preferred = load_preference(preference);
+    let custom_preferred = load_preference(preference).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "无法读取目录偏好 {}：{error}。请检查该文件，未切换到默认数据目录。",
+                preference.display()
+            ),
+        )
+    })?;
     let target = custom_preferred.as_deref().unwrap_or(default);
     let directory = match ensure_data_dir(target) {
         Ok(directory) => directory,
@@ -293,6 +319,48 @@ mod tests {
         .unwrap();
         assert!(!dirs.preference().exists());
         assert_eq!(dirs.resolve().unwrap(), dirs.default());
+    }
+
+    #[test]
+    fn 已存在但损坏的目录偏好不能静默切回默认库() {
+        let dirs = TestDirs::new();
+        fs::create_dir_all(dirs.preference().parent().unwrap()).unwrap();
+        for invalid in ["{", r#"{"data_dir":"   "}"#] {
+            fs::write(dirs.preference(), invalid).unwrap();
+            assert!(dirs.resolve().is_err());
+            assert!(!dirs.default().exists());
+            assert_eq!(fs::read_to_string(dirs.preference()).unwrap(), invalid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 目录偏好是失效链接时不得静默切回默认库() {
+        let dirs = TestDirs::new();
+        fs::create_dir_all(dirs.preference().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dirs.0.join("missing"), dirs.preference()).unwrap();
+        assert!(dirs.resolve().is_err());
+        assert!(!dirs.default().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 目录偏好保存须原子替换而不是改写旧文件() {
+        let dirs = TestDirs::new();
+        fs::create_dir_all(dirs.preference().parent().unwrap()).unwrap();
+        let original = dirs.0.join("original");
+        fs::write(&original, "original").unwrap();
+        fs::hard_link(&original, dirs.preference()).unwrap();
+        let custom = dirs.0.join("custom");
+        save_preference_at(
+            &dirs.executable(),
+            &dirs.default(),
+            &dirs.preference(),
+            &custom,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(original).unwrap(), "original");
+        assert_eq!(dirs.resolve().unwrap(), custom);
     }
 
     #[test]

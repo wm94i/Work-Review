@@ -237,6 +237,7 @@ pub(crate) fn compute_category_rules_signature(
     hash
 }
 
+#[cfg(test)]
 fn compute_privacy_filter_signature(ignored_apps: &[String], excluded_domains: &[String]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let feed = |h: &mut u64, bytes: &[u8]| {
@@ -274,6 +275,29 @@ pub(crate) fn apply_proactive_mood(
         }
         None => {}
     }
+}
+
+fn followup_activities(
+    rows: Vec<work_review_core::database::Activity>,
+    privacy: &work_review_core::config::PrivacyConfig,
+) -> Vec<work_review_core::database::Activity> {
+    let filter = work_review_core::privacy::PrivacyFilter::from_config(privacy);
+    rows.into_iter()
+        .filter(|row| {
+            filter.check_privacy_full(
+                &row.app_name,
+                &row.window_title,
+                row.browser_url.as_deref(),
+            ) == work_review_core::privacy::PrivacyAction::Record
+        })
+        .collect()
+}
+
+fn compute_privacy_config_signature(privacy: &work_review_core::config::PrivacyConfig) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let fp = crate::commands::privacy_fingerprint(privacy);
+    fnv1a_update(&mut hash, fp.as_bytes());
+    hash
 }
 
 fn followup_nudge_ready(last_emitted_at: Option<Instant>, now: Instant) -> bool {
@@ -534,7 +558,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             _ => continue,
         };
 
-        {
+        let privacy_action = {
             let mut state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
             state_guard.cached_active_window = Some((sampled_at, active_window.clone()));
             let rules = &state_guard.config.app_category_rules;
@@ -545,14 +569,19 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 cached_custom_categories = cats.clone();
                 cached_rules_signature = Some(sig);
             }
+            active_window.privacy_action(&state_guard.privacy_filter)
         };
         let app_category_rules = &cached_rules;
         let app_custom_categories = &cached_custom_categories;
 
-        if should_skip_transient_window(&active_window) || should_skip_system_window(&active_window)
+        if should_skip_transient_window(&active_window)
+            || should_skip_system_window(&active_window)
+            || privacy_action == work_review_core::privacy::PrivacyAction::Skip
         {
             continue;
         }
+        let privacy_allows_full =
+            privacy_action == work_review_core::privacy::PrivacyAction::Record;
 
         let input_idle = idle_detector.is_input_idle();
 
@@ -621,13 +650,24 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             avatar_engine::emit_avatar_bubble(&app, payload);
         }
 
+        let effective_title = if privacy_allows_full {
+            active_window.window_title.as_str()
+        } else {
+            ""
+        };
+        let effective_url = if privacy_allows_full {
+            active_window.browser_url.as_deref()
+        } else {
+            None
+        };
+
         let mut avatar_state = avatar_engine::apply_avatar_visual_settings(
             avatar_engine::derive_avatar_state_with_rules(
                 app_category_rules,
                 app_custom_categories,
                 &active_window.app_name,
-                &active_window.window_title,
-                active_window.browser_url.as_deref(),
+                effective_title,
+                effective_url,
                 input_idle,
                 avatar_generating_report,
             ),
@@ -642,8 +682,8 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
         let window_signature = format!(
             "{}|{}|{}",
             active_window.app_name,
-            active_window.window_title,
-            active_window.browser_url.as_deref().unwrap_or_default()
+            effective_title,
+            effective_url.unwrap_or_default()
         );
         let window_changed = last_window_signature.as_deref() != Some(window_signature.as_str());
         if last_proactive_app.as_deref() != Some(active_window.app_name.as_str()) {
@@ -699,10 +739,9 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             }
 
             log::info!(
-                "🐾 桌宠状态切换: {} -> {} | 窗口={} | 采集耗时={}ms",
+                "🐾 桌宠状态切换: {} -> {} | 采集耗时={}ms",
                 previous_mode,
                 next_avatar_state.mode,
-                window_signature,
                 collect_cost_ms
             );
 
@@ -710,8 +749,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             last_window_signature = Some(window_signature);
         } else if window_changed {
             log::debug!(
-                "🐾 桌宠检测到前台切换，但状态未变: {} | 采集耗时={}ms",
-                window_signature,
+                "🐾 桌宠检测到前台切换，但状态未变 | 采集耗时={}ms",
                 sampled_at.elapsed().as_millis()
             );
             last_window_signature = Some(window_signature);
@@ -728,22 +766,18 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                 .format("%Y-%m-%d")
                 .to_string();
 
-            let (database, ignored_apps, excluded_domains, persona, manual_followups) = {
+            let (database, privacy_config, persona, manual_followups) = {
                 let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                let (ignored_apps, excluded_domains) =
-                    crate::commands::collect_privacy_filters(&state_guard);
                 (
                     state_guard.database.clone(),
-                    ignored_apps,
-                    excluded_domains,
+                    state_guard.config.privacy.clone(),
                     state_guard.config.avatar_persona.clone(),
                     state_guard.config.avatar_followups.clone(),
                 )
             };
 
-            if scan_followups {
-                let privacy_sig =
-                    compute_privacy_filter_signature(&ignored_apps, &excluded_domains);
+            if scan_followups && privacy_allows_full {
+                let privacy_sig = compute_privacy_config_signature(&privacy_config);
                 let cached_sessions = cached_followup_sessions.take();
 
                 let active_window_clone = active_window.clone();
@@ -763,11 +797,7 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
                                 None,
                                 480,
                             )?;
-                            let filtered = crate::commands::filter_activities_by_privacy(
-                                raw,
-                                &ignored_apps,
-                                &excluded_domains,
-                            );
+                            let filtered = followup_activities(raw, &privacy_config);
                             Ok(work_review_core::work_intelligence::build_work_sessions(
                                 &filtered,
                             ))
@@ -828,10 +858,11 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
             }
         }
 
-        // 桌宠模型生成提醒：仅到点且无在途任务时懒解析模型，并交由独立异步任务执行，绝不阻塞主循环
+        // 桌宠模型生成提醒：仅到点、当前窗口允许完整记录且无在途任务时懒解析模型，并交由独立异步任务执行，绝不阻塞主循环
         let proactive_now_ms = chrono::Local::now().timestamp_millis().max(0) as u64;
         if proactive_handle.is_none()
             && avatar_proactive_ai_enabled
+            && privacy_allows_full
             && proactive_now_ms >= next_proactive_check_ms
         {
             let text_model = {
@@ -903,6 +934,41 @@ pub(crate) async fn background_avatar_task(state: Arc<Mutex<AppState>>, app: App
 mod tests {
     use super::*;
     use work_review_core::config::{AppCategoryRule, CustomCategory};
+
+    #[test]
+    fn 桌宠跟进不能继续使用已忽略或脱敏的历史活动() {
+        use work_review_core::config::PrivacyConfig;
+        use work_review_core::database::Activity;
+        let privacy = PrivacyConfig {
+            excluded_domains: vec!["internal.example".into()],
+            ..PrivacyConfig::default()
+        };
+        let activity = |app: &str, title: &str, url: Option<&str>| Activity {
+            id: Some(1),
+            timestamp: 12345,
+            app_name: app.into(),
+            window_title: title.into(),
+            browser_url: url.map(str::to_string),
+            duration: 600,
+            category: "work".into(),
+            screenshot_path: String::new(),
+            screenshot_url: None,
+            ocr_text: None,
+            executable_path: None,
+            semantic_category: None,
+            semantic_confidence: None,
+        };
+        let rows = vec![
+            activity("Editor", "一般工作记录", None),
+            activity("Editor", "银行账户", None),
+            activity("Chrome", "窗口", Some("https://internal.example/path")),
+            activity("Chrome", "无法确定域名", None),
+            activity("Bitwarden", "Private", None),
+        ];
+        let rows = followup_activities(rows, &privacy);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].window_title, "一般工作记录");
+    }
 
     #[test]
     fn 快速切窗后停留也应在节流结束时补扫最新窗口() {

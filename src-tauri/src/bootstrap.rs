@@ -134,6 +134,8 @@ pub(crate) fn copy_dir_contents(
     to: &Path,
     overwrite_existing: bool,
 ) -> Result<u64, std::io::Error> {
+    crate::storage::ensure_no_link(from)?;
+    crate::storage::ensure_no_link(to)?;
     std::fs::create_dir_all(to)?;
     let mut copied_files = 0;
 
@@ -142,12 +144,14 @@ pub(crate) fn copy_dir_contents(
         let source_path = entry.path();
         let target_path = to.join(entry.file_name());
 
-        if source_path.is_dir() {
+        if entry.file_type()?.is_dir() {
             copied_files += copy_dir_contents(&source_path, &target_path, overwrite_existing)?;
             continue;
         }
 
         if overwrite_existing || !target_path.exists() {
+            crate::storage::ensure_no_link(&source_path)?;
+            crate::storage::ensure_no_link(&target_path)?;
             std::fs::copy(&source_path, &target_path)?;
             copied_files += 1;
         }

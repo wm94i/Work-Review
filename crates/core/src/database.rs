@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 安全地将 NaiveDateTime 转换为本地时间戳
@@ -165,9 +166,20 @@ pub struct Activity {
     pub screenshot_url: Option<String>,
 }
 
+/// duration 是当天分组累计；latest_duration 是最新一条记录在当天的时长。
+#[derive(Debug, Serialize)]
+pub struct TimelineEntry {
+    #[serde(flatten)]
+    pub activity: Activity,
+    pub latest_duration: i64,
+}
+
 /// 每日报告
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct DailyReport {
+    /// 手改稿和来源不明的旧稿按保存时的正文展示，不再用实时统计替换其中的批注。
+    #[serde(default)]
+    pub is_snapshot: bool,
     pub date: String,
     #[serde(default = "default_report_locale")]
     pub locale: String,
@@ -775,7 +787,7 @@ fn execute_add_column_if_missing(conn: &Connection, sql: &str) -> Result<()> {
 }
 
 /// 当前数据库 schema 版本（PRAGMA user_version）
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 /// 以只读模式打开外部 SQLite 备份文件，校验完整性并返回其 `PRAGMA user_version`。
 pub fn inspect_sqlite_backup_schema_version(db_path: &Path) -> Result<i32> {
@@ -815,22 +827,27 @@ pub fn normalize_screenshot_relative_path(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+// 仅把能确定采集时间的原图附到一个保留片段，兼容 Windows 路径。
+fn screenshot_timestamp(raw: &str) -> Option<i64> {
+    let path = normalize_screenshot_relative_path(raw)?;
+    let stamp = path.strip_prefix("screenshots/")?.strip_suffix(".jpg")?;
+    let dt = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d/%H%M%S_%3f").ok()?;
+    Local
+        .from_local_datetime(&dt)
+        .single()
+        .map(|t| t.timestamp())
+}
+
 /// 数据库管理器
 ///
 /// 内部维护写连接与 WAL 只读连接（内存库共享单连接），并用 `Arc<Mutex<Connection>>`
 /// 实现廉价 Clone，使得统计/时间线读取在 WAL 模式下不阻塞采集写入。
+#[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     read_conn: Arc<Mutex<Connection>>,
-}
-
-impl Clone for Database {
-    fn clone(&self) -> Self {
-        Self {
-            conn: Arc::clone(&self.conn),
-            read_conn: Arc::clone(&self.read_conn),
-        }
-    }
+    // 仅用于阻止本进程内跨清理、手改或隐私变更的异步日报写回。
+    report_revision: Arc<AtomicU64>,
 }
 
 impl Database {
@@ -859,6 +876,7 @@ impl Database {
         let mut db = Self {
             conn: Arc::clone(&shared_conn),
             read_conn: Arc::clone(&shared_conn),
+            report_revision: Arc::new(AtomicU64::new(0)),
         };
         db.init_tables()?;
 
@@ -1047,6 +1065,11 @@ impl Database {
             "ALTER TABLE daily_reports_localized ADD COLUMN fallback_reason TEXT",
         )?;
 
+        // 旧版未区分手改和自动生成，NULL 表示来源未知，清理时按手改保护。
+        execute_add_column_if_missing(
+            &conn,
+            "ALTER TABLE daily_reports_localized ADD COLUMN user_edited INTEGER",
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO daily_reports_localized (date, locale, content, ai_mode, model_name, fallback_reason, created_at)
              SELECT date, 'zh-CN', content, ai_mode, model_name, fallback_reason, created_at
@@ -1093,6 +1116,17 @@ impl Database {
         execute_add_column_if_missing(
             &conn,
             "ALTER TABLE activities ADD COLUMN screenshot_url TEXT",
+        )?;
+
+        // 只有采集时明确允许上传的截图才会写入授权指纹；旧截图默认为 NULL。
+        execute_add_column_if_missing(
+            &conn,
+            "ALTER TABLE activities ADD COLUMN screenshot_upload_scope TEXT",
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_screenshots ON activities (screenshot_upload_scope, timestamp)
+             WHERE screenshot_upload_scope IS NOT NULL",
+            [],
         )?;
 
         // URL 合并查询按 RTRIM 规范化；表达式索引避免每次浏览器采样扫描当天历史。
@@ -1449,6 +1483,14 @@ impl Database {
     /// 插入活动记录。新增活动仅递增总活动计数，不撤销已就绪语义索引代际，由增量索引按游标追加，
     /// 并同步失效该日期覆盖的周期复盘缓存。
     pub fn insert_activity(&self, activity: &Activity) -> Result<i64> {
+        self.insert_activity_with_upload_scope(activity, None)
+    }
+
+    pub fn insert_activity_with_upload_scope(
+        &self,
+        activity: &Activity,
+        scope: Option<&str>,
+    ) -> Result<i64> {
         let mut conn = self.conn.lock().map_err(|e| {
             AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
         })?;
@@ -1461,8 +1503,8 @@ impl Database {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         tx.execute(
-            "INSERT INTO activities (timestamp, app_name, window_title, screenshot_path, ocr_text, category, duration, browser_url, executable_path, semantic_category, semantic_confidence, screenshot_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO activities (timestamp, app_name, window_title, screenshot_path, ocr_text, category, duration, browser_url, executable_path, semantic_category, semantic_confidence, screenshot_url, screenshot_upload_scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 activity.timestamp,
                 activity.app_name,
@@ -1476,6 +1518,7 @@ impl Database {
                 activity.semantic_category,
                 activity.semantic_confidence,
                 activity.screenshot_url,
+                scope.filter(|s| !s.is_empty() && !activity.screenshot_path.is_empty()),
             ],
         )?;
         let activity_id = tx.last_insert_rowid();
@@ -1976,7 +2019,7 @@ impl Database {
         })?;
 
         conn.execute(
-            "UPDATE activities SET screenshot_url = ?1 WHERE id = ?2",
+            "UPDATE activities SET screenshot_url = ?1, screenshot_upload_scope = NULL WHERE id = ?2",
             params![url, id],
         )?;
 
@@ -1984,27 +2027,18 @@ impl Database {
     }
 
     /// 清空指定日期目录下已删除的本地截图路径，保留可能仍有效的远程 URL。
-    /// 若日期为合法 `YYYY-MM-DD`，同时按当天时间戳范围限定扫描区间以命中索引。
+    /// 合并后的结束时间可能已跨日，目录才是文件归属日期。
     pub fn clear_screenshot_paths_for_date(&self, date: &str) -> Result<usize> {
+        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map_err(|e| AppError::Config(e.to_string()))?;
         let conn = self.conn.lock().map_err(|e| {
             AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
         })?;
         let forward_prefix = format!("screenshots/{date}/%");
         let windows_prefix = format!(r"screenshots\{date}\%");
-        if let Ok(parsed) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
-            if let Ok((start_ts, end_ts)) = local_day_bounds(parsed) {
-                return Ok(conn.execute(
-                    "UPDATE activities
-                     SET screenshot_path = ''
-                     WHERE timestamp >= ?3 AND timestamp < ?4
-                       AND (screenshot_path LIKE ?1 OR screenshot_path LIKE ?2)",
-                    params![forward_prefix, windows_prefix, start_ts, end_ts],
-                )?);
-            }
-        }
         Ok(conn.execute(
             "UPDATE activities
-             SET screenshot_path = ''
+             SET screenshot_path = '', screenshot_upload_scope = NULL
              WHERE screenshot_path LIKE ?1 OR screenshot_path LIKE ?2",
             params![forward_prefix, windows_prefix],
         )?)
@@ -2016,33 +2050,55 @@ impl Database {
             AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
         })?;
         conn.execute(
-            "UPDATE activities SET screenshot_path = '' WHERE id = ?1",
+            "UPDATE activities SET screenshot_path = '', screenshot_upload_scope = NULL WHERE id = ?1",
             params![id],
         )?;
         Ok(())
     }
 
-    /// 查找「本地有截图但远程 URL 缺失」的近期活动（远程存储补传用），
-    /// 返回 (id, screenshot_path)，按时间倒序。
-    /// 仅看 since_timestamp 之后的记录：更早的缺口多半是远程存储当时未启用、
-    /// 或本地文件已被保留策略清理，反复捞出来重试没有意义。
+    pub fn revoke_pending_screenshot_uploads(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| {
+            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
+        })?;
+        conn.execute("UPDATE activities SET screenshot_upload_scope = NULL WHERE screenshot_upload_scope IS NOT NULL", [])?;
+        Ok(())
+    }
+
+    /// 上传前重新读取与采集授权匹配的活动，不读取 OCR 原文。
+    pub fn pending_screenshot(&self, id: i64, scope: &str) -> Result<Option<Activity>> {
+        let conn = self.read_lock()?;
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {ACTIVITY_SELECT_COLUMNS_WITHOUT_OCR} FROM activities
+                      WHERE id = ?1 AND screenshot_upload_scope = ?2 AND screenshot_path != ''
+                      AND (screenshot_url IS NULL OR screenshot_url = '')"
+                ),
+                params![id, scope],
+                activity_from_row,
+            )
+            .optional()?)
+    }
+
+    /// 仅补传在当前目标和隐私规则下采集、且尚未上传成功的截图。
     pub fn get_activities_missing_screenshot_url(
         &self,
         since_timestamp: i64,
         limit: u32,
+        scope: &str,
     ) -> Result<Vec<(i64, String)>> {
         let conn = self.read_lock()?;
 
         let mut stmt = conn.prepare(
             "SELECT id, screenshot_path FROM activities
-             WHERE timestamp >= ?1
+             WHERE timestamp >= ?1 AND screenshot_upload_scope = ?3
                AND screenshot_path != ''
                AND (screenshot_url IS NULL OR screenshot_url = '')
              ORDER BY timestamp DESC
              LIMIT ?2",
         )?;
         let rows: Vec<(i64, String)> = stmt
-            .query_map(params![since_timestamp, limit], |row| {
+            .query_map(params![since_timestamp, limit, scope], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2208,41 +2264,12 @@ impl Database {
         Ok(count)
     }
 
-    /// 删除指定日期之前的所有活动记录（使用时间戳范围查询以利用索引）。
-    /// 活动、摘要缓存与语义索引失效在同一事务中提交。
+    /// 保留截止日及之后的时长。文件保留期由存储策略单独管理。
     pub fn delete_activities_before_date(&self, before_date: &str) -> Result<usize> {
-        let date_parsed = chrono::NaiveDate::parse_from_str(before_date, "%Y-%m-%d")
+        let date = chrono::NaiveDate::parse_from_str(before_date, "%Y-%m-%d")
             .map_err(|e| AppError::Config(e.to_string()))?;
-        let upper_ts = safe_local_timestamp(date_parsed.and_hms_opt(0, 0, 0).unwrap());
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Unknown(format!("数据库锁获取失败: {e}")))?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let dates = {
-            let mut stmt = tx.prepare("SELECT timestamp FROM activities WHERE timestamp < ?1")?;
-            let dates = stmt
-                .query_map(params![upper_ts], |row| row.get::<_, i64>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(Self::ts_to_local_date)
-                .filter(|date| !date.is_empty())
-                .collect::<std::collections::HashSet<_>>();
-            dates
-        };
-        let deleted = tx.execute(
-            "DELETE FROM activities WHERE timestamp < ?1",
-            params![upper_ts],
-        )?;
-        if deleted > 0 {
-            Self::invalidate_daily_cache(&tx, &dates)?;
-            Self::invalidate_semantic_memory_for_dates_on(&tx, &dates)?;
-        }
-        tx.commit()?;
-        if deleted > 0 {
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(200);");
-        }
-        Ok(deleted)
+        let (cutoff, _) = local_day_bounds(date)?;
+        Ok(self.delete_activity_intervals(i64::MIN, cutoff, None)?.0)
     }
 
     /// Unix 时间戳 → 本地时区日期字符串（YYYY-MM-DD）
@@ -2284,7 +2311,23 @@ impl Database {
         Ok(())
     }
 
-    /// 失效指定日期集合的日报、小时摘要与覆盖该日期的周期复盘（周报/月报）缓存。
+    fn commit_activity_deletion(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        dates: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        if !dates.is_empty() {
+            Self::invalidate_daily_cache(&tx, dates)?;
+            Self::invalidate_semantic_memory_for_dates_on(&tx, dates)?;
+        }
+        tx.commit()?;
+        if !dates.is_empty() {
+            self.report_revision.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// 仅失效自动生成的日报、小时摘要和覆盖该日期的周期复盘。
     fn invalidate_daily_cache(
         conn: &Connection,
         dates: &std::collections::HashSet<String>,
@@ -2292,7 +2335,7 @@ impl Database {
         for date in dates {
             conn.execute("DELETE FROM daily_reports WHERE date = ?1", params![date])?;
             conn.execute(
-                "DELETE FROM daily_reports_localized WHERE date = ?1",
+                "DELETE FROM daily_reports_localized WHERE date = ?1 AND user_edited = 0",
                 params![date],
             )?;
             conn.execute(
@@ -2409,120 +2452,69 @@ impl Database {
         Ok(())
     }
 
+    // 时长统计按重叠日期，语义索引按结束日期。两者都要失效，包括恰好在午夜结束的记录。
+    fn collect_activity_dates(
+        dates: &mut std::collections::HashSet<String>,
+        timestamp: i64,
+        duration: i64,
+    ) -> Result<()> {
+        let local_date = |ts| {
+            Local
+                .timestamp_opt(ts, 0)
+                .single()
+                .map(|dt| dt.date_naive())
+                .ok_or_else(|| AppError::Config("活动时间超出范围".into()))
+        };
+        let mut day = local_date(timestamp.saturating_sub(duration.max(0)))?;
+        let last = local_date(timestamp)?;
+        loop {
+            dates.insert(day.to_string());
+            if day >= last {
+                break;
+            }
+            day = day
+                .succ_opt()
+                .ok_or_else(|| AppError::Config("活动日期超出范围".into()))?;
+        }
+        Ok(())
+    }
+
     /// 删除单条活动记录，返回删除数量和截图路径（供上层删截图文件）
     pub fn delete_activity_by_id(&self, id: i64) -> Result<(usize, Vec<String>)> {
-        let mut conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Unknown(e.to_string()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row = tx
-            .query_row(
-                "SELECT screenshot_path, timestamp FROM activities WHERE id = ?1",
-                params![id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        let paths = row
-            .as_ref()
-            .map(|(path, _)| path)
-            .filter(|path| !path.is_empty())
-            .cloned()
-            .into_iter()
-            .collect();
-        let dates = row
-            .map(|(_, timestamp)| Self::ts_to_local_date(timestamp))
-            .filter(|date| !date.is_empty())
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
-
-        let deleted = tx.execute("DELETE FROM activities WHERE id = ?1", params![id])?;
-        Self::invalidate_daily_cache(&tx, &dates)?;
-        Self::invalidate_semantic_memory_for_dates_on(&tx, &dates)?;
-        tx.commit()?;
-        if deleted > 0 {
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
-        }
-        Ok((deleted, paths))
-    }
-
-    /// 删除指定日期全天（本地时区）的活动记录，返回删除数量和截图路径
-    pub fn delete_activities_by_date(&self, date: &str) -> Result<(usize, Vec<String>)> {
-        let date_parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .map_err(|e| AppError::Config(e.to_string()))?;
-        let (start_ts, end_ts) = local_day_bounds(date_parsed)?;
-        let mut conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let paths = {
-            let mut stmt = tx.prepare(
-                "SELECT screenshot_path FROM activities WHERE timestamp >= ?1 AND timestamp < ?2",
-            )?;
-            let paths = stmt
-                .query_map(params![start_ts, end_ts], |row| row.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter(|path| !path.is_empty())
-                .collect::<Vec<_>>();
-            paths
+        let row = tx.query_row(
+            "DELETE FROM activities WHERE id = ?1 RETURNING screenshot_path, timestamp, duration",
+            params![id],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let Some((path, timestamp, duration)) = row else {
+            return Ok((0, vec![]));
         };
-        let deleted = tx.execute(
-            "DELETE FROM activities WHERE timestamp >= ?1 AND timestamp < ?2",
-            params![start_ts, end_ts],
-        )?;
-        let dates = std::iter::once(date.to_string()).collect();
-        Self::invalidate_daily_cache(&tx, &dates)?;
-        Self::invalidate_semantic_memory_for_dates_on(&tx, &dates)?;
-        tx.commit()?;
-        if deleted > 0 {
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(200);");
-        }
-        Ok((deleted, paths))
+        let mut dates = std::collections::HashSet::new();
+        Self::collect_activity_dates(&mut dates, timestamp, duration)?;
+        self.commit_activity_deletion(tx, &dates)?;
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        Ok((1, if path.is_empty() { vec![] } else { vec![path] }))
     }
 
-    /// 删除指定时间段 [start_ts, end_ts)（Unix 秒）内的活动记录，返回删除数量和截图路径
+    /// 删除指定日期全天（本地时区）的活动记录，返回受影响数量和截图路径。
+    pub fn delete_activities_by_date(&self, date: &str) -> Result<(usize, Vec<String>)> {
+        let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map_err(|e| AppError::Config(e.to_string()))?;
+        let (start, end) = local_day_bounds(date)?;
+        self.delete_activities_by_range(start, end)
+    }
+
     pub fn delete_activities_by_range(
         &self,
         start_ts: i64,
         end_ts: i64,
     ) -> Result<(usize, Vec<String>)> {
-        let mut conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let rows = {
-            let mut stmt = tx.prepare(
-                "SELECT screenshot_path, timestamp FROM activities
-                 WHERE timestamp >= ?1 AND timestamp < ?2",
-            )?;
-            let rows = stmt
-                .query_map(params![start_ts, end_ts], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
-        };
-        let paths = rows
-            .iter()
-            .filter(|(path, _)| !path.is_empty())
-            .map(|(path, _)| path.clone())
-            .collect();
-        let dates = rows
-            .iter()
-            .map(|(_, timestamp)| Self::ts_to_local_date(*timestamp))
-            .filter(|date| !date.is_empty())
-            .collect::<std::collections::HashSet<_>>();
-        let deleted = tx.execute(
-            "DELETE FROM activities WHERE timestamp >= ?1 AND timestamp < ?2",
-            params![start_ts, end_ts],
-        )?;
-        Self::invalidate_daily_cache(&tx, &dates)?;
-        Self::invalidate_semantic_memory_for_dates_on(&tx, &dates)?;
-        tx.commit()?;
-        if deleted > 0 {
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(200);");
-        }
-        Ok((deleted, paths))
+        self.delete_activity_intervals(start_ts, end_ts, None)
     }
 
     /// 查出所有规范化展示名称与目标一致的原始 `app_name` 列表（解决 VS Code / Code、Edge / msedge.exe 等别名漏匹配）。
@@ -2549,77 +2541,94 @@ impl Database {
         Ok(raw_names)
     }
 
-    /// 删除指定应用的所有活动记录；date_range 为 Some 时限定时间段，返回删除数量和截图路径
+    /// 删除指定应用的活动记录；date_range 为 Some 时限定时间段。
     pub fn delete_activities_by_app(
         &self,
         app_name: &str,
         date_range: Option<(i64, i64)>,
     ) -> Result<(usize, Vec<String>)> {
-        let mut conn = self.conn.lock().map_err(|e| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
-        })?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let matched_raw_names = Self::resolve_raw_app_names_for_normalized(&tx, app_name)?;
-        if matched_raw_names.is_empty() {
-            tx.commit()?;
-            return Ok((0, Vec::new()));
-        }
+        let (start, end) = date_range.unwrap_or((i64::MIN, i64::MAX));
+        self.delete_activity_intervals(start, end, Some(app_name))
+    }
 
-        let mut rows: Vec<(String, i64)> = Vec::new();
-        let mut deleted = 0usize;
-        for raw_name in &matched_raw_names {
-            match date_range {
-                Some((start_ts, end_ts)) => {
-                    let mut stmt = tx.prepare(
-                        "SELECT screenshot_path, timestamp FROM activities
-                         WHERE app_name = ?1 AND timestamp >= ?2 AND timestamp < ?3",
-                    )?;
-                    let chunk = stmt
-                        .query_map(params![raw_name, start_ts, end_ts], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                        })?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    rows.extend(chunk);
-                    deleted += tx.execute(
-                        "DELETE FROM activities
-                         WHERE app_name = ?1 AND timestamp >= ?2 AND timestamp < ?3",
-                        params![raw_name, start_ts, end_ts],
-                    )?;
-                }
-                None => {
-                    let mut stmt = tx.prepare(
-                        "SELECT screenshot_path, timestamp FROM activities WHERE app_name = ?1",
-                    )?;
-                    let chunk = stmt
-                        .query_map(params![raw_name], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                        })?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    rows.extend(chunk);
-                    deleted += tx.execute(
-                        "DELETE FROM activities WHERE app_name = ?1",
-                        params![raw_name],
-                    )?;
+    /// 删除与 [start, end) 相交的部分。零时长记录按采样点处理。
+    fn delete_activity_intervals(
+        &self,
+        start: i64,
+        end: i64,
+        app_name: Option<&str>,
+    ) -> Result<(usize, Vec<String>)> {
+        if end <= start {
+            return Err(AppError::Config("无效的清理区间".into()));
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Unknown(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut paths = Vec::new();
+        let mut dates = std::collections::HashSet::new();
+        let mut count = 0;
+        {
+            let names = match app_name {
+                Some(app) => Self::resolve_raw_app_names_for_normalized(&tx, app)?
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                None => vec![None],
+            };
+            let mut select = tx.prepare(
+                "SELECT id, timestamp, duration, screenshot_path FROM activities
+                 WHERE timestamp >= ?1 AND (timestamp > ?1 OR duration <= 0)
+                   AND timestamp - MAX(duration, 0) < ?2 AND (?3 IS NULL OR app_name = ?3)",
+            )?;
+            // 残段使用新 ID，旧 OCR 异步回写不能污染它们。合并 OCR 没有逐帧时间，不能按秒拆分。
+            let mut retain = tx.prepare(
+                "INSERT INTO activities (timestamp, duration, app_name, window_title, category, browser_url,
+                     executable_path, semantic_category, semantic_confidence, screenshot_path, screenshot_url)
+                 SELECT ?2, ?3, app_name, window_title, category, browser_url, executable_path,
+                     semantic_category, semantic_confidence, CASE WHEN ?4 THEN screenshot_path ELSE '' END,
+                     CASE WHEN ?4 THEN screenshot_url END FROM activities WHERE id = ?1",
+            )?;
+            let mut delete = tx.prepare("DELETE FROM activities WHERE id = ?1")?;
+            for name in names {
+                let rows = select
+                    .query_map(params![start, end, name], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for (id, finish, duration, path) in rows {
+                    Self::collect_activity_dates(&mut dates, finish, duration)?;
+                    let begin = finish.saturating_sub(duration.max(0));
+                    let mut kept_image = false;
+                    if begin < start || finish > end {
+                        let capture = screenshot_timestamp(&path);
+                        for (from, to) in [(begin, start), (end, finish)] {
+                            if from >= to {
+                                continue;
+                            }
+                            let keep = capture.is_some_and(|ts| (from..to).contains(&ts));
+                            retain.execute(params![id, to, to - from, keep])?;
+                            kept_image |= keep;
+                        }
+                    }
+                    if !path.is_empty() && !kept_image {
+                        paths.push(path);
+                    }
+                    count += delete.execute(params![id])?;
                 }
             }
         }
-        let paths = rows
-            .iter()
-            .filter(|(path, _)| !path.is_empty())
-            .map(|(path, _)| path.clone())
-            .collect();
-        let dates = rows
-            .iter()
-            .map(|(_, timestamp)| Self::ts_to_local_date(*timestamp))
-            .filter(|date| !date.is_empty())
-            .collect::<std::collections::HashSet<_>>();
-        Self::invalidate_daily_cache(&tx, &dates)?;
-        Self::invalidate_semantic_memory_for_dates_on(&tx, &dates)?;
-        tx.commit()?;
-        if deleted > 0 {
+        self.commit_activity_deletion(tx, &dates)?;
+        if count > 0 {
             let _ = conn.execute_batch("PRAGMA incremental_vacuum(200);");
         }
-        Ok((deleted, paths))
+        Ok((count, paths))
     }
 
     /// 获取指定日期的统计数据
@@ -3315,103 +3324,117 @@ impl Database {
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> Result<Vec<Activity>> {
-        let conn = self.read_lock()?;
+        Ok(self
+            .get_timeline_page(date, limit.unwrap_or(1000), offset.unwrap_or(0), |_| true)?
+            .into_iter()
+            .map(|entry| entry.activity)
+            .collect())
+    }
 
-        let date_parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+    /// 只对当日聚合结果分页。隐私与检索条件均在计入 offset/limit 前应用。
+    pub fn get_timeline_page(
+        &self,
+        date: &str,
+        limit: u32,
+        offset: u32,
+        matches: impl Fn(&Activity) -> bool,
+    ) -> Result<Vec<TimelineEntry>> {
+        let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
             .map_err(|e| AppError::Config(e.to_string()))?;
-        let (start_ts, end_ts) = local_day_bounds(date_parsed)?;
-
-        let limit_val = limit.unwrap_or(1000);
-        let offset_val = offset.unwrap_or(0);
-
+        let (start, end) = local_day_bounds(date)?;
+        let conn = self.read_lock()?;
+        // 窗口函数只处理轻量列；分组后再按主键取代表行，避免复制整天的 OCR 文本。
         let mut stmt = conn.prepare(
             "WITH ranked AS (
-                SELECT
-                    id,
-                    timestamp,
-                    app_name,
-                    window_title,
-                    screenshot_path,
-                    ocr_text,
-                    category,
-                    duration,
-                    COALESCE(RTRIM(browser_url, '/'), '') as browser_url,
-                    executable_path,
-                    semantic_category,
-                    semantic_confidence,
-                    screenshot_url,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY
-                            app_name,
-                            CASE
-                                WHEN browser_url IS NOT NULL AND browser_url != '' THEN RTRIM(browser_url, '/')
-                                ELSE window_title
-                            END
-                        ORDER BY timestamp DESC, id DESC
-                    ) as rn,
-                    SUM(MAX(0, MIN(timestamp, ?2) - MAX(timestamp - duration, ?1))) OVER (
-                        PARTITION BY
-                            app_name,
-                            CASE
-                                WHEN browser_url IS NOT NULL AND browser_url != '' THEN RTRIM(browser_url, '/')
-                                ELSE window_title
-                            END
-                    ) as total_duration
+                SELECT id,
+                    ROW_NUMBER() OVER (groups_by_page ORDER BY timestamp DESC, id DESC) AS rn,
+                    SUM(MAX(0, MIN(timestamp, ?2) - MAX(timestamp - duration, ?1))) OVER groups_by_page AS total_duration
                 FROM activities
-                WHERE timestamp > ?1
-                  AND timestamp < ?5
-                  AND (timestamp - duration) < ?2
+                WHERE timestamp >= ?1 AND timestamp < ?3 AND timestamp - duration < ?2
+                  AND (timestamp > ?1 OR duration = 0)
+                WINDOW groups_by_page AS (PARTITION BY app_name,
+                    CASE WHEN browser_url IS NOT NULL AND browser_url != '' THEN RTRIM(browser_url, '/') ELSE window_title END)
              )
-             SELECT
-                id,
-                timestamp,
-                app_name,
-                window_title,
-                screenshot_path,
-                ocr_text,
-                category,
-                total_duration,
-                browser_url,
-                executable_path,
-                semantic_category,
-                semantic_confidence,
-                screenshot_url
-             FROM ranked
-             WHERE rn = 1
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?3 OFFSET ?4",
+             SELECT a.id, a.timestamp, a.app_name, a.window_title, a.screenshot_path, a.ocr_text,
+                    a.category, r.total_duration, NULLIF(RTRIM(a.browser_url, '/'), ''), a.executable_path,
+                    a.semantic_category, a.semantic_confidence, a.screenshot_url, a.duration
+             FROM ranked r JOIN activities a ON a.id = r.id
+             WHERE r.rn = 1 ORDER BY a.timestamp DESC, a.id DESC",
         )?;
+        let mut rows = stmt.query(params![
+            start,
+            end,
+            end.saturating_add(OVERLAP_QUERY_UPPER_SLACK_SECS)
+        ])?;
+        let mut page = Vec::new();
+        let mut skip = offset;
+        while page.len() < limit as usize {
+            let Some(row) = rows.next()? else { break };
+            let activity = activity_from_row(row)?;
+            if !matches(&activity) {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            page.push(TimelineEntry {
+                latest_duration: calculate_overlap_duration(
+                    activity.timestamp,
+                    row.get(13)?,
+                    start,
+                    end,
+                ),
+                activity,
+            });
+        }
+        Ok(page)
+    }
 
-        let upper_ts = end_ts.saturating_add(OVERLAP_QUERY_UPPER_SLACK_SECS);
-        let activities: Vec<Activity> = stmt
-            .query_map(
-                params![start_ts, end_ts, limit_val, offset_val, upper_ts],
-                |row| {
-                    let browser_url: String = row.get(8)?;
-                    Ok(Activity {
-                        id: Some(row.get(0)?),
-                        timestamp: row.get(1)?,
-                        app_name: row.get(2)?,
-                        window_title: row.get(3)?,
-                        screenshot_path: row.get(4)?,
-                        ocr_text: row.get(5)?,
-                        category: row.get(6)?,
-                        duration: row.get(7)?,
-                        browser_url: if browser_url.is_empty() {
-                            None
-                        } else {
-                            Some(browser_url)
-                        },
-                        executable_path: row.get(9)?,
-                        semantic_category: row.get(10)?,
-                        semantic_confidence: row.get(11)?,
-                        screenshot_url: row.get(12)?,
-                    })
-                },
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        Ok(activities)
+    /// 专注统计只需要应用、分类和时段。不读取截图、标题或 OCR，也不沿用 AI 上下文的条数限制。
+    pub fn get_focus_metrics_filtered(
+        &self,
+        date_from: &str,
+        date_to: &str,
+        ignored_apps: &[String],
+        excluded_domains: &[String],
+    ) -> Result<crate::work_intelligence::FocusMetrics> {
+        let (Some(start), Some(end)) = parse_date_bounds(Some(date_from), Some(date_to))? else {
+            return Err(AppError::Config("专注统计需要完整日期范围".into()));
+        };
+        let mut slices = Vec::new();
+        {
+            let conn = self.read_lock()?;
+            let mut stmt = conn.prepare(
+                "SELECT app_name, category, MAX(timestamp - duration, ?1), MIN(timestamp, ?2), browser_url
+                 FROM activities WHERE timestamp > ?1 AND timestamp < ?3
+                   AND timestamp - duration < ?2 AND duration > 0 ORDER BY timestamp, id",
+            )?;
+            let mut rows = stmt.query(params![
+                start,
+                end,
+                end.saturating_add(OVERLAP_QUERY_UPPER_SLACK_SECS)
+            ])?;
+            while let Some(row) = rows.next()? {
+                let app: String = row.get(0)?;
+                if (!ignored_apps.is_empty()
+                    && crate::privacy::matches_ignored_app(&app, ignored_apps))
+                    || (!excluded_domains.is_empty()
+                        && row.get::<_, Option<String>>(4)?.is_some_and(|url| {
+                            crate::privacy::matches_excluded_domain(&url, excluded_domains)
+                        }))
+                {
+                    continue;
+                }
+                slices.push(crate::work_intelligence::FocusSlice::new(
+                    &app,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ));
+            }
+        }
+        Ok(crate::work_intelligence::compute_focus_from_slices(slices))
     }
 
     /// 获取单日每小时×应用的时长分布。
@@ -3823,16 +3846,46 @@ impl Database {
         Ok(activities)
     }
 
-    /// 保存每日报告（使用 ON CONFLICT DO UPDATE 保留 rowid 并减少 FTS 重建开销）
-    pub fn save_report(&self, report: &DailyReport) -> Result<()> {
+    pub fn report_revision(&self) -> u64 {
+        self.report_revision.load(Ordering::Acquire)
+    }
+
+    /// 手改不能通过 upsert 复活刚被清理的报告，也不能改写生成来源。
+    pub fn update_report_content(&self, date: &str, locale: &str, content: &str) -> Result<()> {
         let conn = self.conn.lock().map_err(|e| {
             AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
         })?;
+        if conn.execute(
+            "UPDATE daily_reports_localized SET content = ?3, user_edited = 1
+             WHERE date = ?1 AND locale = ?2",
+            params![date, locale, content],
+        )? == 0
+        {
+            return Err(AppError::Analysis("日报不存在，请刷新后重试".into()));
+        }
+        self.report_revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
 
+    pub fn save_report(&self, report: &DailyReport) -> Result<()> {
+        self.save_report_if_current(report, self.report_revision())
+    }
+
+    /// 读取活动前取版本，生成结束后在写锁内复核，避免旧任务覆盖用户操作。
+    pub fn save_report_if_current(&self, report: &DailyReport, revision: u64) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| {
+            AppError::Database(rusqlite::Error::InvalidParameterName(e.to_string()))
+        })?;
+        if self.report_revision() != revision {
+            return Err(AppError::Analysis(
+                "生成期间数据发生变更，请刷新后重试".into(),
+            ));
+        }
         conn.execute(
-            "INSERT INTO daily_reports_localized (date, locale, content, ai_mode, model_name, fallback_reason, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO daily_reports_localized (date, locale, content, ai_mode, model_name, fallback_reason, created_at, user_edited)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(date, locale) DO UPDATE SET
+                 user_edited = excluded.user_edited,
                  content = excluded.content,
                  ai_mode = excluded.ai_mode,
                  model_name = excluded.model_name,
@@ -3846,9 +3899,10 @@ impl Database {
                 report.model_name,
                 report.fallback_reason,
                 report.created_at,
+                report.is_snapshot,
             ],
         )?;
-
+        self.report_revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -3858,12 +3912,13 @@ impl Database {
         let locale = locale.unwrap_or("zh-CN");
 
         let result = conn.query_row(
-            "SELECT date, locale, content, ai_mode, model_name, fallback_reason, created_at
+            "SELECT date, locale, content, ai_mode, model_name, fallback_reason, created_at, user_edited IS NOT 0
              FROM daily_reports_localized
              WHERE date = ?1 AND locale = ?2",
             params![date, locale],
             |row| {
                 Ok(DailyReport {
+                    is_snapshot: row.get(7)?,
                     date: row.get(0)?,
                     locale: row.get(1)?,
                     content: row.get(2)?,
@@ -3910,7 +3965,7 @@ impl Database {
         let locale = locale.unwrap_or("zh-CN");
 
         let mut stmt = conn.prepare(
-            "SELECT date, locale, content, ai_mode, model_name, fallback_reason, created_at
+            "SELECT date, locale, content, ai_mode, model_name, fallback_reason, created_at, user_edited IS NOT 0
              FROM daily_reports_localized
              WHERE date >= ?1 AND date <= ?2 AND locale = ?3
              ORDER BY date ASC",
@@ -3919,6 +3974,7 @@ impl Database {
         let reports: Vec<DailyReport> = stmt
             .query_map(params![start_date, end_date, locale], |row| {
                 Ok(DailyReport {
+                    is_snapshot: row.get(7)?,
                     date: row.get(0)?,
                     locale: row.get(1)?,
                     content: row.get(2)?,
@@ -3979,6 +4035,7 @@ impl Database {
         tx.execute("DELETE FROM hourly_summaries", [])?;
         tx.execute("DELETE FROM period_reviews", [])?;
         tx.commit()?;
+        self.report_revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -7184,15 +7241,7 @@ mod tests {
     }
 
     fn in_memory_db() -> Database {
-        let conn = std::sync::Arc::new(std::sync::Mutex::new(
-            rusqlite::Connection::open_in_memory().expect("创建内存数据库失败"),
-        ));
-        let db = Database {
-            read_conn: std::sync::Arc::clone(&conn),
-            conn,
-        };
-        db.init_tables().expect("初始化内存数据库失败");
-        db
+        Database::new(std::path::Path::new(":memory:")).expect("初始化内存数据库失败")
     }
 
     #[test]
@@ -7472,6 +7521,37 @@ mod tests {
     }
 
     #[test]
+    fn 本地截图不能因开启远程或合并时更新了时间戳而入队() {
+        let db = in_memory_db();
+        let mut local = sample_activity(10, "Editor");
+        local.screenshot_path = "screenshots/local.jpg".into();
+        let id = db.insert_activity(&local).unwrap();
+        db.merge_activity(id, 30, None, &local.screenshot_path, 40, None)
+            .unwrap();
+        assert!(db
+            .get_activities_missing_screenshot_url(20, 1, "dav")
+            .unwrap()
+            .is_empty());
+        let pending = db
+            .insert_activity_with_upload_scope(&local, Some("dav"))
+            .unwrap();
+        assert!(db
+            .get_activities_missing_screenshot_url(0, 10, "s3")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.get_activities_missing_screenshot_url(0, 10, "dav")
+                .unwrap(),
+            vec![(pending, local.screenshot_path)]
+        );
+        db.revoke_pending_screenshot_uploads().unwrap();
+        assert!(db
+            .get_activities_missing_screenshot_url(0, 10, "dav")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn 补传查询应只返回近期缺远程url且有本地截图的记录() {
         let db_path = temp_db_path("backfill");
         let db = Database::new(&db_path).expect("创建测试数据库失败");
@@ -7492,25 +7572,29 @@ mod tests {
             semantic_confidence: None,
             screenshot_url: None,
         };
-        db.insert_activity(&base).expect("插入缺URL记录失败");
+        db.insert_activity_with_upload_scope(&base, Some("dav"))
+            .expect("插入缺URL记录失败");
 
         base.window_title = "已有URL".to_string();
         base.screenshot_path = "screenshots/b.jpg".to_string();
         base.screenshot_url = Some("https://cdn.example.com/b.jpg".to_string());
-        db.insert_activity(&base).expect("插入已有URL记录失败");
+        db.insert_activity_with_upload_scope(&base, Some("dav"))
+            .expect("插入已有URL记录失败");
 
         base.window_title = "无截图".to_string();
         base.screenshot_path = String::new();
         base.screenshot_url = None;
-        db.insert_activity(&base).expect("插入无截图记录失败");
+        db.insert_activity_with_upload_scope(&base, Some("dav"))
+            .expect("插入无截图记录失败");
 
         base.window_title = "过旧".to_string();
         base.screenshot_path = "screenshots/c.jpg".to_string();
         base.timestamp = now - 100_000;
-        db.insert_activity(&base).expect("插入过旧记录失败");
+        db.insert_activity_with_upload_scope(&base, Some("dav"))
+            .expect("插入过旧记录失败");
 
         let pending = db
-            .get_activities_missing_screenshot_url(now - 3600, 10)
+            .get_activities_missing_screenshot_url(now - 3600, 10, "dav")
             .expect("查询补传记录失败");
 
         assert_eq!(pending.len(), 1);
@@ -9645,6 +9729,7 @@ mod tests {
         let date = "2026-03-30".to_string();
 
         db.save_report(&super::DailyReport {
+            is_snapshot: false,
             date: date.clone(),
             locale: "zh-CN".to_string(),
             content: "# 工作日报\n\n中文内容".to_string(),
@@ -9656,6 +9741,7 @@ mod tests {
         .expect("保存中文日报失败");
 
         db.save_report(&super::DailyReport {
+            is_snapshot: false,
             date: date.clone(),
             locale: "en".to_string(),
             content: "# Daily Report\n\nEnglish content".to_string(),
@@ -9714,6 +9800,7 @@ mod tests {
         .expect("插入活动失败");
 
         db.save_report(&super::DailyReport {
+            is_snapshot: false,
             date: date.clone(),
             locale: "zh-CN".to_string(),
             content: "# 工作日报\n\n今天主要在修 bug。".to_string(),
@@ -9791,7 +9878,7 @@ mod tests {
             )
             .expect("插入日报失败");
             conn.execute(
-                "INSERT INTO daily_reports_localized (date, locale, content, ai_mode, created_at) VALUES (?1, 'zh-CN', '日报', 'test', ?2)",
+                "INSERT INTO daily_reports_localized (date, locale, content, ai_mode, created_at, user_edited) VALUES (?1, 'zh-CN', '日报', 'test', ?2, 0)",
                 params!["2026-08-04", timestamp],
             )
             .expect("插入本地化日报失败");
@@ -10080,7 +10167,7 @@ mod tests {
             .expect("回退至 v3 状态失败");
         }
 
-        // 重新打开数据库应自动建表并升级至 CURRENT_SCHEMA_VERSION (4)
+        // 重新打开数据库应自动建表并升级至 CURRENT_SCHEMA_VERSION
         let upgraded = Database::new(&db_path).expect("v3 -> v4 升级打开失败");
         let version: i32 = upgraded
             .conn
@@ -10176,6 +10263,155 @@ mod tests {
     }
 
     #[test]
+    fn 时间线本次时长只统计当天且零点的零时长采样不丢失() {
+        let db = in_memory_db();
+        let midnight = local_ts("2026-08-05", 0, 0);
+        let mut act = sample_activity(midnight + 120, "Code");
+        act.duration = 300;
+        db.insert_activity(&act).unwrap();
+        let mut point = sample_activity(midnight, "Notes");
+        point.duration = 0;
+        db.insert_activity(&point).unwrap();
+        let day1 = db.get_timeline_page("2026-08-04", 10, 0, |_| true).unwrap();
+        let day2 = db.get_timeline_page("2026-08-05", 10, 0, |_| true).unwrap();
+        assert_eq!(day1.len(), 1);
+        assert_eq!(day1[0].latest_duration, 180);
+        assert_eq!(day2.len(), 2);
+        assert_eq!(day2[0].latest_duration, 120);
+        assert_eq!(day2[1].latest_duration, 0);
+    }
+
+    #[test]
+    fn 按天清理跨午夜活动应只扣除相交时长并撤销原上传授权() {
+        let midnight = local_ts("2026-08-05", 0, 0);
+        for mode in ["first", "second", "retention", "app"] {
+            let db = in_memory_db();
+            let mut act = sample_activity(midnight + 120, "Code");
+            act.duration = 300;
+            act.screenshot_path = "screenshots/2026-08-04/235800_000.jpg".into();
+            let id = db
+                .insert_activity_with_upload_scope(&act, Some("pending"))
+                .unwrap();
+            let deleted = match mode {
+                "first" => db.delete_activities_by_date("2026-08-04").unwrap().0,
+                "second" => {
+                    let (count, paths) = db.delete_activities_by_date("2026-08-05").unwrap();
+                    assert!(paths.is_empty(), "不能删除上日截图");
+                    count
+                }
+                "retention" => db.delete_activities_before_date("2026-08-05").unwrap(),
+                _ => {
+                    db.delete_activities_by_app("Code", Some((midnight - 180, midnight)))
+                        .unwrap()
+                        .0
+                }
+            };
+            assert_eq!(deleted, 1, "{mode}");
+            assert!(db.pending_screenshot(id, "pending").unwrap().is_none());
+            let day1 = db.get_timeline("2026-08-04", None, None).unwrap();
+            let day2 = db.get_timeline("2026-08-05", None, None).unwrap();
+            let remaining = if mode == "second" {
+                assert!(day2.is_empty());
+                assert_eq!(day1[0].duration, 180);
+                assert_eq!(day1[0].screenshot_path, act.screenshot_path);
+                &day1[0]
+            } else {
+                assert!(day1.is_empty(), "{mode}");
+                assert_eq!(day2[0].duration, 120);
+                assert!(day2[0].screenshot_path.is_empty());
+                &day2[0]
+            };
+            assert!(remaining.ocr_text.is_none());
+            assert_eq!(
+                db.delete_activities_by_date(if mode == "second" {
+                    "2026-08-05"
+                } else {
+                    "2026-08-04"
+                })
+                .unwrap()
+                .0,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn 清理活动中间时段应保留两侧且不能重复截图或留下间隔内的证据() {
+        let db = in_memory_db();
+        let start = local_ts("2026-08-04", 10, 0);
+        let mut act = sample_activity(start + 600, "Code");
+        act.duration = 600;
+        act.screenshot_path = "screenshots/2026-08-04/100500_000.jpg".into();
+        db.insert_activity(&act).unwrap();
+        let (deleted, paths) = db
+            .delete_activities_by_range(start + 180, start + 420)
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(paths, [act.screenshot_path]);
+        let rows = db.get_activities_in_range(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].timestamp, rows[0].duration), (start + 180, 180));
+        assert_eq!((rows[1].timestamp, rows[1].duration), (start + 600, 180));
+        assert!(rows
+            .iter()
+            .all(|r| r.screenshot_path.is_empty() && r.ocr_text.is_none()));
+        assert_eq!(
+            db.delete_activities_by_range(start + 180, start + 420)
+                .unwrap()
+                .0,
+            0
+        );
+        assert!(db.delete_activities_by_range(start + 60, start).is_err());
+    }
+
+    #[test]
+    fn 时间段清理按相交时长和零时长采样点区分边界() {
+        let db = in_memory_db();
+        let start = local_ts("2026-08-04", 10, 0);
+        let mut act = sample_activity(start, "Code");
+        let before = db.insert_activity(&act).unwrap();
+        act.duration = 0;
+        let point = db.insert_activity(&act).unwrap();
+        act.timestamp += 60;
+        let after = db.insert_activity(&act).unwrap();
+        assert_eq!(
+            db.delete_activities_by_range(start, start + 60).unwrap().0,
+            1
+        );
+        assert!(db.get_activity_by_id(before).unwrap().is_some());
+        assert!(db.get_activity_by_id(point).unwrap().is_none());
+        assert!(db.get_activity_by_id(after).unwrap().is_some());
+    }
+
+    #[test]
+    fn 跨日合并的截图应按目录清理且删除记录时两日摘要都失效() {
+        let db = in_memory_db();
+        let midnight = local_ts("2026-08-05", 0, 0);
+        let mut act = sample_activity(midnight + 15, "Code");
+        act.screenshot_path = r"screenshots\2026-08-04\235940_000.jpg".into();
+        let id = db
+            .insert_activity_with_upload_scope(&act, Some("pending"))
+            .unwrap();
+        assert_eq!(db.clear_screenshot_paths_for_date("2026-08-04").unwrap(), 1);
+        assert!(db
+            .get_activity_by_id(id)
+            .unwrap()
+            .unwrap()
+            .screenshot_path
+            .is_empty());
+        assert!(db.pending_screenshot(id, "pending").unwrap().is_none());
+        for date in ["2026-08-04", "2026-08-05"] {
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO hourly_summaries (date, hour, summary, main_apps, activity_count, total_duration, created_at) VALUES (?1, 0, '摘要', 'Code', 1, 60, ?2)",
+                params![date, midnight],
+            ).unwrap();
+        }
+        db.delete_activity_by_id(id).unwrap();
+        assert!(db.get_hourly_summaries("2026-08-04").unwrap().is_empty());
+        assert!(db.get_hourly_summaries("2026-08-05").unwrap().is_empty());
+    }
+
+    #[test]
     fn 无过期活动时定期清理不得清空语义索引() {
         let (path, db, _, _, date) = seed_activity_deletion_state("retention-noop");
         assert_eq!(db.delete_activities_before_date(&date).unwrap(), 0);
@@ -10189,6 +10425,70 @@ mod tests {
         assert!(db.get_report(&date, Some("zh-CN")).unwrap().is_some());
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn 升级后清理活动必须保留无法判断是否手改的旧日报() {
+        let path = temp_db_path("legacy-report");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE daily_reports_localized (
+            date TEXT, locale TEXT, content TEXT, ai_mode TEXT, model_name TEXT,
+            created_at INTEGER, UNIQUE(date, locale));
+            INSERT INTO daily_reports_localized VALUES ('2026-08-04', 'en', 'manual note', 'local', NULL, 1);").unwrap();
+        drop(conn);
+        let db = Database::new(&path).unwrap();
+        db.rebuild_fts_index().unwrap();
+        let date = "2026-08-04";
+        db.insert_activity(&sample_activity(local_ts(date, 10, 0), "Code"))
+            .unwrap();
+        db.delete_activities_by_date(date).unwrap();
+        drop(db);
+        let db = Database::new(&path).unwrap();
+        assert_eq!(
+            db.get_report(date, Some("en")).unwrap().unwrap().content,
+            "manual note"
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn 清理活动保留编辑稿但失效生成稿且拒绝过期写回() {
+        for mode in ["retention", "id", "day", "range", "app"] {
+            let (path, db, id, timestamp, date) = seed_activity_deletion_state(mode);
+            let mut draft = db.get_report(&date, None).unwrap().unwrap();
+            let revision = db.report_revision();
+            db.update_report_content(&date, "zh-CN", "手写的会议纪要")
+                .unwrap();
+            assert!(db.save_report_if_current(&draft, revision).is_err());
+            draft.locale = "en".into();
+            db.save_report(&draft).unwrap();
+            let before_cleanup = db.report_revision();
+            let deleted = match mode {
+                "retention" => db.delete_activities_before_date("2026-08-05").unwrap(),
+                "id" => db.delete_activity_by_id(id).unwrap().0,
+                "day" => db.delete_activities_by_date(&date).unwrap().0,
+                "range" => {
+                    db.delete_activities_by_range(timestamp - 60, timestamp)
+                        .unwrap()
+                        .0
+                }
+                _ => db.delete_activities_by_app("Code", None).unwrap().0,
+            };
+            assert_eq!(deleted, 1);
+            assert!(db.save_report_if_current(&draft, before_cleanup).is_err());
+            assert!(db.get_report(&date, Some("en")).unwrap().is_none());
+            assert!(db.get_hourly_summaries(&date).unwrap().is_empty());
+            assert!(db.update_report_content(&date, "en", "过期编辑").is_err());
+            drop(db);
+            let db = Database::new(&path).unwrap();
+            assert_eq!(
+                db.get_report(&date, None).unwrap().unwrap().content,
+                "手写的会议纪要"
+            );
+            drop(db);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
@@ -10210,7 +10510,7 @@ mod tests {
 
         let (path, db, _, timestamp, date) = seed_activity_deletion_state("delete-by-range");
         assert_eq!(
-            db.delete_activities_by_range(timestamp, timestamp + 1)
+            db.delete_activities_by_range(timestamp - 60, timestamp)
                 .unwrap()
                 .0,
             1

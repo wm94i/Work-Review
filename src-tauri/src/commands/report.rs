@@ -307,6 +307,20 @@ impl Drop for ReportAvatarGuard<'_> {
     }
 }
 
+fn save_generated_report(
+    state: &AppState,
+    data_epoch: u64,
+    revision: u64,
+    report: &DailyReport,
+) -> Result<(), AppError> {
+    if state.is_data_maintenance || state.data_epoch != data_epoch {
+        return Err(AppError::Analysis(
+            "数据目录已切换或正在维护，请重新生成日报".into(),
+        ));
+    }
+    state.database.save_report_if_current(report, revision)
+}
+
 /// 生成日报
 pub(crate) async fn generate_report_inner(
     date: String,
@@ -317,20 +331,17 @@ pub(crate) async fn generate_report_inner(
 ) -> Result<String, AppError> {
     let report_locale = AppLocale::from_option(locale.as_deref());
     let report_locale_code = report_locale.as_code();
-    // 如果不是强制重新生成，先检查缓存
-    if !force.unwrap_or(false) {
-        let state_guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        if let Ok(Some(cached)) = state_guard
-            .database
-            .get_report(&date, Some(report_locale_code))
-        {
-            log::info!("使用缓存日报: {date}");
-            return Ok(cached.content);
-        }
-    }
-
-    let (config, stats, activities, data_dir) = {
+    let (config, stats, activities, data_dir, data_epoch, revision) = {
         let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+        if state.is_data_maintenance {
+            return Err(AppError::Analysis("数据目录正在维护，请稍后重试".into()));
+        }
+        let revision = state.database.report_revision();
+        if !force.unwrap_or(false) {
+            if let Some(cached) = state.database.get_report(&date, Some(report_locale_code))? {
+                return Ok(cached.content);
+            }
+        }
         let (ignored_apps, excluded_domains) = collect_privacy_filters(&state);
         let stats = super::stats::load_daily_stats_for_overview(&state, &date)?;
         // 生成日报时获取最多 2000 条记录
@@ -345,6 +356,8 @@ pub(crate) async fn generate_report_inner(
             stats,
             activities,
             state.data_dir.clone(),
+            state.data_epoch,
+            revision,
         )
     };
 
@@ -468,6 +481,40 @@ pub(crate) async fn generate_report_inner(
         )),
     };
 
+    let report_result = report_result.and_then(|generated_report| {
+        let git_markdown = format_git_commits_markdown(&git_summaries, report_locale);
+        let report = {
+            let merged = insert_git_commits_section(&generated_report.content, &git_markdown);
+            if git_markdown.trim().is_empty() {
+                merged
+            } else {
+                work_review_core::analysis::report_blocks::renumber_sections(&merged, report_locale)
+            }
+        };
+        let (saved_ai_mode, saved_model_name) = resolve_saved_report_metadata(
+            &config.ai_mode,
+            &report_model.model,
+            generated_report.used_ai,
+        );
+
+        // 保存报告
+        {
+            let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+            let daily_report = DailyReport {
+                is_snapshot: false,
+                date: date.clone(),
+                locale: report_locale_code.to_string(),
+                content: report.clone(),
+                ai_mode: saved_ai_mode,
+                model_name: saved_model_name,
+                fallback_reason: generated_report.fallback_reason,
+                created_at: chrono::Utc::now().timestamp(),
+            };
+            save_generated_report(&state, data_epoch, revision, &daily_report)?;
+        }
+
+        Ok((report, generated_report.ai_order))
+    });
     let avatar_finish_state = avatar_guard.finish()?;
 
     if let Some(avatar_state) = avatar_finish_state.as_ref() {
@@ -490,38 +537,8 @@ pub(crate) async fn generate_report_inner(
         crate::avatar_engine::emit_avatar_bubble(app, &bubble);
     }
 
-    let generated_report = report_result?;
-    let git_markdown = format_git_commits_markdown(&git_summaries, report_locale);
-    let report = {
-        let merged = insert_git_commits_section(&generated_report.content, &git_markdown);
-        if git_markdown.trim().is_empty() {
-            merged
-        } else {
-            work_review_core::analysis::report_blocks::renumber_sections(&merged, report_locale)
-        }
-    };
-    let (saved_ai_mode, saved_model_name) = resolve_saved_report_metadata(
-        &config.ai_mode,
-        &report_model.model,
-        generated_report.used_ai,
-    );
-
-    // 保存报告
-    {
-        let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        let daily_report = DailyReport {
-            date: date.clone(),
-            locale: report_locale_code.to_string(),
-            content: report.clone(),
-            ai_mode: saved_ai_mode,
-            model_name: saved_model_name,
-            fallback_reason: generated_report.fallback_reason.clone(),
-            created_at: chrono::Utc::now().timestamp(),
-        };
-        state.database.save_report(&daily_report)?;
-    }
-
-    if let Some(ai_order) = generated_report.ai_order.clone() {
+    let (report, ai_order) = report_result?;
+    if let Some(ai_order) = ai_order {
         let config_to_persist = {
             let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
             let mut next_config = state.config.clone();
@@ -610,6 +627,9 @@ pub(crate) fn get_saved_report_inner(
         return Ok(None);
     };
 
+    if report.is_snapshot {
+        return Ok(Some(report));
+    }
     // 用最新的 stats 重新渲染统计区块，解决 issue #80：保存的 markdown 里固化的时长
     // 数字会随着工作日继续推进而变得陈旧。老报告若没有占位符标记则原样返回。
     if let Ok(live_stats) = super::stats::load_daily_stats_for_overview(&state, &date) {
@@ -655,22 +675,20 @@ pub async fn update_report_content(
     state: State<'_, Arc<Mutex<AppState>>>,
 ) -> Result<(), AppError> {
     let report_locale = AppLocale::from_option(locale.as_deref());
-    let locale_code = report_locale.as_code();
     let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    let existing = state
-        .database
-        .get_report(&date, Some(locale_code))?
-        .ok_or_else(|| {
-            AppError::Database(rusqlite::Error::InvalidParameterName(
-                "报告不存在".to_string(),
-            ))
-        })?;
-    let updated = DailyReport {
-        content,
-        ..existing
-    };
-    state.database.save_report(&updated)?;
-    Ok(())
+    save_edited_report(&state, &date, report_locale.as_code(), &content)
+}
+
+fn save_edited_report(
+    state: &AppState,
+    date: &str,
+    locale: &str,
+    content: &str,
+) -> Result<(), AppError> {
+    if state.is_data_maintenance {
+        return Err(AppError::Analysis("数据目录正在维护，请稍后重试".into()));
+    }
+    state.database.update_report_content(date, locale, content)
 }
 
 /// 设置日报段落的钉选/隐藏偏好
@@ -1022,7 +1040,9 @@ pub(crate) fn export_reports_range_inner(
         .into_iter()
         .map(|report| {
             // 与查看单篇日报保持同口径：重算实时统计区块，并按当前隐私规则净化敏感行
-            let live_rendered = if let Ok(live_stats) = overview_ctx.load_single_day(&report.date) {
+            let live_rendered = if report.is_snapshot {
+                report.content
+            } else if let Ok(live_stats) = overview_ctx.load_single_day(&report.date) {
                 work_review_core::analysis::report_blocks::render_report_with_live_stats(
                     &report.content,
                     &live_stats,
@@ -1223,6 +1243,90 @@ mod tests {
             wecom_bot_runtime: Default::default(),
             cached_active_window: None,
         }))
+    }
+
+    #[test]
+    fn 换库期间完成的日报不能写入新库() {
+        let state = report_test_state();
+        let mut guard = state.lock().unwrap();
+        let original_epoch = guard.data_epoch;
+        let report = DailyReport {
+            is_snapshot: false,
+            date: "2026-08-04".into(),
+            locale: "zh-CN".into(),
+            content: "旧库内容".into(),
+            ai_mode: "local".into(),
+            model_name: None,
+            fallback_reason: None,
+            created_at: 1,
+        };
+        guard.database.save_report(&report).unwrap();
+        let revision = guard.database.report_revision();
+        guard.is_data_maintenance = true;
+        assert!(save_generated_report(&guard, original_epoch, revision, &report).is_err());
+        assert!(save_edited_report(&guard, &report.date, &report.locale, "迟到的手改").is_err());
+        assert_eq!(
+            guard
+                .database
+                .get_report(&report.date, None)
+                .unwrap()
+                .unwrap()
+                .content,
+            report.content
+        );
+        guard.database = work_review_core::database::Database::new(Path::new(":memory:")).unwrap();
+        guard.data_epoch += 1;
+        guard.is_data_maintenance = false;
+        assert!(save_generated_report(&guard, original_epoch, revision, &report).is_err());
+        assert!(guard
+            .database
+            .get_report(&report.date, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn 手改统计块后重读和批量导出都保留批注() {
+        let state = report_test_state();
+        let date = "2026-08-04";
+        let content = work_review_core::analysis::report_blocks::wrap_block(
+            "LOCAL_OVERVIEW",
+            "## 今日概览\n\n线下拜访客户",
+        );
+        let target = std::env::temp_dir().join(format!("edited-{}.md", uuid::Uuid::new_v4()));
+        {
+            let guard = state.lock().unwrap();
+            guard
+                .database
+                .save_report(&DailyReport {
+                    is_snapshot: false,
+                    date: date.into(),
+                    locale: "zh-CN".into(),
+                    content: "自动内容".into(),
+                    ai_mode: "local".into(),
+                    model_name: None,
+                    fallback_reason: None,
+                    created_at: 1,
+                })
+                .unwrap();
+            save_edited_report(&guard, date, "zh-CN", &content).unwrap();
+        }
+        let saved = get_saved_report_inner(date.into(), None, &state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.content, content);
+        export_reports_range_inner(
+            date.into(),
+            date.into(),
+            target.to_string_lossy().into_owned(),
+            None,
+            &state,
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("线下拜访客户"));
+        std::fs::remove_file(target).unwrap();
     }
 
     struct SignalOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
@@ -1622,6 +1726,7 @@ mod tests {
             guard
                 .database
                 .save_report(&DailyReport {
+                    is_snapshot: false,
                     date: "2026-06-22".to_string(),
                     locale: "zh-CN".to_string(),
                     content: stale_report,

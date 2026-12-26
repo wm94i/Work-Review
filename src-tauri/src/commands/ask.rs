@@ -2165,6 +2165,27 @@ fn sanitize_realtime_context_field(raw: &str, max_chars: usize) -> String {
         .collect()
 }
 
+fn realtime_window_context(
+    window: &crate::monitor::ActiveWindow,
+    filter: &work_review_core::privacy::PrivacyFilter,
+) -> Option<String> {
+    use work_review_core::privacy::PrivacyAction;
+    let title = match filter.check_privacy_with_private(
+        &window.app_name,
+        &window.window_title,
+        window.browser_url.as_deref(),
+        window.is_private,
+    ) {
+        PrivacyAction::Skip => return None,
+        PrivacyAction::Anonymize => "[内容已脱敏]".into(),
+        PrivacyAction::Record => {
+            sanitize_realtime_context_field(&filter.filter_text(&window.window_title), 80)
+        }
+    };
+    let app = sanitize_realtime_context_field(&window.app_name, 48);
+    Some(format!("当前前台应用: {app} — {title}"))
+}
+
 fn build_realtime_context_text(state_arc: &Arc<Mutex<AppState>>) -> String {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut active_window = crate::monitor::get_active_window_fast().ok();
@@ -2188,24 +2209,11 @@ fn build_realtime_context_text(state_arc: &Arc<Mutex<AppState>>) -> String {
 
     if let Ok(s) = state_arc.lock() {
         // 前台窗口（尊重隐私规则：Skip 不注入，Anonymize 脱敏标题并去 URL，Record 过滤敏感文本）
-        if let Some(w) = active_window.as_ref() {
-            match s.privacy_filter.check_privacy_full(
-                &w.app_name,
-                &w.window_title,
-                w.browser_url.as_deref(),
-            ) {
-                work_review_core::privacy::PrivacyAction::Skip => {}
-                work_review_core::privacy::PrivacyAction::Anonymize => {
-                    let safe_app = sanitize_realtime_context_field(&w.app_name, 48);
-                    parts.push(format!("当前前台应用: {safe_app} — [内容已脱敏]"));
-                }
-                work_review_core::privacy::PrivacyAction::Record => {
-                    let safe_app = sanitize_realtime_context_field(&w.app_name, 48);
-                    let filtered = s.privacy_filter.filter_text(&w.window_title);
-                    let title = sanitize_realtime_context_field(&filtered, 80);
-                    parts.push(format!("当前前台应用: {safe_app} — {title}"));
-                }
-            }
+        if let Some(context) = active_window
+            .as_ref()
+            .and_then(|w| realtime_window_context(w, &s.privacy_filter))
+        {
+            parts.push(context);
         }
 
         // 今日概况：从今日时间线聚合（轻量，最多 300 行）
@@ -4768,6 +4776,29 @@ mod tests {
                 "明确工作复盘不得被 fail-closed 规则拦截: {question}"
             );
         }
+    }
+
+    #[test]
+    fn 窗口标题清洗后仍需依据无痕标志阻止注入助手上下文() {
+        let filter = work_review_core::privacy::PrivacyFilter::from_config(&Default::default());
+        let mut window = crate::monitor::ActiveWindow {
+            app_name: "Google Chrome".into(),
+            window_title: "客户内部资料".into(),
+            browser_url: None,
+            executable_path: None,
+            window_bounds: None,
+            is_minimized: false,
+            is_private: true,
+        };
+        assert!(realtime_window_context(&window, &filter).is_none());
+        window.is_private = false;
+        assert!(realtime_window_context(&window, &filter)
+            .unwrap()
+            .contains("客户内部资料"));
+        window.window_title = "银行账户".into();
+        let context = realtime_window_context(&window, &filter).unwrap();
+        assert!(context.contains("[内容已脱敏]"));
+        assert!(!context.contains("银行账户"));
     }
 
     #[test]

@@ -298,3 +298,19 @@ test('连续倒序翻阅历史日期时不得淘汰当天的时间线与日报�
     Date.now = originalNow;
   }
 });
+
+test('清理活动应清除跨日和各语言的派生缓存，保留配置与生成锁', () => {
+  cache.setConfig({ language: 'en' });
+  cache.setReportGenerating(true);
+  cache.setOverview({ totalDuration: 30 });
+  cache.setTimeline('2026-08-01', [{ id: 1 }], []);
+  cache.setReport('2026-08-01:zh-CN', '日报');
+  cache.setReport('2026-08-02:en', 'report');
+  cache.invalidate('activities');
+  const state = get(cache);
+  assert.deepEqual(state.reports, {});
+  assert.deepEqual(state.timeline, {});
+  assert.equal(state.overview.data, null);
+  assert.deepEqual(state.config, { language: 'en' });
+  assert.equal(state.reportGenerating, true);
+});

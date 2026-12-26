@@ -201,6 +201,20 @@ test('同分组但数据库 id 不同时应更新为最新行身份并累加新�
   assert.equal(result[0].screenshot_path, 'screenshots/2026-03-29/0100.jpg');
 });
 
+test('再次访问同一页面后只累加本次新增的时长，并刷新对应标题和证据', () => {
+  const first = activity({ id: 1, app_name: 'Chrome', browser_url: 'https://docs.example', window_title: '旧标题', timestamp: 600, duration: 600, ocr_text: '旧文字', screenshot_url: 'https://cdn.example/old' });
+  const second = activity({ id: 2, app_name: 'Chrome', browser_url: 'https://docs.example', window_title: '新标题', timestamp: 1300, duration: 300 });
+  const merged = upsertTimelineActivity([first], second);
+  assert.equal(merged[0].duration, 900);
+  const tick = { ...second, timestamp: 1360, duration: 360 };
+  const updated = upsertTimelineActivity(merged, tick);
+  assert.equal(updated[0].duration, 960);
+  assert.equal(upsertTimelineActivity(updated, tick)[0].duration, 960);
+  assert.equal(merged[0].window_title, '新标题');
+  assert.equal(merged[0].ocr_text, null);
+  assert.equal(merged[0].screenshot_url, undefined);
+});
+
 test('同 id 原地刷新时不应回退已聚合总时长并应按最新时间重排', () => {
   const current = [
     activity({

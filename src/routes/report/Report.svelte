@@ -30,6 +30,7 @@
   import LocalizedDatePicker from '../../lib/components/LocalizedDatePicker.svelte';
 
   interface DailyReport {
+    is_snapshot?: boolean;
     date: string;
     locale?: string;
     content: string;
@@ -340,7 +341,10 @@
       config = v.config;
     }
   });
-  onDestroy(unsubscribeCache);
+  onDestroy(() => {
+    reportRequestId++;
+    unsubscribeCache();
+  });
   $: generating = cacheData?.reportGenerating ?? false;
   $: currentLocale = $locale;
   $: currentReportCacheKey = `${selectedDate}:${currentLocale}`;
@@ -417,10 +421,9 @@
       try {
         const savedReport = await invoke<DailyReport | null>('get_saved_report', { date: targetDate, locale: targetLocale });
         if (requestId !== reportRequestId) return;
-        if (savedReport) {
-          report = savedReport;
-          cache.setReport(targetCacheKey, savedReport);
-        }
+        report = savedReport;
+        if (savedReport) cache.setReport(targetCacheKey, savedReport);
+        else cache.invalidate('report', targetCacheKey);
       } catch (e) {
         console.warn('后台刷新日报失败:', e);
       }
@@ -503,6 +506,13 @@
       selectedDate,
       currentLocale,
     );
+    if (force && report?.is_snapshot && report.date === targetDate) {
+      const overwrite = await confirm({
+        tone: 'warning', title: t('report.regenerate'), message: t('report.overwriteSnapshot'),
+        confirmText: t('report.regenerate'), cancelText: t('common.cancel'),
+      });
+      if (!overwrite || requestId !== reportRequestId) return;
+    }
     if (!reportGenerationOwnership.claim(requestId, cacheData?.reportGenerating ?? false)) return;
     cache.setReportGenerating(true);
     error = null;
@@ -890,12 +900,18 @@
     }
 
     const fullContent = newSections.map(reportSectionMarkdownForStorage).join('\n');
+    const requestId = reportRequestId;
     const reportDate = report.date;
     const reportCacheKey = `${reportDate}:${currentLocale}`;
+    const edited = { ...report, content: fullContent, is_snapshot: true };
 
     try {
       await invoke('update_report_content', { date: reportDate, locale: currentLocale, content: fullContent });
-      report = { ...report, content: fullContent };
+      if (requestId !== reportRequestId || report?.date !== reportDate) {
+        cache.invalidate('report', reportCacheKey);
+        return;
+      }
+      report = edited;
       cache.setReport(reportCacheKey, report);
       editingSection = -1;
       editingContent = '';
@@ -922,6 +938,8 @@
   }
 
   $: reportSections = parseReportSections(report?.content || '');
+  $: basisLabel = report?.is_snapshot ? t('report.snapshotChip') : t('report.liveBasisChip');
+  $: basisTitle = report?.is_snapshot ? t('report.snapshotTitle') : t('report.liveBasisTitle');
   // 钉选/隐藏偏好（从 config 读取，前端即时过滤）
   $: pinnedBlocks = config?.daily_report_pinned_blocks || [];
   $: hiddenBlocks = config?.daily_report_hidden_blocks || [];
@@ -1730,7 +1748,7 @@
               <span>{t('report.generatedAt', { time: formatLocalizedDate(new Date(report.created_at * 1000), { month: '2-digit', day: '2-digit' }) + ' ' + formatLocalizedTime(new Date(report.created_at * 1000), { hour: '2-digit', minute: '2-digit' }) })}</span>
               <span class="report-article-metadot">·</span>
               <span class="report-hero-mode-chip">{getAiModeName(reportMeta.reportMode)}</span>
-              <span class="report-meta-pill" title={t('report.liveBasisTitle')}>{t('report.liveBasisChip')}</span>
+              <span class="report-meta-pill" title={basisTitle}>{basisLabel}</span>
             </div>
             {#if reportMeta.showUsageMismatchNotice}
               <p class="report-hero-mode-note">{t('report.aiNotAppliedPrefix')}{getFallbackReasonText(reportMeta)}</p>
@@ -1798,6 +1816,7 @@
                   {/if}
                   <button
                     class="report-section-edit-btn"
+                    disabled={savingSection || generating}
                     on:click={() => startEditSection(reportSections, section.originalIndex ?? i)}
                     title={t('report.editSection')}
                   >
@@ -1863,7 +1882,7 @@
           <!-- 目录底部固定生成元信息,与文章头元信息互为冗余 -->
           <div class="report-toc-foot">
             <p>{t('report.generatedAt', { time: formatLocalizedTime(new Date(report.created_at * 1000), { hour: '2-digit', minute: '2-digit' }) })}</p>
-            <p>{getAiModeName(reportMeta.reportMode)} · <span title={t('report.liveBasisTitle')}>{t('report.liveBasisChip')}</span></p>
+            <p>{getAiModeName(reportMeta.reportMode)} · <span title={basisTitle}>{basisLabel}</span></p>
           </div>
         </nav>
       {/if}

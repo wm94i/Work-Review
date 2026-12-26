@@ -1158,6 +1158,8 @@ fn prepare_restore_backup_stage(
             let probe_db = Database::new(&staged_db_path).map_err(|e| {
                 AppError::Config(format!("暂存数据库无法打开或初始化，已中止恢复: {e}"))
             })?;
+            // 恢复备份不等于重新授权上传历史截图，尤其是不含截图而沿用本机文件的备份。
+            probe_db.revoke_pending_screenshot_uploads()?;
             probe_db.release_file_handles()?;
         }
         // 必须先验证原始哈希，再修改暂存库，以兼容旧 v1 Windows 备份。
@@ -1427,7 +1429,7 @@ mod tests {
             timestamp: 1_760_000_000,
             app_name: "VS Code".to_string(),
             window_title: "backup.rs".to_string(),
-            screenshot_path: String::new(),
+            screenshot_path: "screenshots/2026-11-20.jpg".into(),
             ocr_text: None,
             category: "development".to_string(),
             duration: 180,
@@ -1437,7 +1439,10 @@ mod tests {
             semantic_confidence: None,
             screenshot_url: None,
         };
-        db.insert_activity(&act).unwrap();
+        let id = db
+            .insert_activity_with_upload_scope(&act, Some("old-target"))
+            .unwrap();
+        assert!(db.pending_screenshot(id, "old-target").unwrap().is_some());
 
         let mut cfg = AppConfig::default();
         cfg.text_model.api_key = Some("sk-secret-local-only-key".to_string());
@@ -1513,6 +1518,11 @@ mod tests {
         let loaded = reopened.get_activities_in_range(None, None, 10).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].window_title, "backup.rs");
+        assert!(reopened
+            .pending_screenshot(id, "old-target")
+            .unwrap()
+            .is_none());
+        assert!(db.pending_screenshot(id, "old-target").unwrap().is_some());
 
         // 备份清单包含重复条目时必须拒绝恢复
         let orig_manifest: BackupManifest = serde_json::from_str(

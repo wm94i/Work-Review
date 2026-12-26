@@ -629,7 +629,7 @@ type ExpectedCacheState = {
   config: unknown | null;
 };
 
-type ExpectedCacheInvalidationType = 'overview' | 'timeline' | 'report';
+type ExpectedCacheInvalidationType = 'overview' | 'timeline' | 'report' | 'activities';
 type ExpectedCacheValidityKey = 'overview' | 'timeline' | 'reports';
 
 type ExpectedCacheStore = {

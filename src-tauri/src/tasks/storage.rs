@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use work_review_core::config::{AppConfig, StorageConfig};
-use work_review_core::database::{normalize_screenshot_relative_path, Database};
+use work_review_core::database::Database;
 use work_review_core::error::AppError;
 /// 根据配置计算每日自动日报与工作洞察触发时刻（自当天 00:00 起的分钟数）。
 /// 优先使用 `daily_report_auto_generate_time`，其次取 `effective_work_segments()` 中最晚结束时间。
@@ -38,15 +38,22 @@ fn prepare_backfill_screenshot(
     activity_id: i64,
     relative_path: &str,
 ) -> Result<Option<(PathBuf, String)>, AppError> {
-    if let Some(normalized) = normalize_screenshot_relative_path(relative_path) {
-        if let (Ok(root), Ok(local_path)) = (
-            data_dir.canonicalize(),
-            data_dir.join(&normalized).canonicalize(),
-        ) {
-            if local_path.starts_with(&root) && local_path.is_file() {
-                return Ok(Some((local_path, normalized)));
-            }
+    let root = data_dir.canonicalize()?;
+    match crate::screenshot::checked_screenshot_path(&root, relative_path)
+        .and_then(|path| path.canonicalize())
+    {
+        Ok(path) if path.starts_with(root.join("screenshots")) && path.is_file() => {
+            return Ok(Some((path, relative_path.replace('\\', "/"))));
         }
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Err(e.into())
+        }
+        _ => {}
     }
     database.clear_activity_screenshot_path(activity_id)?;
     Ok(None)
@@ -67,11 +74,9 @@ fn with_backfill_state<T>(
     operation(&guard).map(Some)
 }
 
-/// 远程存储补传任务：定期扫描「本地有截图但远程 URL 缺失」的近期活动并补传。
+/// 远程存储补传任务：仅重试采集时已有同一目标上传授权的近期截图。
 /// 实时上传失败只有一次轻量重试（见 remote_upload），断网/服务不可用超过该窗口的
 /// 截图会永久缺失——本任务作为兜底，每 10 分钟补传一批。
-/// 窗口限定近 72 小时：更早的缺口多半是远程存储当时未启用或本地文件已被保留策略清理，
-/// 反复重试没有意义。
 pub(crate) async fn remote_upload_backfill_task(state: Arc<Mutex<AppState>>) {
     const INITIAL_DELAY_SECS: u64 = 60;
     const SWEEP_INTERVAL_SECS: u64 = 10 * 60;
@@ -85,16 +90,17 @@ pub(crate) async fn remote_upload_backfill_task(state: Arc<Mutex<AppState>>) {
         let batch = tokio::task::spawn_blocking(move || {
             with_backfill_state(&state_for_query, None, |guard| {
                 let remote_cfg = guard.config.remote_storage.clone();
-                let pending = if remote_cfg.provider
-                    == work_review_core::config::RemoteStorageProvider::None
-                {
-                    Vec::new()
-                } else {
-                    let since = chrono::Local::now().timestamp() - BACKFILL_WINDOW_SECS;
-                    guard
-                        .database
-                        .get_activities_missing_screenshot_url(since, BATCH_LIMIT)?
-                };
+                let pending =
+                    if let Some(scope) = remote_upload::screenshot_upload_scope(&guard.config) {
+                        let since = chrono::Local::now().timestamp() - BACKFILL_WINDOW_SECS;
+                        guard.database.get_activities_missing_screenshot_url(
+                            since,
+                            BATCH_LIMIT,
+                            &scope,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
                 Ok((remote_cfg, guard.data_epoch, pending))
             })
         })
@@ -116,8 +122,12 @@ pub(crate) async fn remote_upload_backfill_task(state: Arc<Mutex<AppState>>) {
         let mut pruned_missing = 0u32;
         for (activity_id, relative_path) in pending {
             let state_for_check = state.clone();
+            let expected_config = remote_cfg.clone();
             let prepared = tokio::task::spawn_blocking(move || {
                 with_backfill_state(&state_for_check, Some(data_epoch), |guard| {
+                    if guard.config.remote_storage != expected_config {
+                        return Err(AppError::Config("远程配置已更改".into()));
+                    }
                     let Some((local_path, relative_path)) = prepare_backfill_screenshot(
                         &guard.database,
                         &guard.data_dir,
@@ -148,13 +158,28 @@ pub(crate) async fn remote_upload_backfill_task(state: Arc<Mutex<AppState>>) {
                     continue;
                 }
             };
-            match remote_upload::upload_screenshot_bytes(&remote_cfg, &file_bytes, &relative_path)
-                .await
+            match remote_upload::upload_screenshot_bytes(
+                &state,
+                data_epoch,
+                activity_id,
+                &remote_cfg,
+                &file_bytes,
+                &relative_path,
+            )
+            .await
             {
                 Ok(url) => {
                     let state_for_update = state.clone();
+                    let expected_config = remote_cfg.clone();
                     let updated = tokio::task::spawn_blocking(move || {
                         with_backfill_state(&state_for_update, Some(data_epoch), |guard| {
+                            remote_upload::check_screenshot_upload(
+                                guard,
+                                data_epoch,
+                                activity_id,
+                                &expected_config,
+                                &relative_path,
+                            )?;
                             guard
                                 .database
                                 .update_activity_screenshot_url(activity_id, &url)
@@ -590,6 +615,64 @@ mod tests {
     }
 
     #[test]
+    fn 截图发送必须复核采集授权目标隐私和活动状态() {
+        use work_review_core::config::RemoteStorageProvider;
+        let root = std::env::temp_dir().join(format!("upload-scope-{}", uuid::Uuid::new_v4()));
+        let state = commands::data_maintenance_test_state(&root);
+        let mut guard = state.lock().unwrap();
+        let shot = activity("screenshots/shot.jpg", 10);
+        let local = guard.database.insert_activity(&shot).unwrap();
+        assert!(remote_upload::screenshot_upload_scope(&guard.config).is_none());
+        guard.config.remote_storage.provider = RemoteStorageProvider::S3;
+        guard.config.remote_storage.s3.endpoint = "https://example.test".into();
+        let remote = guard.config.remote_storage.clone();
+        let scope = remote_upload::screenshot_upload_scope(&guard.config).unwrap();
+        let id = guard
+            .database
+            .insert_activity_with_upload_scope(&shot, Some(&scope))
+            .unwrap();
+        let allowed = |g: &AppState, id| {
+            remote_upload::check_screenshot_upload(g, 0, id, &remote, &shot.screenshot_path).is_ok()
+        };
+        assert!(!allowed(&guard, local));
+        assert!(allowed(&guard, id));
+        guard.config.remote_storage.s3.bucket = "other".into();
+        assert!(!allowed(&guard, id));
+        guard.config.remote_storage = remote.clone();
+        guard.config.privacy.excluded_apps.push("Editor".into());
+        let privacy = guard.config.privacy.clone();
+        guard.privacy_filter.update_config(&privacy);
+        assert!(!allowed(&guard, id));
+        guard.config.privacy.excluded_apps.pop();
+        let privacy = guard.config.privacy.clone();
+        guard.privacy_filter.update_config(&privacy);
+        guard.data_epoch += 1;
+        assert!(!allowed(&guard, id));
+        guard.data_epoch = 0;
+        assert!(allowed(&guard, id));
+        guard.database.delete_activity_by_id(id).unwrap();
+        assert!(!allowed(&guard, id));
+        drop(guard);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 补传不能通过截图目录下的链接读取其他本地文件() {
+        let root = std::env::temp_dir().join(format!("upload-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("screenshots")).unwrap();
+        std::fs::write(root.join("private.jpg"), b"private").unwrap();
+        let relative = "screenshots/synthetic.jpg";
+        std::os::unix::fs::symlink(root.join("private.jpg"), root.join(relative)).unwrap();
+        let db = Database::new(Path::new(":memory:")).unwrap();
+        let id = db.insert_activity(&activity(relative, 10)).unwrap();
+        let prepared = prepare_backfill_screenshot(&db, &root, id, relative).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(prepared.is_none());
+    }
+
+    #[test]
     fn 补传应保留实际存在的反斜杠截图引用并拒绝不安全路径() {
         let root = std::env::temp_dir().join(format!("backfill-path-{}", uuid::Uuid::new_v4()));
         let normalized = "screenshots/2026-11-20/shot.jpg";
@@ -602,7 +685,13 @@ mod tests {
         let now = chrono::Local::now().timestamp();
         let valid_ids: Vec<_> = [windows, normalized]
             .into_iter()
-            .map(|path| (db.insert_activity(&activity(path, now)).unwrap(), path))
+            .map(|path| {
+                (
+                    db.insert_activity_with_upload_scope(&activity(path, now), Some("test"))
+                        .unwrap(),
+                    path,
+                )
+            })
             .collect();
         let absolute = shot.to_string_lossy().to_string();
         let invalid = [
@@ -616,10 +705,13 @@ mod tests {
         ];
         let invalid_ids: Vec<_> = invalid
             .into_iter()
-            .map(|path| db.insert_activity(&activity(path, now)).unwrap())
+            .map(|path| {
+                db.insert_activity_with_upload_scope(&activity(path, now), Some("test"))
+                    .unwrap()
+            })
             .collect();
         let pending = db
-            .get_activities_missing_screenshot_url(now - 72 * 60 * 60, 20)
+            .get_activities_missing_screenshot_url(now - 72 * 60 * 60, 20, "test")
             .unwrap();
         assert_eq!(pending.len(), valid_ids.len() + invalid_ids.len());
         for (id, path) in pending {

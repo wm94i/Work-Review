@@ -139,6 +139,20 @@ pub struct ActiveWindow {
     pub is_private: bool,
 }
 
+impl ActiveWindow {
+    pub fn privacy_action(
+        &self,
+        filter: &work_review_core::privacy::PrivacyFilter,
+    ) -> work_review_core::privacy::PrivacyAction {
+        filter.check_privacy_with_private(
+            &self.app_name,
+            &self.window_title,
+            self.browser_url.as_deref(),
+            self.is_private,
+        )
+    }
+}
+
 /// 剥离 Windows 在应用挂起时给窗口标题追加的"（未响应）"/"(Not Responding)"后缀。
 /// 这是系统瞬时状态而非窗口内容，且第四级 app_name 回退会从标题推断应用名，
 /// 不剥离会把"ChatGPT（未响应）"整串存成应用名。
@@ -1631,7 +1645,7 @@ fn fallback_browser_url_windows(
             firefox_family_session_store_url_cached_only(app_name, window_title)
         };
         if let Some(url) = session_url {
-            log::debug!("浏览器 URL 命中 Firefox/Zen sessionstore 兜底: {url}");
+            log::debug!("浏览器 URL 命中 Firefox/Zen sessionstore 兜底");
             return Some(url);
         }
     }
@@ -1954,18 +1968,14 @@ fn query_browser_url_windows_unprotected(
 ) -> Option<String> {
     // 仅使用复用的原生 UI Automation COM 接口，不再派生注定超时的 PowerShell 子进程。
     if let Some(url) = uia_session.get_url(hwnd) {
-        log::debug!("浏览器 URL 命中原生 UIA: {url}");
+        log::debug!("浏览器 URL 命中原生 UIA");
         return Some(url);
     }
 
     // UIA 失败时：在后台工作线程执行 Firefox 系 sessionstore.jsonlz4 兜底，最终回退窗口标题提取
     let fallback = fallback_browser_url_windows(app_name, window_title, true);
     if fallback.is_none() {
-        log::debug!(
-            "浏览器 URL 获取失败: app={}, title={}",
-            app_name,
-            window_title
-        );
+        log::debug!("浏览器 URL 获取失败，未能提取有效地址");
     }
     fallback
 }
@@ -3443,7 +3453,7 @@ fn normalize_electron_app_name(process_name: &str, window_title: &str) -> String
 
     for (pattern, real_name) in process_aliases.iter() {
         if process_lower == *pattern {
-            log::debug!("进程名归一化: {process_name} -> {real_name}");
+            log::debug!("进程名归一化命中映射表");
             return real_name.to_string();
         }
     }
@@ -3476,9 +3486,7 @@ fn normalize_electron_app_name(process_name: &str, window_title: &str) -> String
 
     for (pattern, browser_name) in browser_patterns.iter() {
         if title_lower.contains(pattern) {
-            log::debug!(
-                "浏览器识别: {process_name} -> {browser_name} (基于窗口标题: {window_title})"
-            );
+            log::debug!("通用进程通过窗口标题识别为浏览器");
             return browser_name.to_string();
         }
     }
@@ -3523,9 +3531,7 @@ fn normalize_electron_app_name(process_name: &str, window_title: &str) -> String
     // 遍历映射表查找匹配
     for (keyword, real_name) in electron_apps.iter() {
         if title_lower.contains(keyword) {
-            log::debug!(
-                "Electron 应用识别: {process_name} -> {real_name} (基于窗口标题: {window_title})"
-            );
+            log::debug!("Electron 通用进程通过窗口标题识别为已知应用");
             return real_name.to_string();
         }
     }
@@ -3545,14 +3551,14 @@ fn normalize_electron_app_name(process_name: &str, window_title: &str) -> String
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
             {
-                log::debug!("Electron 应用推断: {process_name} -> {trimmed} (从标题提取)");
+                log::debug!("Electron 通用进程已从窗口标题推断应用名");
                 return trimmed.to_string();
             }
         }
     }
 
     // 无法识别，返回原始进程名
-    log::debug!("无法识别 Electron 应用: {process_name} (标题: {window_title})");
+    log::debug!("无法识别 Electron 通用进程，回退原始进程名");
     process_name.to_string()
 }
 
@@ -3703,9 +3709,7 @@ fn normalize_macos_frontmost_app_name(
         .or_else(|| bundle_identifier.and_then(display_name_from_bundle_identifier))
     {
         let normalized = normalize_display_app_name(&candidate);
-        log::debug!(
-            "macOS 前台应用识别: {process_name} -> {normalized} (bundle={bundle_identifier:?}, path={app_path:?})"
-        );
+        log::debug!("macOS 通用前台进程已通过包信息归一化");
         return normalized;
     }
 
@@ -4094,8 +4098,10 @@ fn get_browser_url_via_system_events(process_name: &str) -> Option<String> {
     .ok()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::warn!("获取 {process_name} UI URL 失败: {}", stderr.trim());
+        log::warn!(
+            "获取浏览器 UI URL 失败: status={:?}",
+            output.status.code()
+        );
         return None;
     }
 
@@ -4164,16 +4170,16 @@ fn get_browser_url_uncached_macos(app_name: &str, window_title: &str) -> Option<
         if let Some(url) = get_browser_url_via_system_events(process_name) {
             return Some(url);
         }
-        log::debug!("{process_name} 未从辅助功能树中提取到 URL，尝试窗口标题兜底");
+        log::debug!("未从辅助功能树中提取到浏览器 URL，尝试窗口标题兜底");
         return infer_browser_page_hint(window_title);
     }
 
     let Some((script, browser_name)) = browser_url_script_macos(&app_lower) else {
-        log::debug!("未配置 AppleScript 的浏览器 {app_name}，尝试窗口标题兜底");
+        log::debug!("当前浏览器未配置 AppleScript，尝试窗口标题兜底");
         return infer_browser_page_hint(window_title);
     };
 
-    log::debug!("尝试获取 {browser_name} URL: {app_name}");
+    log::debug!("尝试通过 AppleScript 获取浏览器 URL");
 
     let output = match run_monitor_command_with_timeout(
         Command::new("osascript").arg("-e").arg(script),
@@ -4181,7 +4187,7 @@ fn get_browser_url_uncached_macos(app_name: &str, window_title: &str) -> Option<
     ) {
         Ok(output) => output,
         Err(err) => {
-            log::debug!("执行 {browser_name} URL AppleScript 失败: {err}");
+            log::debug!("执行浏览器 URL AppleScript 失败: {err}");
             return infer_browser_page_hint(window_title);
         }
     };
@@ -4193,10 +4199,12 @@ fn get_browser_url_uncached_macos(app_name: &str, window_title: &str) -> Option<
         }) {
             return Some(url);
         }
-        log::debug!("{browser_name} 返回空或无效 URL，尝试窗口标题兜底");
+        log::debug!("浏览器 AppleScript 返回空或无效 URL，尝试窗口标题兜底");
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::warn!("获取 {} URL 失败: {}", browser_name, stderr.trim());
+        log::warn!(
+            "获取浏览器 URL 失败: status={:?}",
+            output.status.code()
+        );
     }
 
     infer_browser_page_hint(window_title)
@@ -5312,7 +5320,7 @@ pub fn get_overlay_windows(frontmost_app: &str) -> Vec<ActiveWindow> {
             let owner_pid = get_cf_dict_number(dict, "kCGWindowOwnerPID");
             if is_current_process_owner(owner_pid, current_process_id) {
                 log::debug!(
-                    "🪟 排除 Work Review 自身浮动窗口: {owner_name} (pid={current_process_id}, layer={layer})"
+                    "🪟 排除 Work Review 自身浮动窗口 (pid={current_process_id}, layer={layer})"
                 );
                 continue;
             }
@@ -5327,7 +5335,7 @@ pub fn get_overlay_windows(frontmost_app: &str) -> Vec<ActiveWindow> {
 
             // 排除已知悬浮工具栏应用的浮动窗口
             if TOOLBAR_APPS.iter().any(|&app| owner_name.contains(app)) {
-                log::debug!("🪟 排除工具栏浮动窗口: {owner_name} (layer={layer})");
+                log::debug!("🪟 排除工具栏浮动窗口 (layer={layer})");
                 continue;
             }
 
@@ -5378,9 +5386,7 @@ pub fn get_overlay_windows(frontmost_app: &str) -> Vec<ActiveWindow> {
             }
 
             log::debug!(
-                "🪟 检测到浮动窗口: {} - {} (layer={}, {}x{})",
-                owner_name,
-                window_title,
+                "🪟 检测到浮动窗口 (layer={}, {}x{})",
                 layer,
                 width as i32,
                 height as i32

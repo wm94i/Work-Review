@@ -13,6 +13,8 @@ export interface TimelinePageRequest {
   readonly date: string;
   readonly limit: number;
   readonly offset: number;
+  readonly query?: string;
+  readonly category?: string;
 }
 
 export type InvokeUnknown = (

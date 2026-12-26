@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use work_review_core::config::{
-    RemoteStorageConfig, RemoteStorageProvider, S3Config, WebDavConfig,
+    AppConfig, RemoteStorageConfig, RemoteStorageProvider, S3Config, WebDavConfig,
 };
 use work_review_core::error::{AppError, Result};
 
@@ -31,30 +31,28 @@ fn upload_client() -> Result<&'static Client> {
     Ok(UPLOAD_CLIENT.get_or_init(|| built))
 }
 
-/// 网络抖动 / 5xx 瞬态失败自动重试一次（2 秒后），避免后台上传因一次抖动而丢失。
+type Authorize<'a> = &'a (dyn Fn() -> Result<()> + Sync);
+
+/// WebDAV 建目录、等待上传许可、网络重试期间都可能撤销授权，PUT 前必须重新检查。
 async fn send_with_one_retry(
     request: reqwest::RequestBuilder,
-) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    authorize: Authorize<'_>,
+) -> Result<reqwest::Response> {
     let retry = request.try_clone();
-    match request.send().await {
-        Ok(resp) if resp.status().is_server_error() => match retry {
-            Some(retry_request) => {
-                log::warn!("远程上传返回 {}，2 秒后重试一次", resp.status());
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                retry_request.send().await
-            }
-            None => Ok(resp),
-        },
-        Ok(resp) => Ok(resp),
-        Err(e) => match retry {
-            Some(retry_request) => {
-                log::warn!("远程上传请求失败（{e}），2 秒后重试一次");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                retry_request.send().await
-            }
-            None => Err(e),
-        },
+    authorize()?;
+    let mut result = request.send().await;
+    if let Some(retry) = retry {
+        if result
+            .as_ref()
+            .map_or(true, |resp| resp.status().is_server_error())
+        {
+            log::warn!("远程上传请求失败，2 秒后重试一次");
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            authorize()?;
+            result = retry.send().await;
+        }
     }
+    result.map_err(|e| AppError::Screenshot(format!("远程 PUT 请求失败: {}", e.without_url())))
 }
 
 /// 本进程内已确认存在的 WebDAV 目录缓存（MKCOL 成功或返回 405 视为已存在）。
@@ -97,10 +95,75 @@ pub async fn upload_screenshot(
         .await
         .map_err(|e| AppError::Screenshot(format!("读取截图文件失败: {e}")))?;
 
-    upload_screenshot_body(client, config, &file_bytes, relative_path).await
+    upload_screenshot_body(client, config, &file_bytes, relative_path, &|| Ok(())).await
+}
+
+/// 指纹仅绑定目标、账号和采集时的隐私规则，不持久化密码或密钥。
+pub(crate) fn screenshot_upload_scope(config: &AppConfig) -> Option<String> {
+    let remote = &config.remote_storage;
+    if !config.storage.screenshots_enabled {
+        return None;
+    }
+    let target = match remote.provider {
+        RemoteStorageProvider::None => return None,
+        RemoteStorageProvider::S3 => {
+            let s3 = &remote.s3;
+            serde_json::json!([
+                "s3",
+                s3.endpoint,
+                s3.bucket,
+                s3.region,
+                s3.path_prefix,
+                s3.access_key
+            ])
+        }
+        RemoteStorageProvider::WebDav => {
+            let dav = &remote.webdav;
+            serde_json::json!(["webdav", dav.url, dav.path_prefix, dav.username])
+        }
+    };
+    let privacy = crate::commands::privacy_fingerprint(&config.privacy);
+    Some(hex::encode(Sha256::digest(format!("{target}:{privacy}"))))
+}
+
+pub(crate) fn check_screenshot_upload(
+    state: &crate::AppState,
+    data_epoch: u64,
+    activity_id: i64,
+    config: &RemoteStorageConfig,
+    relative_path: &str,
+) -> Result<()> {
+    use work_review_core::database::normalize_screenshot_relative_path;
+    use work_review_core::privacy::PrivacyAction;
+    let cancelled = || AppError::Screenshot("截图上传授权已失效".into());
+    if state.is_data_maintenance
+        || state.data_epoch != data_epoch
+        || &state.config.remote_storage != config
+    {
+        return Err(cancelled());
+    }
+    let scope = screenshot_upload_scope(&state.config).ok_or_else(cancelled)?;
+    let activity = state
+        .database
+        .pending_screenshot(activity_id, &scope)?
+        .ok_or_else(cancelled)?;
+    if normalize_screenshot_relative_path(&activity.screenshot_path).as_deref()
+        != Some(relative_path)
+        || state.privacy_filter.check_privacy_full(
+            &activity.app_name,
+            &activity.window_title,
+            activity.browser_url.as_deref(),
+        ) != PrivacyAction::Record
+    {
+        return Err(cancelled());
+    }
+    Ok(())
 }
 
 pub(crate) async fn upload_screenshot_bytes(
+    state: &Mutex<crate::AppState>,
+    data_epoch: u64,
+    activity_id: i64,
     config: &RemoteStorageConfig,
     file_bytes: &[u8],
     relative_path: &str,
@@ -109,7 +172,13 @@ pub(crate) async fn upload_screenshot_bytes(
         .acquire()
         .await
         .map_err(|_| AppError::Screenshot("远程上传并发限制器已关闭".to_string()))?;
-    upload_screenshot_body(upload_client()?, config, file_bytes, relative_path).await
+    let path = work_review_core::database::normalize_screenshot_relative_path(relative_path)
+        .ok_or_else(|| AppError::Screenshot("截图路径无效".into()))?;
+    let authorize = || {
+        let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+        check_screenshot_upload(&guard, data_epoch, activity_id, config, &path)
+    };
+    upload_screenshot_body(upload_client()?, config, file_bytes, &path, &authorize).await
 }
 
 async fn upload_screenshot_body(
@@ -117,11 +186,14 @@ async fn upload_screenshot_body(
     config: &RemoteStorageConfig,
     file_bytes: &[u8],
     relative_path: &str,
+    authorize: Authorize<'_>,
 ) -> Result<String> {
     match config.provider {
-        RemoteStorageProvider::S3 => upload_s3(client, &config.s3, file_bytes, relative_path).await,
+        RemoteStorageProvider::S3 => {
+            upload_s3(client, &config.s3, file_bytes, relative_path, authorize).await
+        }
         RemoteStorageProvider::WebDav => {
-            upload_webdav(client, &config.webdav, file_bytes, relative_path).await
+            upload_webdav(client, &config.webdav, file_bytes, relative_path, authorize).await
         }
         RemoteStorageProvider::None => Err(AppError::Config("远程存储未配置".into())),
     }
@@ -134,6 +206,7 @@ async fn upload_s3(
     config: &S3Config,
     file_bytes: &[u8],
     relative_path: &str,
+    authorize: Authorize<'_>,
 ) -> Result<String> {
     ensure_s3_endpoint_allowed(&config.endpoint)?;
     let endpoint = config.endpoint.trim_end_matches('/');
@@ -196,9 +269,7 @@ async fn upload_s3(
         .header("x-amz-date", &amz_date)
         .header("Authorization", &authorization)
         .body(file_bytes.to_vec());
-    let resp = send_with_one_retry(request)
-        .await
-        .map_err(|e| AppError::Screenshot(format!("S3 PUT 请求失败: {e}")))?;
+    let resp = send_with_one_retry(request, authorize).await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -335,11 +406,13 @@ async fn upload_webdav(
     config: &WebDavConfig,
     file_bytes: &[u8],
     relative_path: &str,
+    authorize: Authorize<'_>,
 ) -> Result<String> {
     ensure_webdav_endpoint_allowed(&config.url)?;
     let base = config.url.trim_end_matches('/');
     let object_path = remote_object_path(&config.path_prefix, relative_path);
 
+    authorize()?;
     ensure_webdav_directories(
         client,
         base,
@@ -355,9 +428,7 @@ async fn upload_webdav(
         .basic_auth(&config.username, Some(&config.password))
         .header("Content-Type", content_type_for_extension(&object_path))
         .body(file_bytes.to_vec());
-    let resp = send_with_one_retry(request)
-        .await
-        .map_err(|e| AppError::Screenshot(format!("WebDAV PUT 失败: {e}")))?;
+    let resp = send_with_one_retry(request, authorize).await?;
 
     let status = resp.status().as_u16();
     if !resp.status().is_success() && status != 201 && status != 204 {
@@ -383,7 +454,14 @@ pub fn should_sync_app_config(config: &RemoteStorageConfig) -> bool {
 }
 
 pub async fn push_app_config_bytes(config: &RemoteStorageConfig, bytes: Vec<u8>) -> Result<String> {
-    upload_webdav(upload_client()?, &config.webdav, &bytes, APP_CONFIG_OBJECT).await
+    upload_webdav(
+        upload_client()?,
+        &config.webdav,
+        &bytes,
+        APP_CONFIG_OBJECT,
+        &|| Ok(()),
+    )
+    .await
 }
 
 pub async fn pull_app_config_bytes(config: &RemoteStorageConfig) -> Result<Option<Vec<u8>>> {
@@ -516,6 +594,86 @@ mod tests {
         content_type_for_extension, ensure_s3_endpoint_allowed, ensure_webdav_endpoint_allowed,
         public_url_or_fallback, remote_object_path, s3_canonical_uri,
     };
+
+    #[tokio::test]
+    async fn 关闭远程后不得重试已失败的发送或再发送下一张() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use work_review_core::config::RemoteStorageProvider;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = std::env::temp_dir().join(format!("upload-retry-{}", uuid::Uuid::new_v4()));
+        let state = crate::commands::data_maintenance_test_state(&root);
+        let (remote, ids) = {
+            let mut g = state.lock().unwrap();
+            g.config.remote_storage.provider = RemoteStorageProvider::S3;
+            g.config.remote_storage.s3.endpoint =
+                format!("http://{}", listener.local_addr().unwrap());
+            g.config.remote_storage.s3.bucket = "synthetic".into();
+            let scope = super::screenshot_upload_scope(&g.config).unwrap();
+            let ids = ["a", "b"].map(|name| {
+                let shot = work_review_core::database::Activity {
+                    id: None,
+                    timestamp: 10,
+                    app_name: "Editor".into(),
+                    window_title: String::new(),
+                    screenshot_path: format!("screenshots/{name}.jpg"),
+                    ocr_text: None,
+                    category: "development".into(),
+                    duration: 1,
+                    browser_url: None,
+                    executable_path: None,
+                    semantic_category: None,
+                    semantic_confidence: None,
+                    screenshot_url: None,
+                };
+                g.database
+                    .insert_activity_with_upload_scope(&shot, Some(&scope))
+                    .unwrap()
+            });
+            (g.config.remote_storage.clone(), ids)
+        };
+        let server_state = state.clone();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"synthetic-body") {
+                let mut buf = [0; 1024];
+                let n = socket.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            assert!(request.starts_with(b"PUT /synthetic/screenshots/a.jpg "));
+            server_state.lock().unwrap().config.remote_storage.provider =
+                RemoteStorageProvider::None;
+            socket
+                .write_all(b"HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            listener
+        });
+        for (id, path) in ids
+            .into_iter()
+            .zip(["screenshots/a.jpg", "screenshots/b.jpg"])
+        {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::upload_screenshot_bytes(&state, 0, id, &remote, b"synthetic-body", path),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_err());
+        }
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn 内容类型应按扩展名推导() {

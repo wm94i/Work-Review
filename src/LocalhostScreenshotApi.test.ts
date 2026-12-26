@@ -18,7 +18,10 @@ test('Localhost API 应提供受保护的即时截图端点', () => {
   assert.match(apiSource, /handle_capture_screenshot\(state\)\.await/);
   assert.match(apiSource, /ensure_api_capture_enabled/);
   assert.match(apiSource, /spawn_blocking/);
-  assert.match(apiSource, /capture_for_window_with_options\(active_window\.as_ref\(\), false\)/);
+  const capture = apiSource.slice(apiSource.indexOf('async fn handle_capture_screenshot('), apiSource.indexOf('fn parse_generate_report_params('));
+  assert.match(capture, /try_acquire_data_maintenance_lock\(\)/);
+  assert.match(capture, /ensure_capture_window\([\s\S]*?capture_for_window_at_generation\(\s*active_window\.as_ref\(\),\s*false,\s*generation/);
+  assert.match(capture, /is_capture_current\(generation\)/);
   assert.match(apiSource, /generate_full_image_base64/);
 });
 

@@ -32,6 +32,19 @@ use work_review_core::config::{
 };
 use work_review_core::error::{AppError, Result};
 
+/// 数据库中的截图路径可能来自备份。校验各级目录，原图缺失时仍允许清理同名缩略图。
+pub(crate) fn checked_screenshot_path(data_dir: &Path, raw: &str) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let relative = work_review_core::database::normalize_screenshot_relative_path(raw)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "无效的截图相对路径"))?;
+    let mut path = data_dir.to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+        crate::storage::ensure_no_link(&path)?;
+    }
+    Ok(path)
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinuxScreenshotSupport {
@@ -1931,6 +1944,7 @@ impl ScreenshotService {
     pub fn generate_thumbnail_base64(&self, path: &Path, max_size: u32) -> Result<String> {
         let cache_path = (max_size == 400).then(|| Self::thumbnail_cache_path(path));
         if let Some(ref thumb_path) = cache_path {
+            crate::storage::ensure_no_link(thumb_path)?;
             if let Ok(cached_bytes) = std::fs::read(thumb_path) {
                 if !cached_bytes.is_empty() {
                     return Ok(BASE64_STANDARD.encode(&cached_bytes));
@@ -1958,7 +1972,10 @@ impl ScreenshotService {
         )?;
 
         if let Some(ref thumb_path) = cache_path {
-            let _ = std::fs::write(thumb_path, &buffer);
+            // 解码期间缓存可能已被其他任务创建，不能覆盖后来出现的链接或文件。
+            if let Ok(mut file) = std::fs::File::create_new(thumb_path) {
+                let _ = std::io::Write::write_all(&mut file, &buffer);
+            }
         }
 
         Ok(BASE64_STANDARD.encode(&buffer))
@@ -3078,6 +3095,23 @@ Monitors: 2
         assert!(handed_off_path.exists(), "成功移交后不得提前删除临时截图");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 时间线缩略图不能读取或覆盖链接指向的文件() {
+        let dir = std::env::temp_dir().join(format!("work-review-thumb-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("screenshots/shot.jpg");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let private = dir.join("private");
+        fs::write(&private, b"private").unwrap();
+        std::os::unix::fs::symlink(&private, ScreenshotService::thumbnail_cache_path(&path))
+            .unwrap();
+        let service = ScreenshotService::new(&dir, &StorageConfig::default());
+        let result = service.generate_thumbnail_base64(&path, 400);
+        assert_eq!(fs::read(private).unwrap(), b"private");
+        fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err());
     }
 
     #[test]

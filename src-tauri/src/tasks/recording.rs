@@ -41,7 +41,13 @@ fn read_recording_screenshot_bytes(
     if !recording_data_is_current(&guard, data_epoch) {
         return Ok(None);
     }
-    std::fs::read(local_path).map(Some).map_err(|e| {
+    let relative = local_path
+        .strip_prefix(&guard.data_dir)
+        .ok()
+        .and_then(|p| p.to_str())
+        .ok_or_else(|| work_review_core::error::AppError::Screenshot("无效的截图路径".into()))?;
+    let path = screenshot::checked_screenshot_path(&guard.data_dir, relative)?;
+    std::fs::read(path).map(Some).map_err(|e| {
         work_review_core::error::AppError::Screenshot(format!("读取截图文件失败: {e}"))
     })
 }
@@ -82,7 +88,14 @@ fn insert_recording_activity(
     activity: &work_review_core::database::Activity,
     sample: activity_clock::Sample,
 ) -> work_review_core::error::Result<i64> {
-    let id = state.database.insert_activity(activity)?;
+    let scope = if activity.screenshot_path.is_empty() {
+        None
+    } else {
+        remote_upload::screenshot_upload_scope(&state.config)
+    };
+    let id = state
+        .database
+        .insert_activity_with_upload_scope(activity, scope.as_deref())?;
     account_active_recording_session(state, sample.instant);
     Ok(id)
 }
@@ -540,7 +553,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
         // 重置前先回补已观察尾段，再切断会话
         {
             if should_skip_transient_window(&active_window) {
-                log::debug!("跳过系统瞬态进程: {}", active_window.app_name);
+                log::debug!("跳过系统瞬态进程");
                 flush_observed_tail_and_reset(
                     &state,
                     &mut last_app_name,
@@ -560,9 +573,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
         {
             if should_skip_system_window(&active_window) {
                 log::debug!(
-                    "跳过系统/桌面窗口: {} (title={}, minimized={})",
-                    active_window.app_name,
-                    active_window.window_title,
+                    "跳过系统/桌面窗口 (minimized={})",
                     active_window.is_minimized
                 );
                 flush_observed_tail_and_reset(
@@ -595,12 +606,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
             .await
             {
                 if last_browser_url.as_deref() != Some(resolved_url.as_str()) {
-                    log::debug!(
-                        "浏览器 URL 预探测命中: {} | {} -> {}",
-                        active_window.app_name,
-                        active_window.window_title,
-                        resolved_url
-                    );
+                    log::debug!("浏览器 URL 预探测命中");
                 }
                 active_window.browser_url = Some(resolved_url);
             }
@@ -659,13 +665,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
 
         // ===== 应用切换日志 =====
         if app_changed && last_app_name.is_some() {
-            log::info!(
-                "📊 应用切换: {} [{}] → {} [{}]",
-                last_app_name.as_deref().unwrap_or("无"),
-                previous_window_title.as_deref().unwrap_or(""),
-                active_window.app_name,
-                active_window.window_title,
-            );
+            log::debug!("前台窗口已切换");
         }
 
         // ===== 空闲检测第一阶段：键鼠活动检查 =====
@@ -777,12 +777,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
             .await
             {
                 if active_window.browser_url.as_deref() != Some(resolved_url.as_str()) {
-                    log::debug!(
-                        "浏览器 URL 落库前刷新: {} | {} -> {}",
-                        active_window.app_name,
-                        active_window.window_title,
-                        resolved_url
-                    );
+                    log::debug!("浏览器 URL 落库前已刷新");
                 }
                 active_window.browser_url = Some(resolved_url);
             }
@@ -844,11 +839,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
         use work_review_core::privacy::PrivacyAction;
         let result: Option<work_review_core::database::Activity> = match privacy_action {
             PrivacyAction::Skip => {
-                log::debug!(
-                    "完全跳过: {} - {}",
-                    active_window.app_name,
-                    active_window.window_title
-                );
+                log::debug!("隐私规则：完全跳过");
                 // 切到忽略应用不应吞掉上一应用的最后一段经过时间：
                 // 与 Anonymize/Record 路径一致,先回补给上一活动再跳过本条
                 let skip_is_confirmed_idle =
@@ -875,11 +866,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                 None
             }
             PrivacyAction::Anonymize => {
-                log::debug!(
-                    "内容脱敏: {} - {}",
-                    active_window.app_name,
-                    active_window.window_title
-                );
+                log::debug!("隐私规则：内容脱敏");
                 let classification = {
                     let state_guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     crate::resolve_activity_classification(
@@ -917,10 +904,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                     && previous_effective_duration > 0
                     && !previous_backfill_succeeded
                 {
-                    log::warn!(
-                        "上一应用回补失败，改为把切换间隔记入脱敏活动 {}",
-                        active_window.app_name
-                    );
+                    log::warn!("上一应用回补失败，改为把切换间隔记入脱敏活动");
                     duration_to_record
                 } else {
                     adjusted_duration
@@ -951,7 +935,10 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                         continue;
                     }
                     match insert_recording_activity(&state_guard, &activity, accounting_sample) {
-                        Ok(_) => Some(activity),
+                        Ok(id) => Some(work_review_core::database::Activity {
+                            id: Some(id),
+                            ..activity
+                        }),
                         Err(e) => {
                             log::error!("保存活动记录失败: {e}");
                             None
@@ -1030,6 +1017,10 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                         &active_window.app_name,
                         current_timestamp,
                         latest.timestamp,
+                    ) && should_merge_observed_tail(
+                        latest.timestamp,
+                        current_timestamp,
+                        adjusted_duration,
                     );
 
                     // 如果由于某种原因 browser_url 获取失败，但它确实是一个浏览器
@@ -1164,9 +1155,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                             Ok(_) => {
                                 persisted_duration += effective_duration;
                                 log::info!(
-                                    "✅ 合并成功: {} (id={}, 新时长={}s)",
-                                    active_window.app_name,
-                                    latest_id,
+                                    "合并成功: id={latest_id}, 新时长={}s",
                                     latest.duration + effective_duration
                                 );
                             }
@@ -1344,10 +1333,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                             && previous_effective_duration > 0
                             && !previous_backfill_succeeded
                         {
-                            log::warn!(
-                                "上一应用回补失败，改为把切换间隔记入当前活动 {}",
-                                active_window.app_name
-                            );
+                            log::warn!("上一应用回补失败，改为把切换间隔记入当前活动");
                             duration_to_record
                         } else {
                             adjusted_duration
@@ -1415,11 +1401,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
 
                         match inserted {
                             Ok((activity_id, data_epoch, data_dir_clone, remote_cfg)) => {
-                                log::info!(
-                                    "📝 新建活动: {} (id={})",
-                                    active_window.app_name,
-                                    activity_id
-                                );
+                                log::info!("新建活动: id={activity_id}");
 
                                 // 异步 OCR（新建活动的截图已保存，不删除）
                                 if should_run_ocr {
@@ -1543,6 +1525,9 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                                                 }
                                             };
                                             match remote_upload::upload_screenshot_bytes(
+                                                &st,
+                                                data_epoch,
+                                                activity_id,
                                                 &remote_cfg,
                                                 &file_bytes,
                                                 &rp,
@@ -1550,9 +1535,15 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                                             .await
                                             {
                                                 Ok(url) => {
-                                                    log::info!("远程上传成功: {url}");
                                                     if let Ok(g) = st.lock() {
-                                                        if recording_data_is_current(&g, data_epoch)
+                                                        if remote_upload::check_screenshot_upload(
+                                                            &g,
+                                                            data_epoch,
+                                                            activity_id,
+                                                            &remote_cfg,
+                                                            &rp.replace('\\', "/"),
+                                                        )
+                                                        .is_ok()
                                                         {
                                                             let _ = save_recording_screenshot_url(
                                                                 &g,
@@ -1609,10 +1600,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                             && previous_effective_duration > 0
                             && !previous_backfill_succeeded
                         {
-                            log::warn!(
-                                "上一应用回补失败，改为把切换间隔记入当前活动 {}",
-                                active_window.app_name
-                            );
+                            log::warn!("上一应用回补失败，改为把切换间隔记入当前活动");
                             duration_to_record
                         } else {
                             adjusted_duration
@@ -1648,11 +1636,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
 
                         match inserted {
                             Ok(activity_id) => {
-                                log::info!(
-                                    "📝 新建无截图活动: {} (id={})",
-                                    active_window.app_name,
-                                    activity_id
-                                );
+                                log::info!("新建无截图活动: id={activity_id}");
                                 Some(work_review_core::database::Activity {
                                     id: Some(activity_id),
                                     ..activity
@@ -1709,14 +1693,14 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
             };
 
             if ow_privacy == work_review_core::privacy::PrivacyAction::Skip {
-                log::debug!("浮动窗口跳过(隐私): {}", ow.app_name);
+                log::debug!("浮动窗口跳过(隐私)");
                 continue;
             }
 
             let overlay_is_confirmed_idle =
                 should_confirm_idle(input_idle, input_idle_seconds, false, false);
             if overlay_is_confirmed_idle {
-                log::debug!("浮动窗口空闲确认，跳过时长记录: {}", ow.app_name);
+                log::debug!("浮动窗口空闲确认，跳过时长记录");
                 continue;
             }
 
@@ -1774,10 +1758,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                             next_overlay_sessions
                                 .insert(ow.app_name.clone(), (act_id, accounted_at));
                             log::info!(
-                                "🪟 浮动窗口合并: {} (id={}, +{}s, 总{}s)",
-                                ow.app_name,
-                                act_id,
-                                ow_duration,
+                                "浮动窗口合并: id={act_id}, +{ow_duration}s, 总{}s",
                                 act.duration + ow_duration
                             );
                         }
@@ -1818,12 +1799,7 @@ pub(crate) async fn background_screenshot_task(state: Arc<Mutex<AppState>>, app:
                 match state_guard.database.insert_activity(&activity) {
                     Ok(id) => {
                         next_overlay_sessions.insert(ow.app_name.clone(), (id, observed_at));
-                        log::info!(
-                            "🪟 浮动窗口新建: {} (id={}, {}s)",
-                            ow.app_name,
-                            id,
-                            ow_duration
-                        );
+                        log::info!("浮动窗口新建: id={id}, {ow_duration}s");
                     }
                     Err(e) => log::error!("浮动窗口记录失败: {e}"),
                 }
@@ -2062,6 +2038,59 @@ pub(crate) mod recording_continuity_tests {
                 .duration,
             10
         );
+    }
+
+    #[test]
+    fn 回补不能移走已清理时段之前的记录或把上日截图合并到今天() {
+        use chrono::TimeZone;
+        let midnight = chrono::Local
+            .with_ymd_and_hms(2026, 8, 5, 0, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        assert!(!should_merge_contiguous_activity(
+            false,
+            "Code",
+            midnight + 10,
+            midnight - 10
+        ));
+        for (previous, now) in [
+            (midnight - 10, midnight + 10),
+            (midnight + 100, midnight + 300),
+        ] {
+            let state = test_state();
+            let guard = state.lock().unwrap();
+            let mut row = activity(previous);
+            row.screenshot_path = "screenshots/2026-08-04/235950_000.jpg".into();
+            let id = guard.database.insert_activity(&row).unwrap();
+            row.id = Some(id);
+            let next = persist_previous_activity_backfill(
+                &guard.database,
+                &guard.config,
+                &guard.privacy_filter,
+                Some(&row),
+                Some(&row.app_name),
+                Some(&row.window_title),
+                None,
+                20,
+                now,
+                "Next",
+            )
+            .unwrap();
+            assert_ne!(next, id);
+            assert_eq!(
+                guard
+                    .database
+                    .get_activity_by_id(id)
+                    .unwrap()
+                    .unwrap()
+                    .timestamp,
+                previous
+            );
+            let tail = guard.database.get_activity_by_id(next).unwrap().unwrap();
+            assert_eq!((tail.timestamp, tail.duration), (now, 20));
+            assert!(tail.screenshot_path.is_empty());
+        }
     }
 
     #[test]
@@ -2371,8 +2400,8 @@ pub(crate) mod recording_continuity_tests {
         let _serial = commands::DATA_MAINTENANCE_TEST_LOCK.lock().unwrap();
         let state = test_state();
         let root = state.lock().unwrap().data_dir.clone();
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("synthetic.jpg");
+        std::fs::create_dir_all(root.join("screenshots")).unwrap();
+        let path = root.join("screenshots/synthetic.jpg");
         std::fs::write(&path, b"old screenshot").unwrap();
         let old_epoch = state.lock().unwrap().data_epoch;
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2433,8 +2462,8 @@ pub(crate) mod recording_continuity_tests {
         let _serial = commands::DATA_MAINTENANCE_TEST_LOCK.lock().unwrap();
         let state = test_state();
         let root = state.lock().unwrap().data_dir.clone();
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("synthetic.jpg");
+        std::fs::create_dir_all(root.join("screenshots")).unwrap();
+        let path = root.join("screenshots/synthetic.jpg");
         std::fs::write(&path, b"old screenshot").unwrap();
         let epoch = state.lock().unwrap().data_epoch;
         pause(&state, false);

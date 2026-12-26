@@ -335,11 +335,11 @@ impl PrivacyFilter {
 
         match app_level {
             PrivacyLevel::Ignored => {
-                log::debug!("应用 {app_name} 设置为完全忽略");
+                log::debug!("命中忽略应用规则，跳过记录");
                 return PrivacyAction::Skip;
             }
             PrivacyLevel::Anonymized => {
-                log::debug!("应用 {app_name} 设置为内容脱敏");
+                log::debug!("命中脱敏应用规则，使用内容脱敏");
                 return PrivacyAction::Anonymize;
             }
             PrivacyLevel::Full => {
@@ -383,7 +383,7 @@ impl PrivacyFilter {
         if self.config.skip_private_windows
             && (is_private || is_private_browser_window_title(app_name, window_title))
         {
-            log::debug!("无痕浏览器窗口 {app_name} 触发自动跳过");
+            log::debug!("命中无痕浏览器窗口规则，触发自动跳过");
             return PrivacyAction::Skip;
         }
 
@@ -407,7 +407,7 @@ impl PrivacyFilter {
             if !domain_known
                 && self.config.effective_unknown_url_fallback() == UnknownUrlFallback::Anonymize
             {
-                log::debug!("浏览器 {app_name} 未识别到有效 URL，按 unknown_url_fallback 降级脱敏");
+                log::debug!("浏览器未识别到有效 URL，按 unknown_url_fallback 降级脱敏");
                 return PrivacyAction::Anonymize;
             }
         }

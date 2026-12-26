@@ -142,64 +142,32 @@ pub(crate) fn is_iso_date(value: &str) -> bool {
         && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
 }
 
-/// 校验调用方传入的截图相对路径，防止绝对路径或 `..` 越界访问 data_dir 之外的文件
-pub(crate) fn validate_relative_path(path: &str) -> Result<(), AppError> {
-    use std::path::{Component, Path};
-
-    let p = Path::new(path);
-    if p.is_absolute() {
-        return Err(AppError::Unknown(
-            "非法路径：不允许使用绝对路径".to_string(),
-        ));
-    }
-    if p.components()
-        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-    {
-        return Err(AppError::Unknown(
-            "非法路径：不允许包含 .. 等越界路径".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn collect_privacy_filters(state: &AppState) -> (Vec<String>, Vec<String>) {
     work_review_core::privacy::collect_privacy_filters(&state.config)
 }
 
+pub(crate) fn activity_visible(
+    activity: &Activity,
+    ignored_apps: &[String],
+    excluded_domains: &[String],
+) -> bool {
+    (ignored_apps.is_empty()
+        || !work_review_core::privacy::matches_ignored_app(&activity.app_name, ignored_apps))
+        && (excluded_domains.is_empty()
+            || !activity.browser_url.as_deref().is_some_and(|url| {
+                work_review_core::privacy::matches_excluded_domain(url, excluded_domains)
+            }))
+}
+
 pub(crate) fn filter_activities_by_privacy(
-    activities: Vec<Activity>,
+    mut activities: Vec<Activity>,
     ignored_apps: &[String],
     excluded_domains: &[String],
 ) -> Vec<Activity> {
-    let no_app_filter = ignored_apps.is_empty();
-    let no_domain_filter = excluded_domains.is_empty();
-
-    if no_app_filter && no_domain_filter {
-        return activities;
+    if !ignored_apps.is_empty() || !excluded_domains.is_empty() {
+        activities.retain(|activity| activity_visible(activity, ignored_apps, excluded_domains));
     }
-
     activities
-        .into_iter()
-        .filter(|activity| {
-            // 与统计侧同一套语义：应用名先经 normalize_display_app_name 归一化再做单向子串匹配
-            // （例如 "Tencent Lemon" 规则也能命中 "LEMON.exe"），域名含合并域名兼容匹配。
-            if !no_app_filter
-                && work_review_core::privacy::matches_ignored_app(&activity.app_name, ignored_apps)
-            {
-                return false;
-            }
-
-            if !no_domain_filter {
-                if let Some(url) = &activity.browser_url {
-                    if work_review_core::privacy::matches_excluded_domain(url, excluded_domains) {
-                        return false;
-                    }
-                }
-            }
-
-            true
-        })
-        .collect()
 }
 
 /// 对外输出（本地 API / Agent 工具 / AI 日报上下文）前按当前脱敏规则处理活动。
@@ -414,10 +382,23 @@ pub(crate) fn update_app_config_with_source(
         if should_push_sync {
             crate::config_sync::stamp_local_sync(&mut config);
         }
+        let upload_scope_changed = crate::remote_upload::screenshot_upload_scope(&previous_config)
+            != crate::remote_upload::screenshot_upload_scope(&config);
+        if upload_scope_changed {
+            // 先撤销数据库中的授权，避免关闭再开启后旧队列复活。
+            state.database.revoke_pending_screenshot_uploads()?;
+        }
         config.save(&config_path)?;
+        if upload_scope_changed
+            || previous_privacy_fingerprint != new_privacy_fingerprint
+            || previous_config.storage.screenshots_enabled != config.storage.screenshots_enabled
+        {
+            state.screenshot_service.cancel_pending_captures();
+        }
 
         if previous_config.avatar_enabled != config.avatar_enabled
             || previous_config.avatar_proactive_ai_enabled != config.avatar_proactive_ai_enabled
+            || previous_privacy_fingerprint != new_privacy_fingerprint
         {
             crate::avatar_proactive::cancel_pending();
         }

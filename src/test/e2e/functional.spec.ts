@@ -700,3 +700,207 @@ test('外观设置切换 A/B/C 三套界面风格应立刻产生明显视觉层�
   expect(styleB.sidebarWidth).toBeGreaterThan(styleC.sidebarWidth + 20);
   expect(styleB.cardPaddingTop).toBeGreaterThan(styleC.cardPaddingTop + 4);
 });
+
+test('时间线搜索覆盖首屏外的记录，详情区分本次与累计，清除筛选恢复原页', async ({ page }) => {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'get_timeline' || command === 'get_activity') {
+        const [base] = await invoke('get_timeline', { date: '2026-07-28' }) as Record<string, unknown>[];
+        const rows = Array.from({ length: 13 }, (_, i) => ({
+          ...base, id: i + 1, timestamp: Number(base.timestamp) - 100 * i,
+          app_name: 'Code', browser_url: null, screenshot_path: '', duration: 900,
+          window_title: i === 12 ? 'QZ-7315' : `工作记录 ${i}`,
+        }));
+        if (command === 'get_activity') return { ...rows[12], duration: 300 };
+        const filtered = args.query ? rows.filter(row => row.window_title.toLowerCase().includes(String(args.query).toLowerCase())) : rows;
+        return filtered.slice(Number(args.offset), Number(args.offset) + Number(args.limit));
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/timeline');
+  const entries = page.locator('.timeline-entry');
+  await expect(entries).toHaveCount(12);
+  const search = page.getByRole('searchbox');
+  await search.fill('qz-7315');
+  await expect(entries).toHaveCount(1);
+  await expect(entries.first()).toContainText('QZ-7315');
+  await entries.first().click();
+  await expect(page.locator('.timeline-detail-meta-item').filter({ hasText: '本次' })).toContainText(/本次.*5.*累计.*15/);
+  await page.keyboard.press('Escape');
+  await search.fill('');
+  await expect(entries).toHaveCount(12);
+});
+
+test('跨日实时活动及刷新后的详情只显示所选日的时长', async ({ page }) => {
+  await page.goto('/#/timeline');
+  await expect(page.locator('.timeline-entry').first()).toBeVisible();
+  await page.evaluate(async () => {
+    const api = window.__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    const [base] = await invoke('get_timeline', { date: '2026-07-28' }) as Record<string, unknown>[];
+    const activity = { ...base, id: 9010, app_name: 'NightEditor', browser_url: null, screenshot_path: '',
+      window_title: '跨日笔记', duration: 300, timestamp: Date.parse('2026-07-28T00:02:00+08:00') / 1000 };
+    api.invoke = async (command, args = {}) => command === 'get_activity' ? activity : invoke(command, args);
+    for (const { command, args } of window.__UI_NATIVE_CALLS__) {
+      if (command === 'plugin:event|listen' && args.event === 'screenshot-taken') {
+        api.runCallback(Number(args.handler), { event: args.event, payload: activity });
+      }
+    }
+  });
+  const entry = page.locator('.timeline-entry').filter({ hasText: '跨日笔记' });
+  await expect(entry).toContainText('2分钟');
+  await entry.click();
+  await expect(page.locator('.timeline-detail-header-meta')).toContainText('2分钟');
+});
+
+test('清理当天记录后立即打开日报不应显示已失效的正文', async ({ page }) => {
+  await page.goto('/#/report');
+  await expect(page.locator('.report-sheet-content')).toContainText('重点进展');
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    let deleted = false;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'delete_activities_by_date') {
+        deleted = true;
+        return { deleted: 1, removed_screenshots: 0, failed_screenshot_paths: ['screenshots/day/a.jpg'] };
+      }
+      if (deleted && command === 'get_saved_report') return null;
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/timeline');
+  await page.getByRole('button', { name: '清理记录', exact: true }).click();
+  const cleanup = page.getByRole('dialog', { name: '清理活动记录' });
+  await cleanup.getByRole('button', { name: '删除当天记录' }).last().click();
+  await expect(page.getByRole('dialog', { name: '删除当天全部记录' })).toContainText(/保留.*时长.*OCR/);
+  await page.getByRole('button', { name: '确认删除', exact: true }).click();
+  await expect(page.getByText(/已清理 2026-07-28 的 1 条记录.*1 个路径删除失败/)).toBeVisible();
+  await page.goto('/#/report');
+  await expect(page.getByText('今日暂无日报', { exact: true })).toBeVisible();
+  await expect(page.locator('.report-sheet-content')).toHaveCount(0);
+});
+
+test('延迟保存编辑只更新原日期，不能覆盖已经切换的日报', async ({ page }) => {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'update_report_content') {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        await new Promise<void>(resolve => window.addEventListener('finish-save', () => resolve(), { once: true }));
+        return null;
+      }
+      if (command === 'get_saved_report' && args.date === '2026-07-27') {
+        const base = await invoke(command, { ...args, date: '2026-07-28' }) as object;
+        return { ...base, date: args.date, content: '## 昨日记录\n只属于 27 日' };
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/report');
+  await page.locator('.report-sheet-content button[title="编辑"]').first().click();
+  const editor = page.getByRole('dialog', { name: '编辑', exact: true });
+  await editor.getByRole('textbox').fill('## 手工批注\n只属于 28 日');
+  await editor.getByRole('button', { name: '保存' }).click();
+  await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.find(c => c.command === 'update_report_content')?.args.date)).toBe('2026-07-28');
+  await editor.locator('.modal-footer button').first().click();
+  await page.getByRole('button', { name: '上一天' }).click();
+  const body = page.locator('.report-sheet-content');
+  await expect(body).toContainText('只属于 27 日');
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-save')));
+  await expect(body).not.toContainText('只属于 28 日');
+  await expect(body).toContainText('只属于 27 日');
+});
+
+test('迁移失败或选择当前目录的别名时不提示成功或引导清理', async ({ page }) => {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    let attempts = 0;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'plugin:dialog|open') return '/synthetic/alias';
+      if (command === 'plugin:dialog|message') return 'Yes';
+      if (command === 'get_data_dir') return '/synthetic/current';
+      if (command === 'change_data_dir') {
+        if (++attempts === 1) throw new Error('保存数据目录偏好失败');
+        return { dataDir: '/synthetic/current', copiedFiles: 0, message: '数据目录未变化' };
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/settings');
+  await page.locator('[data-settings-nav="storage"]').click();
+  const change = page.getByRole('button', { name: '更改位置' });
+  await change.click();
+  await expect(page.getByText(/迁移失败:/)).toBeVisible();
+  await expect(page.getByText('旧目录待清理')).toHaveCount(0);
+  await change.click();
+  await expect(page.getByText('已是当前数据目录')).toBeVisible();
+  await expect(page.getByText('数据目录已更新')).toHaveCount(0);
+  await expect(page.getByText('旧目录待清理')).toHaveCount(0);
+});
+
+test('迁移成功后只允许清理后端返回的原目录', async ({ page }) => {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    let dir = '/synthetic/old';
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'plugin:dialog|open') return '/synthetic/new';
+      if (command === 'plugin:dialog|message') return 'Yes';
+      if (command === 'get_data_dir') return dir;
+      if (command === 'change_data_dir') {
+        const oldDataDir = dir;
+        dir = '/synthetic/new';
+        return { dataDir: dir, oldDataDir, copiedFiles: 1 };
+      }
+      if (command === 'cleanup_old_data_dir') {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        return { removedEntries: 1, preservedEntries: [] };
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/settings');
+  await page.locator('[data-settings-nav="storage"]').click();
+  await page.getByRole('button', { name: '更改位置' }).click();
+  await expect(page.getByText('/synthetic/new', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '清理旧目录' }).click({ timeout: 5000 });
+  await expect(page.getByText('旧目录已清理')).toBeVisible();
+  expect(await page.evaluate(() => window.__UI_NATIVE_CALLS__.find(c => c.command === 'cleanup_old_data_dir')?.args.targetDir)).toBe('/synthetic/old');
+});
+
+test('清理历史说明保留日期，截图删除失败不能报全部成功', async ({ page }) => {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'plugin:dialog|message') {
+        window.__UI_NATIVE_CALLS__.push({ command, args });
+        return 'Yes';
+      }
+      if (command === 'clear_old_activities') {
+        return { deleted_activities: 3, deleted_screenshots: 0, failed_screenshot_paths: ['screenshots/day/a.jpg'] };
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#/settings');
+  await page.locator('[data-settings-nav="storage"]').click();
+  await page.getByRole('button', { name: '清理历史', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__UI_NATIVE_CALLS__.find(c => c.command === 'plugin:dialog|message')?.args.message)).toContain('保留今天和昨天');
+  await expect(page.getByText(/1 个路径删除失败/)).toBeVisible();
+  await expect(page.getByText('清理完成', { exact: true })).toHaveCount(0);
+});
+
+test('已编辑的日报重新生成前要求确认，取消后保留正文', async ({ page }) => {
+  await page.goto('/#/report');
+  await page.locator('.report-sheet-content button[title="编辑"]').first().click();
+  const editor = page.getByRole('dialog', { name: '编辑', exact: true });
+  await editor.getByRole('textbox').fill('## 工作记录\n线下拜访客户');
+  await editor.getByRole('button', { name: '保存' }).click();
+  await expect(page.locator('.report-sheet-content')).toContainText('线下拜访客户');
+  await page.getByRole('button', { name: /重新生成/ }).first().click();
+  const confirm = page.getByRole('dialog').filter({ hasText: '覆盖' });
+  await confirm.getByRole('button', { name: '取消' }).click();
+  await expect(page.locator('.report-sheet-content')).toContainText('线下拜访客户');
+  expect(await page.evaluate(() => window.__UI_NATIVE_CALLS__.some(c => c.command === 'generate_report'))).toBe(false);
+});

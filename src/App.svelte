@@ -320,11 +320,14 @@
   async function preloadApp(): Promise<void> {
     devLog('开始预加载数据...');
     const today = getLocalDate();
-    
-    // 并行预加载：概览、日报(今天)
+    const language = $locale;
+    const initialCache = $cache;
+
+    // 并行预加载：概览、日报(今天)。清理或刷新过的缓存不得被旧请求填回。
     Promise.all([
       // 1. 概览
       invoke<DailyStatsPreview>('get_today_stats').then(stats => {
+        if ($cache.overview !== initialCache.overview || getLocalDate() !== today) return;
         cache.setOverview(stats);
 
         preloadAppIcons(
@@ -345,8 +348,8 @@
         );
       }),
       // 2. 日报 (今天) - 检查是否已存在（必须带上当前语言，否则会把中文日报缓存到其他语言的 key 下）
-      invoke<unknown>('get_saved_report', { date: today, locale: $locale }).then(report => {
-        if (report) cache.setReport(`${today}:${$locale}`, report);
+      invoke<unknown>('get_saved_report', { date: today, locale: language }).then(report => {
+        if (report && $cache.reports === initialCache.reports) cache.setReport(`${today}:${language}`, report);
       })
     ]).then(() => {
       devLog('预加载完成');

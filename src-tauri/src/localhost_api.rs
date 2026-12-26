@@ -824,33 +824,82 @@ fn build_capture_payload(
     }
 }
 
+fn ensure_capture_window(
+    window: Option<&crate::monitor::ActiveWindow>,
+    filter: &PrivacyFilter,
+) -> Result<()> {
+    let Some(window) = window else {
+        return Err(AppError::Config(
+            "无法确认当前前台窗口，为避免绕过隐私规则已拒绝即时截图".into(),
+        ));
+    };
+    if filter.check_privacy_with_private(
+        &window.app_name,
+        &window.window_title,
+        window.browser_url.as_deref(),
+        window.is_private,
+    ) != PrivacyAction::Record
+    {
+        return Err(AppError::Config(
+            "当前前台窗口命中隐私规则（忽略/脱敏/排除域名），已拒绝即时截图".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 立即截取当前活动界面。强制仅表示绕过定时采集，不绕过用户的截图开关与隐私规则。
 async fn handle_capture_screenshot(state: &Arc<Mutex<AppState>>) -> Result<HttpResponse> {
     let permit = acquire_api_capture_permit()?;
-    let active_window = resolve_live_active_window(state);
-    let (data_dir, screenshot_service) = {
-        let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        ensure_api_capture_enabled(guard.config.storage.screenshots_enabled)?;
-        if let Some(window) = active_window.as_ref() {
-            if guard.privacy_filter.check_privacy_with_private(
-                &window.app_name,
-                &window.window_title,
-                window.browser_url.as_deref(),
-                window.is_private,
-            ) != PrivacyAction::Record
-            {
-                return Err(AppError::Config(
-                    "当前前台窗口命中隐私规则（忽略/脱敏/排除域名），已拒绝即时截图".to_string(),
-                ));
-            }
-        }
-        (guard.data_dir.clone(), guard.screenshot_service.clone())
-    };
+    let state_for_capture = state.clone();
 
     let payload = tokio::task::spawn_blocking(move || -> Result<ScreenshotCapturePayload> {
         let _permit = permit;
-        let result =
-            screenshot_service.capture_for_window_with_options(active_window.as_ref(), false)?;
+        let active_window = resolve_live_active_window(&state_for_capture);
+        let _maintenance = crate::commands::try_acquire_data_maintenance_lock()?;
+        let (data_dir, screenshot_service, generation) = {
+            let guard = state_for_capture
+                .lock()
+                .map_err(|e| AppError::Unknown(e.to_string()))?;
+            ensure_api_capture_enabled(guard.config.storage.screenshots_enabled)?;
+            ensure_capture_window(active_window.as_ref(), &guard.privacy_filter)?;
+            (
+                guard.data_dir.clone(),
+                guard.screenshot_service.clone(),
+                guard.screenshot_service.capture_generation(),
+            )
+        };
+
+        let Some(result) = screenshot_service.capture_for_window_at_generation(
+            active_window.as_ref(),
+            false,
+            generation,
+        )?
+        else {
+            return Err(AppError::Config(
+                "截图或隐私配置已变更，已取消本次即时截图".into(),
+            ));
+        };
+        let remove_temp = |path: &std::path::Path| {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("清理即时截图文件失败 {}: {error}", path.display());
+                }
+            }
+        };
+        if !screenshot_service.is_capture_current(generation) {
+            remove_temp(&result.path);
+            if let Some(temp_path) = result
+                .ocr_source_path
+                .as_ref()
+                .filter(|path| *path != &result.path)
+            {
+                remove_temp(temp_path);
+            }
+            return Err(AppError::Config(
+                "截图或隐私配置已变更，已取消本次即时截图".into(),
+            ));
+        }
+
         let encoded_result = screenshot_service.generate_full_image_base64(&result.path);
 
         if let Some(temp_path) = result
@@ -864,6 +913,13 @@ async fn handle_capture_screenshot(state: &Arc<Mutex<AppState>>) -> Result<HttpR
                     temp_path.display()
                 );
             }
+        }
+
+        if !screenshot_service.is_capture_current(generation) {
+            remove_temp(&result.path);
+            return Err(AppError::Config(
+                "截图或隐私配置已变更，已取消本次即时截图".into(),
+            ));
         }
 
         let image_base64 = encoded_result?;
@@ -1695,6 +1751,30 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .starts_with('/'));
+    }
+
+    #[test]
+    fn 即时截图无法确认前台窗口或命中隐私规则时必须拒绝() {
+        let filter = PrivacyFilter::from_config(&PrivacyConfig::default());
+        assert!(super::ensure_capture_window(None, &filter).is_err());
+        let mut window = ActiveWindow {
+            app_name: "Google Chrome".into(),
+            window_title: "普通文档".into(),
+            browser_url: None,
+            executable_path: None,
+            window_bounds: None,
+            is_minimized: false,
+            is_private: false,
+        };
+        assert!(super::ensure_capture_window(Some(&window), &filter).is_ok());
+        window.is_private = true;
+        assert!(super::ensure_capture_window(Some(&window), &filter).is_err());
+        window.is_private = false;
+        window.window_title = "银行账户".into();
+        assert!(super::ensure_capture_window(Some(&window), &filter).is_err());
+        window.window_title.clear();
+        window.app_name = "Bitwarden".into();
+        assert!(super::ensure_capture_window(Some(&window), &filter).is_err());
     }
 
     #[test]

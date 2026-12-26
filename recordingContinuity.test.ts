@@ -72,3 +72,29 @@ test('已落库 OCR 与远程 URL 只受 data epoch 约束，行为回归由默�
   assert.match(task, /#\[cfg\(test\)\]\s*pub\(crate\) mod recording_continuity_tests/);
   assert.doesNotMatch(task.slice(task.indexOf('pub(crate) mod recording_continuity_tests')), /#\[ignore/);
 });
+
+test('仅计时活动落库后的实时事件也必须带上数据库 ID，才能删除本次记录', () => {
+  const task = source('./src-tauri/src/tasks/recording.rs');
+  const anonymized = between(task, 'PrivacyAction::Anonymize =>', 'PrivacyAction::Record =>');
+  assert.match(anonymized, /Ok\(id\) => Some\([\s\S]*?id: Some\(id\)/);
+});
+
+test('录制和桌宠日志不能直接写入前台标题、网址、隐私应用名或窗口签名', () => {
+  for (const file of ['tasks/recording', 'tasks/avatar', 'recording/merge', 'monitor', 'avatar_proactive', '../../crates/core/src/privacy']) {
+    const code = source(`./src-tauri/src/${file}.rs`);
+    for (const [statement] of code.matchAll(/log::\w+!\([\s\S]*?\);/g)) {
+      assert.doesNotMatch(statement, /window_title|browser_url|resolved_url|window_signature|app_name|process_name|browser_name|owner_name|app_path|\{url\}|\{content\}|stderr/, file);
+    }
+  }
+});
+
+test('桌宠在跟进与模型提醒之前检查窗口权限，隐私规则变化取消待发送任务', () => {
+  const task = source('./src-tauri/src/tasks/avatar.rs');
+  const loop = task.slice(task.indexOf('let active_window = match'));
+  const gate = loop.indexOf('active_window.privacy_action(');
+  assert.ok(gate >= 0 && gate < loop.indexOf('derive_avatar_state_with_rules('));
+  assert.ok(gate < loop.indexOf('find_followup_suggestion_from_sessions('));
+  assert.ok(gate < loop.indexOf('avatar_proactive::decide('));
+  const update = source('./src-tauri/src/commands/shared.rs');
+  assert.match(update, /previous_privacy_fingerprint != new_privacy_fingerprint\s*\{\s*crate::avatar_proactive::cancel_pending\(\)/);
+});

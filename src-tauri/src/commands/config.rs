@@ -10,6 +10,7 @@ use tauri::{AppHandle, State};
 use work_review_core::config::AppConfig;
 use work_review_core::database::Database;
 use work_review_core::error::AppError;
+#[cfg(test)]
 use work_review_core::privacy::PrivacyFilter;
 
 use super::shared::update_app_config;
@@ -501,7 +502,10 @@ fn ensure_target_dir_ready(target_dir: &Path) -> Result<bool, AppError> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
 
-        if is_ignorable_dir_entry(&name) {
+        // macOS/Windows 的默认数据目录也是偏好目录。该文件独立提交，不能随迁移替换。
+        if is_ignorable_dir_entry(&name)
+            || (name == "data-location.json" && entry.file_type()?.is_file())
+        {
             continue;
         }
 
@@ -594,6 +598,15 @@ pub(crate) fn commit_migration_stage(
     target_dir: &Path,
     preserved_entries: &[&str],
 ) -> Result<(), AppError> {
+    commit_migration_stage_with(stage_dir, target_dir, preserved_entries, || Ok(()))
+}
+
+fn commit_migration_stage_with(
+    stage_dir: &Path,
+    target_dir: &Path,
+    preserved_entries: &[&str],
+    activate: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(), AppError> {
     let entry_names: Vec<_> = migration_entry_names()
         .into_iter()
         .filter(|name| !preserved_entries.contains(name))
@@ -618,7 +631,8 @@ pub(crate) fn commit_migration_stage(
                 installed_entries.push(entry_name.to_string());
             }
         }
-        Ok(())
+        // 新库和启动偏好都可用之后，才能丢弃目标目录原有的数据。
+        activate()
     })();
     if let Err(error) = committed {
         let restored =
@@ -653,7 +667,8 @@ pub(crate) fn copy_managed_data_without_live_db(
         }
 
         let source_path = source_dir.join(entry_name);
-        if !source_path.exists() {
+        crate::storage::ensure_no_link(&source_path)?;
+        if !source_path.try_exists()? {
             continue;
         }
 
@@ -722,7 +737,12 @@ pub async fn change_data_dir(
     let maintenance_guard = try_acquire_data_maintenance_lock()?;
     let shared_state = state.inner().clone();
     let result = tokio::task::spawn_blocking(move || {
-        change_data_dir_inner(&target_dir, &shared_state, maintenance_guard)
+        change_data_dir_inner(
+            &target_dir,
+            &shared_state,
+            maintenance_guard,
+            crate::save_data_dir_preference,
+        )
     })
     .await
     .map_err(|e| AppError::Unknown(format!("迁移数据目录任务异常: {e}")))?;
@@ -734,6 +754,7 @@ fn change_data_dir_inner(
     target_dir: &str,
     state: &Arc<Mutex<AppState>>,
     maintenance_guard: DataMaintenanceGuard,
+    save_preference: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<serde_json::Value, AppError> {
     let requested_dir = target_dir.trim();
     if requested_dir.is_empty() {
@@ -765,20 +786,17 @@ fn change_data_dir_inner(
     std::fs::create_dir_all(&staging_dir)?;
 
     // 先在目标目录旁构建完整副本；复制或 SQLite 备份失败时，目标旧数据完全不变。
-    let staged_result: Result<(u64, AppConfig), AppError> = (|| {
+    let staged_result: Result<_, AppError> = (|| {
         let copied_files = copy_managed_data_without_live_db(&current_dir, &staging_dir)?;
-        let config = {
-            let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-            // SQLite 备份必须在持锁状态下执行（backup_to 内部做 WAL checkpoint + VACUUM INTO）
-            state
-                .database
-                .backup_to(&staging_dir.join("workreview.db"))?;
-            state.config.clone()
-        };
-        config.save(&staging_dir.join("config.json"))?;
-        Ok((copied_files, config))
+        // 从数据库快照到切换之间不允许配置或手改日报写回旧目录。
+        let guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
+        guard
+            .database
+            .backup_to(&staging_dir.join("workreview.db"))?;
+        guard.config.save(&staging_dir.join("config.json"))?;
+        Ok((copied_files, guard))
     })();
-    let (copied_files, config) = match staged_result {
+    let (copied_files, mut guard) = match staged_result {
         Ok(result) => result,
         Err(error) => {
             if let Err(cleanup_error) = remove_migration_path(&staging_dir) {
@@ -788,34 +806,27 @@ fn change_data_dir_inner(
         }
     };
 
-    commit_migration_stage(&staging_dir, &target_dir, &[])?;
-    let config_path = target_dir.join("config.json");
-    let preference_warning = match crate::save_data_dir_preference(&target_dir) {
-        Ok(()) => None,
-        Err(error) => {
-            log::error!("保存数据目录偏好失败，当前运行仍已切换: {error}");
-            Some(format!("；但保存数据目录偏好失败：{error}"))
+    commit_migration_stage_with(&staging_dir, &target_dir, &[], || {
+        let database = Database::new(&target_dir.join("workreview.db"))?;
+        database.rebuild_fts_index()?;
+        save_preference(&target_dir)
+            .map_err(|e| AppError::Config(format!("保存数据目录偏好失败：{e}")))?;
+
+        // 偏好是提交点，此后必须使用新库。旧连接的清理不能再触发目录回滚。
+        let old = std::mem::replace(&mut guard.database, database);
+        guard.data_dir = target_dir.clone();
+        guard.config_path = target_dir.join("config.json");
+        let mut screenshot = ScreenshotService::new(&target_dir, &guard.config.storage);
+        screenshot.update_privacy(&guard.config.privacy);
+        guard.screenshot_service = screenshot;
+        guard.storage_manager = StorageManager::new(&target_dir, guard.config.storage.clone());
+        drop(guard);
+        if let Err(error) = old.release_file_handles() {
+            log::warn!("迁移成功，但旧数据库句柄释放失败: {error}");
         }
-    };
-
-    let database = Database::new(&target_dir.join("workreview.db"))?;
-    if let Err(e) = database.rebuild_fts_index() {
-        log::warn!("迁移后 FTS 索引重建失败: {e}");
-    }
-    let mut state_guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-    state_guard.database.release_file_handles()?;
-    state_guard.database = database;
-    state_guard.privacy_filter = PrivacyFilter::from_config(&config.privacy);
-    state_guard.screenshot_service = ScreenshotService::new(&target_dir, &config.storage);
-    state_guard
-        .screenshot_service
-        .update_privacy(&config.privacy);
-    state_guard.storage_manager = StorageManager::new(&target_dir, config.storage.clone());
-    state_guard.data_dir = target_dir.clone();
-    state_guard.config_path = config_path;
-
-    log::info!("数据目录已切换到: {target_dir:?}");
-    drop(state_guard);
+        Ok(())
+    })?;
+    log::info!("数据目录切换成功");
     drop(pause_guard);
 
     Ok(serde_json::json!({
@@ -827,7 +838,7 @@ fn change_data_dir_inner(
             "数据目录已更新，已迁移 {} 个文件{}",
             copied_files,
             if replaced_existing_data { "，并覆盖旧目录中的 Work Review 数据" } else { "" }
-        ) + preference_warning.as_deref().unwrap_or(""),
+        ),
     }))
 }
 
@@ -839,7 +850,12 @@ pub async fn cleanup_old_data_dir(
     let maintenance_guard = try_acquire_data_maintenance_lock()?;
     let shared_state = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        cleanup_old_data_dir_inner(&target_dir, &shared_state, maintenance_guard)
+        cleanup_old_data_dir_inner(
+            &target_dir,
+            &shared_state,
+            maintenance_guard,
+            &crate::data_dir::configured_data_dir()?,
+        )
     })
     .await
     .map_err(|e| AppError::Unknown(format!("清理旧数据目录任务异常: {e}")))?
@@ -849,6 +865,7 @@ fn cleanup_old_data_dir_inner(
     target_dir: &str,
     state: &Arc<Mutex<AppState>>,
     _maintenance_guard: DataMaintenanceGuard,
+    startup_dir: &Path,
 ) -> Result<serde_json::Value, AppError> {
     let requested_dir = target_dir.trim();
     if requested_dir.is_empty() {
@@ -856,7 +873,7 @@ fn cleanup_old_data_dir_inner(
     }
 
     let requested_path = to_absolute_path(Path::new(requested_dir))?;
-    if !requested_path.exists() {
+    if !requested_path.try_exists()? {
         return Ok(serde_json::json!({
             "removedEntries": 0,
             "preservedEntries": [],
@@ -866,15 +883,14 @@ fn cleanup_old_data_dir_inner(
 
     let current_dir = {
         let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
-        state
-            .data_dir
-            .canonicalize()
-            .unwrap_or_else(|_| state.data_dir.clone())
+        state.data_dir.canonicalize()?
     };
-
-    let cleanup_dir = requested_path
-        .canonicalize()
-        .unwrap_or_else(|_| requested_path.clone());
+    if startup_dir.canonicalize()? != current_dir {
+        return Err(AppError::Config(
+            "下次启动的数据目录与当前目录不一致，请确认迁移成功后再清理".into(),
+        ));
+    }
+    let cleanup_dir = requested_path.canonicalize()?;
 
     if cleanup_dir == current_dir {
         return Err(AppError::Config(
@@ -1014,14 +1030,27 @@ mod tests {
         let state = super::data_maintenance_test_state(&current);
         let guard = super::try_acquire_data_maintenance_lock().unwrap();
         assert!(super::try_acquire_data_maintenance_lock().is_err());
-        assert!(
-            super::cleanup_old_data_dir_inner(&current.to_string_lossy(), &state, guard).is_err()
-        );
+        assert!(super::cleanup_old_data_dir_inner(
+            &current.to_string_lossy(),
+            &state,
+            guard,
+            &current
+        )
+        .is_err());
         assert!(current.join("workreview.db").exists());
+        let refused = super::cleanup_old_data_dir_inner(
+            &old_dir.to_string_lossy(),
+            &state,
+            super::try_acquire_data_maintenance_lock().unwrap(),
+            &old_dir,
+        );
+        assert!(refused.is_err(), "下次启动还会使用旧库时必须拒绝清理");
+        assert!(old_dir.join("screenshots/old.jpg").is_file());
         let result = super::cleanup_old_data_dir_inner(
             &old_dir.to_string_lossy(),
             &state,
             super::try_acquire_data_maintenance_lock().unwrap(),
+            &current,
         )
         .unwrap();
         assert_eq!(result["removedEntries"], 1);
@@ -1037,6 +1066,82 @@ mod tests {
             .database
             .release_file_handles()
             .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 目录偏好落盘失败应保留运行库和目标旧数据且允许重试() {
+        let _serial = super::DATA_MAINTENANCE_TEST_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("migration-pref-{}", uuid::Uuid::new_v4()));
+        let current = root.join("current");
+        let target = root.join("target");
+        let state = super::data_maintenance_test_state(&current);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("config.json"), b"original config").unwrap();
+        std::fs::write(target.join("workreview.db"), b"original db").unwrap();
+        let result = super::change_data_dir_inner(
+            &target.to_string_lossy(),
+            &state,
+            super::try_acquire_data_maintenance_lock().unwrap(),
+            |_| Err(std::io::Error::other("preference unavailable")),
+        );
+        let error = result.expect_err("保存偏好失败不能报告成功或提供清理旧目录入口");
+        assert!(error.to_string().contains("preference unavailable"));
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.data_dir, current);
+            assert!(!guard.is_data_maintenance);
+            assert!(guard.database.get_report("2026-08-05", None).is_ok());
+        }
+        assert_eq!(
+            std::fs::read(target.join("config.json")).unwrap(),
+            b"original config"
+        );
+        assert_eq!(
+            std::fs::read(target.join("workreview.db")).unwrap(),
+            b"original db"
+        );
+        let result = super::change_data_dir_inner(
+            &target.to_string_lossy(),
+            &state,
+            super::try_acquire_data_maintenance_lock().unwrap(),
+            |dir| {
+                std::fs::write(
+                    root.join("test-preference"),
+                    dir.to_string_lossy().as_bytes(),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result["oldDataDir"],
+            current.canonicalize().unwrap().to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            state.lock().unwrap().data_dir,
+            target.canonicalize().unwrap()
+        );
+        assert!(current.join("workreview.db").is_file());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 迁移不得复制链接指向的外部文件() {
+        let root = std::env::temp_dir().join(format!("migration-link-{}", uuid::Uuid::new_v4()));
+        let current = root.join("current");
+        let stage = root.join("stage");
+        std::fs::create_dir_all(current.join("screenshots/day")).unwrap();
+        let secret = root.join("private");
+        std::fs::write(&secret, b"private").unwrap();
+        for relative in ["screenshots/day/test.jpg", "config.json"] {
+            let link = current.join(relative);
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(super::copy_managed_data_without_live_db(&current, &stage).is_err());
+            assert!(!stage.join(relative).exists());
+            std::fs::remove_file(link).unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1112,6 +1217,22 @@ mod tests {
             std::fs::read(target.join("config.json")).unwrap(),
             b"irreplaceable-old-config"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn 迁回默认目录时目录偏好文件不应阻止迁移也不能被覆盖() {
+        let root = std::env::temp_dir().join(format!("migration-default-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let preference = root.join("data-location.json");
+        std::fs::write(&preference, b"saved preference").unwrap();
+        assert!(!ensure_target_dir_ready(&root).unwrap());
+        let stage = migration_sibling_path(&root, "test-stage").unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        commit_migration_stage(&stage, &root, &[]).unwrap();
+        assert_eq!(std::fs::read(preference).unwrap(), b"saved preference");
+        std::fs::write(root.join("unknown.txt"), b"unmanaged").unwrap();
+        assert!(ensure_target_dir_ready(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

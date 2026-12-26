@@ -78,7 +78,13 @@ pub(crate) fn should_merge_contiguous_activity(
     !app_changed
         && app_name != "Unknown"
         && current_timestamp >= latest_timestamp
-        && current_timestamp - latest_timestamp <= ACTIVITY_MERGE_GAP_SECS
+        && current_timestamp.abs_diff(latest_timestamp) <= ACTIVITY_MERGE_GAP_SECS as u64
+        && chrono::DateTime::from_timestamp(current_timestamp, 0)
+            .zip(chrono::DateTime::from_timestamp(latest_timestamp, 0))
+            .is_some_and(|(current, previous)| {
+                current.with_timezone(&chrono::Local).date_naive()
+                    == previous.with_timezone(&chrono::Local).date_naive()
+            })
 }
 
 pub(crate) fn resolve_previous_activity_to_backfill(
@@ -146,7 +152,7 @@ pub(crate) fn persist_previous_activity_backfill(
     previous_browser_url: Option<&str>,
     duration_delta: i64,
     current_timestamp: i64,
-    current_app_name: &str,
+    _current_app_name: &str,
 ) -> Option<i64> {
     if duration_delta <= 0 {
         return None;
@@ -170,11 +176,16 @@ pub(crate) fn persist_previous_activity_backfill(
         previous_browser_url,
     );
     if privacy_action == work_review_core::privacy::PrivacyAction::Skip {
-        log::debug!("上一应用回补跳过(隐私): {previous_app_name}");
+        log::debug!("隐私规则：跳过上一活动回补");
         return None;
     }
 
-    if let Some(previous_activity) = previous_activity {
+    // 清理、空闲或跨日后，最近一行未必属于待结算的连续时段。
+    if let Some(previous_activity) = previous_activity.filter(|row| {
+        should_merge_contiguous_activity(false, previous_app_name, current_timestamp, row.timestamp)
+            && should_merge_observed_tail(row.timestamp, current_timestamp, duration_delta)
+            && privacy_action == work_review_core::privacy::PrivacyAction::Record
+    }) {
         let previous_id = previous_activity.id?;
 
         return match database.merge_activity(
@@ -186,12 +197,7 @@ pub(crate) fn persist_previous_activity_backfill(
             None,
         ) {
             Ok(()) => {
-                log::debug!(
-                    "⏱️ 时长回补: {} +{}s (切换到 {})",
-                    previous_activity.app_name,
-                    duration_delta,
-                    current_app_name
-                );
+                log::debug!("时长回补: id={previous_id}, +{duration_delta}s");
                 Some(previous_id)
             }
             Err(error) => {
@@ -212,7 +218,7 @@ pub(crate) fn persist_previous_activity_backfill(
             ("[内容已脱敏]".to_string(), None)
         } else {
             (
-                previous_window_title.to_string(),
+                privacy_filter.filter_text(previous_window_title),
                 previous_browser_url.map(ToString::to_string),
             )
         };
@@ -235,9 +241,7 @@ pub(crate) fn persist_previous_activity_backfill(
 
     match database.insert_activity(&activity) {
         Ok(activity_id) => {
-            log::debug!(
-                "⏱️ 新建上一应用回补: {previous_app_name} +{duration_delta}s (id={activity_id}, 切换到 {current_app_name})"
-            );
+            log::debug!("新建回补: id={activity_id}, +{duration_delta}s");
             Some(activity_id)
         }
         Err(e) => {
@@ -356,14 +360,7 @@ pub(crate) fn persist_observed_tail(
         Some(&session.app_name),
         session.browser_url.as_deref(),
         Some(&session.window_title),
-    )
-    .filter(|activity| {
-        should_merge_observed_tail(
-            activity.timestamp,
-            session.last_observed_timestamp,
-            tail_duration,
-        )
-    });
+    );
     persist_previous_activity_backfill(
         &state.database,
         &state.config,

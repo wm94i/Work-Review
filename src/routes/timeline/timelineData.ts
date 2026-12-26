@@ -7,6 +7,7 @@ export interface TimelineActivity {
   readonly ocr_text: string | null;
   readonly category: string;
   readonly duration: number;
+  readonly latest_duration?: number;
   readonly browser_url: string | null;
   readonly executable_path: string | null;
   readonly semantic_category: string | null;
@@ -37,6 +38,7 @@ export function isTimelineActivity(value: unknown): value is TimelineActivity {
     && isNullableString(value.ocr_text)
     && typeof value.category === 'string'
     && isFiniteNumber(value.duration)
+    && (value.latest_duration === undefined || isFiniteNumber(value.latest_duration))
     && isNullableString(value.browser_url)
     && isNullableString(value.executable_path)
     && isNullableString(value.semantic_category)
@@ -81,10 +83,15 @@ export function upsertTimelineActivity(
     : currentActivities.findIndex((activity) => activity.id === newActivity.id);
   if (existingById >= 0) {
     const existing = currentActivities[existingById];
-    // 同 ID 原地刷新时保护聚合总时长不因单行 duration 覆盖而回退，并按最新时间戳重排
+    if (newActivity.timestamp < existing.timestamp) return [...currentActivities];
+    // 事件时长是最新一行的累计值，列表时长是整组累计值；重复事件不应重复计时。
+    const previous = existing.latest_duration ?? Math.min(existing.duration, newActivity.duration);
     const updated: TimelineActivity = {
       ...newActivity,
-      duration: Math.max(existing.duration || 0, newActivity.duration || 0),
+      duration: existing.duration + Math.max(0, newActivity.duration - previous),
+      latest_duration: Math.max(previous, newActivity.duration),
+      ocr_text: newActivity.ocr_text ?? existing.ocr_text,
+      screenshot_url: newActivity.screenshot_url ?? existing.screenshot_url,
     };
     return prepareTimelineActivities(
       currentActivities.map((activity, index) =>
@@ -100,13 +107,11 @@ export function upsertTimelineActivity(
   );
   if (existingByGroup >= 0) {
     const existing = currentActivities[existingByGroup];
-    const addedDuration = Math.max(0, newActivity.duration || 0);
+    if (newActivity.timestamp < existing.timestamp) return [...currentActivities];
     const merged: TimelineActivity = {
-      ...existing,
-      id: newActivity.id ?? existing.id,
-      timestamp: Math.max(existing.timestamp, newActivity.timestamp),
-      duration: (existing.duration || 0) + addedDuration,
-      screenshot_path: newActivity.screenshot_path || existing.screenshot_path,
+      ...newActivity,
+      latest_duration: newActivity.duration,
+      duration: existing.duration + Math.max(0, newActivity.duration),
     };
     return prepareTimelineActivities(
       currentActivities.map((activity, index) =>
@@ -115,5 +120,5 @@ export function upsertTimelineActivity(
     );
   }
 
-  return prepareTimelineActivities([newActivity, ...currentActivities]);
+  return prepareTimelineActivities([{ ...newActivity, latest_duration: newActivity.duration }, ...currentActivities]);
 }
