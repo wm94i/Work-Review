@@ -18,6 +18,7 @@
     screenshot_display_mode: string;
     screenshot_width_mode: string;
     max_image_width: number;
+    jpeg_quality?: number;
     storage_limit_mb: number;
   }
 
@@ -144,6 +145,7 @@
   
   export let config: StorageConfig;
   export let storageStats: StorageStats | null = null;
+  export let storageStatsLoading = false;
   export let dataDir = '';
   export let defaultDataDir = '';
   export let hasUnsavedChanges = false;
@@ -932,6 +934,26 @@
     }
   }
 
+  const jpegQualityPresets = [
+    { value: 55, labelKey: 'settingsStorage.jpegQualityCompact' },
+    { value: 70, labelKey: 'settingsStorage.jpegQualityBalanced' },
+    { value: 85, labelKey: 'settingsStorage.jpegQualityHigh' },
+  ] as const;
+
+  function normalizeJpegQuality(raw: unknown, fallback = 85): number {
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric)) return fallback;
+    return Math.max(30, Math.min(95, Math.round(numeric)));
+  }
+
+  $: jpegQuality = normalizeJpegQuality(config?.storage?.jpeg_quality);
+
+  function setJpegQuality(value: number) {
+    if (!config?.storage) return;
+    config.storage.jpeg_quality = normalizeJpegQuality(value);
+    handleChange();
+  }
+
   // 计算存储使用百分比（配额为 0 或异常值时安全回落为 0，避免出现 NaN / Infinity）
   $: usagePercent = storageStats && storageStats.storage_limit_mb > 0
     ? Math.min(Math.round((storageStats.total_size_mb / storageStats.storage_limit_mb) * 100), 100)
@@ -943,7 +965,9 @@
   $: {
     currentLocale;
     keepForever = config?.storage?.screenshot_retention_days === 0;
-    storageRetentionLabel = t('settingsStorage.daysValue', { count: storageStats?.retention_days ?? 0 });
+    storageRetentionLabel = storageStats?.retention_days === 0
+      ? t('settingsStorage.keepForever')
+      : t('settingsStorage.daysValue', { count: storageStats?.retention_days ?? 0 });
   }
   $: if (cleanupCandidateDir && cleanupCandidateDir === dataDir) {
     cleanupCandidateDir = '';
@@ -1234,6 +1258,46 @@
         </div>
       </div>
     {/if}
+
+    <!-- 归档图片质量 (JPEG) -->
+    <div class="settings-block">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <label for="jpeg-quality" class="settings-text">{t('settingsStorage.jpegQuality')}</label>
+        <div class="flex items-center gap-2">
+          <div class="ui-seg-group" role="group" aria-label={t('settingsStorage.jpegQuality')}>
+            {#each jpegQualityPresets as preset}
+              <button
+                type="button"
+                aria-pressed={jpegQuality === preset.value}
+                on:click={() => setJpegQuality(preset.value)}
+                class="ui-seg-item {jpegQuality === preset.value ? 'ui-seg-item-active' : ''}"
+              >
+                {t(preset.labelKey)}
+              </button>
+            {/each}
+          </div>
+          <span class="settings-value min-w-[2.75rem] text-right">{jpegQuality}%</span>
+        </div>
+      </div>
+      <input
+        id="jpeg-quality"
+        type="range"
+        value={jpegQuality}
+        on:input={(event) => {
+          const target = event.currentTarget as HTMLInputElement;
+          setJpegQuality(Number(target.value));
+        }}
+        min="30"
+        max="95"
+        step="5"
+        class="range-input"
+      />
+      <div class="flex justify-between text-xs settings-subtle">
+        <span>{t('settingsStorage.jpegQualityMin')}</span>
+        <span>{t('settingsStorage.jpegQualityMax')}</span>
+      </div>
+      <p class="settings-muted mt-1">{t('settingsStorage.jpegQualityHint')}</p>
+    </div>
   </div>
 </div>
 
@@ -2004,23 +2068,31 @@
       </div>
     </div>
 
-    {#if storageStats}
+    {#if storageStats || storageStatsLoading}
       <div class="settings-block">
         <div class="settings-subsection">
           <div class="mb-5">
-            <div class="mb-2 flex items-end justify-between">
-              <div>
-                <span class="text-2xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageStats.total_size_mb}</span>
-                <span class="settings-muted"> / {config.storage.storage_limit_mb} MB</span>
+            {#if storageStats}
+              <div class="mb-2 flex items-end justify-between">
+                <div>
+                  <span class="text-2xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageStats.total_size_mb}</span>
+                  <span class="settings-muted"> / {config.storage.storage_limit_mb} MB</span>
+                </div>
+                <span class="text-sm font-medium {usagePercent > 80 ? 'settings-text-danger' : 'settings-muted'}">{usagePercent}%</span>
               </div>
-              <span class="text-sm font-medium {usagePercent > 80 ? 'settings-text-danger' : 'settings-muted'}">{usagePercent}%</span>
-            </div>
-            <div class="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#30363d]">
-              <div
-                class="h-full rounded-full transition-all duration-500 {usageColor}"
-                style="width: {usagePercent}%"
-              ></div>
-            </div>
+              <div class="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#30363d]">
+                <div
+                  class="h-full rounded-full transition-all duration-500 {usageColor}"
+                  style="width: {usagePercent}%"
+                ></div>
+              </div>
+            {:else}
+              <div class="mb-2 flex items-center gap-2 text-sm settings-muted" role="status">
+                <div class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"></div>
+                <span>{t('settingsStorage.storageStatsLoading')}</span>
+              </div>
+              <div class="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#30363d]"></div>
+            {/if}
           </div>
           <div class="mb-4 flex items-center justify-between gap-3">
             <span class="text-xs text-slate-500 dark:text-[#7d8590]">{t('settingsStorage.storageLimitLabel')}</span>
@@ -2042,20 +2114,22 @@
             </div>
           </div>
 
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div class="px-3 py-2 text-center">
-              <p class="text-xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageStats.total_files}</p>
-              <p class="settings-muted mt-0.5">{t('settingsStorage.screenshotsCount')}</p>
+          {#if storageStats}
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div class="px-3 py-2 text-center">
+                <p class="text-xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageStats.total_files}</p>
+                <p class="settings-muted mt-0.5">{t('settingsStorage.screenshotsCount')}</p>
+              </div>
+              <div class="border-x border-slate-200/70 px-3 py-2 text-center dark:border-[#30363d]/70">
+                <p class="text-xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageStats.total_size_mb} MB</p>
+                <p class="settings-muted mt-0.5">{t('settingsStorage.usedSpace')}</p>
+              </div>
+              <div class="px-3 py-2 text-center">
+                <p class="text-xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageRetentionLabel}</p>
+                <p class="settings-muted mt-0.5">{t('settingsStorage.retentionPeriod')}</p>
+              </div>
             </div>
-                <div class="border-x border-slate-200/70 px-3 py-2 text-center dark:border-[#30363d]/70">
-              <p class="text-xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageStats.total_size_mb} MB</p>
-              <p class="settings-muted mt-0.5">{t('settingsStorage.usedSpace')}</p>
-            </div>
-                <div class="px-3 py-2 text-center">
-              <p class="text-xl font-bold text-slate-900 dark:text-[#e6edf3]">{storageRetentionLabel}</p>
-              <p class="settings-muted mt-0.5">{t('settingsStorage.retentionPeriod')}</p>
-            </div>
-          </div>
+          {/if}
         </div>
       </div>
     {/if}

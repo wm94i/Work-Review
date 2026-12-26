@@ -4235,13 +4235,34 @@ impl Database {
     }
 
     /// 获取历史应用列表（按使用时长排序）
-    /// 返回去重后的应用名列表
+    /// 返回去重后的应用名列表（无需可执行文件路径与截图 URL，避免全表相关子查询）
     pub fn get_recent_apps(&self, limit: u32) -> Result<Vec<String>> {
-        Ok(self
-            .get_recent_app_usage(limit)?
-            .into_iter()
-            .map(|item| item.app_name)
-            .collect())
+        use std::collections::HashMap;
+
+        let conn = self.read_lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT app_name, SUM(duration)
+             FROM activities
+             GROUP BY app_name",
+        )?;
+
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut merged: HashMap<String, i64> = HashMap::new();
+        for (raw_name, duration) in rows {
+            let normalized = crate::categorize::normalize_display_app_name(&raw_name);
+            *merged.entry(normalized).or_insert(0) += duration;
+        }
+
+        let mut apps: Vec<(String, i64)> = merged.into_iter().collect();
+        apps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        apps.truncate(limit as usize);
+
+        Ok(apps.into_iter().map(|(name, _)| name).collect())
     }
 
     /// 获取历史应用详情（按使用时长排序），包含最近可用的远程截图 URL

@@ -1,9 +1,46 @@
 use chrono::{Duration, Local, NaiveDate};
+use once_cell::sync::Lazy;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration as StdDuration, SystemTime};
 use work_review_core::config::StorageConfig;
 use work_review_core::database::Database;
 use work_review_core::error::{AppError, Result};
+
+const MAX_DIR_STATS_CACHE_ENTRIES: usize = 2048;
+const DIR_STATS_MTIME_SETTLE_SECS: u64 = 5;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedDirUsage {
+    modified: SystemTime,
+    total_files: u64,
+    total_size_bytes: u64,
+}
+
+static SCREENSHOT_DIR_STATS_CACHE: Lazy<Mutex<HashMap<PathBuf, CachedDirUsage>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 主动失效指定数据目录下的截图空间统计缓存（清理、删除或迁移后调用）。
+pub(crate) fn invalidate_storage_stats_cache_for(data_dir: &Path) {
+    let screenshots_dir = data_dir.join("screenshots");
+    if let Ok(mut cache) = SCREENSHOT_DIR_STATS_CACHE.lock() {
+        cache.retain(|path, _| !path.starts_with(&screenshots_dir));
+    }
+}
+
+fn is_link_metadata(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT，包括目录联接
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
 
 /// 受管子目录不得指向其他位置。文件已不存在时由调用方处理缺失情况。
 pub(crate) fn ensure_no_link(path: &Path) -> std::io::Result<()> {
@@ -12,14 +49,7 @@ pub(crate) fn ensure_no_link(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    #[cfg(windows)]
-    let linked = {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT，包括目录联接
-    };
-    #[cfg(not(windows))]
-    let linked = meta.is_symlink();
-    if linked {
+    if is_link_metadata(&meta) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "拒绝访问存储目录中的链接",
@@ -28,9 +58,12 @@ pub(crate) fn ensure_no_link(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 递归遍历目录（替代 walkdir）
-fn walk_dir_recursive(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+/// 单遍流式统计目录文件数与总字节数：复用 `DirEntry::metadata()` 避免 Windows 下每文件二次 stat，
+/// 且不分配全量路径数组、不跟随符号链接或目录联接。返回 `(files, bytes, has_subdirs)`。
+fn scan_dir_usage(dir: &Path) -> (u64, u64, bool) {
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+    let mut has_subdirs = false;
     match fs::read_dir(dir) {
         Ok(entries) => {
             for entry in entries {
@@ -41,13 +74,20 @@ fn walk_dir_recursive(dir: &Path) -> Vec<PathBuf> {
                         continue;
                     }
                 };
-                let path = entry.path();
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() && ensure_no_link(&path).is_ok() => {
-                        files.extend(walk_dir_recursive(&path));
-                    }
-                    Ok(kind) if kind.is_file() => files.push(path),
-                    _ => {}
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if is_link_metadata(&meta) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    has_subdirs = true;
+                    let (sub_files, sub_bytes, _) = scan_dir_usage(&entry.path());
+                    total_files = total_files.saturating_add(sub_files);
+                    total_bytes = total_bytes.saturating_add(sub_bytes);
+                } else if meta.is_file() {
+                    total_files = total_files.saturating_add(1);
+                    total_bytes = total_bytes.saturating_add(meta.len());
                 }
             }
         }
@@ -56,7 +96,99 @@ fn walk_dir_recursive(dir: &Path) -> Vec<PathBuf> {
         }
         Err(_) => {}
     }
-    files
+    (total_files, total_bytes, has_subdirs)
+}
+
+/// 统计 `screenshots/` 根目录占用：对历史日期子目录（`YYYY-MM-DD < today` 且无嵌套子目录）
+/// 按目录 mtime 做 O(1) 缓存复用，避免图片量达数万张时反复全盘扫描造成设置页卡顿。
+fn scan_screenshots_root_usage(screenshots_dir: &Path) -> Result<(u64, u64)> {
+    ensure_no_link(screenshots_dir)?;
+    if !screenshots_dir.exists() {
+        return Ok((0, 0));
+    }
+
+    let today = Local::now().date_naive();
+    let now_wall = SystemTime::now();
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+
+    let entries = match fs::read_dir(screenshots_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e.into()),
+    };
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                log::warn!("遍历截图目录失败 {}: {e}", screenshots_dir.display());
+                continue;
+            }
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if is_link_metadata(&meta) {
+            continue;
+        }
+        if meta.is_file() {
+            total_files = total_files.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(meta.len());
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+
+        let path = entry.path();
+        let is_past_date_dir = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .is_some_and(|date| date < today);
+        let dir_mtime = if is_past_date_dir {
+            meta.modified().ok().filter(|mtime| {
+                now_wall
+                    .duration_since(*mtime)
+                    .is_ok_and(|age| age >= StdDuration::from_secs(DIR_STATS_MTIME_SETTLE_SECS))
+            })
+        } else {
+            None
+        };
+
+        if let Some(mtime) = dir_mtime {
+            if let Ok(cache) = SCREENSHOT_DIR_STATS_CACHE.lock() {
+                if let Some(cached) = cache.get(&path).filter(|c| c.modified == mtime) {
+                    total_files = total_files.saturating_add(cached.total_files);
+                    total_bytes = total_bytes.saturating_add(cached.total_size_bytes);
+                    continue;
+                }
+            }
+        }
+
+        let (sub_files, sub_bytes, has_subdirs) = scan_dir_usage(&path);
+        total_files = total_files.saturating_add(sub_files);
+        total_bytes = total_bytes.saturating_add(sub_bytes);
+
+        if let Some(mtime) = dir_mtime.filter(|_| !has_subdirs) {
+            if let Ok(mut cache) = SCREENSHOT_DIR_STATS_CACHE.lock() {
+                if cache.len() >= MAX_DIR_STATS_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(
+                    path,
+                    CachedDirUsage {
+                        modified: mtime,
+                        total_files: sub_files,
+                        total_size_bytes: sub_bytes,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok((total_files, total_bytes))
 }
 
 /// 存储管理器
@@ -105,7 +237,10 @@ impl StorageManager {
             screenshots_deleted += self.cleanup_oldest_until_under_limit(database)?;
         }
 
-        // 清理完成后重新统计占用，确保日志与返回结果反映清理后的实际大小
+        // 清理完成后失效统计缓存并重新统计占用，确保日志与返回结果反映清理后的实际大小
+        if screenshots_deleted > 0 {
+            invalidate_storage_stats_cache_for(&self.data_dir);
+        }
         let total_size_mb = self.calculate_storage_size()? as f64 / 1024.0 / 1024.0;
 
         log::info!(
@@ -265,11 +400,7 @@ impl StorageManager {
             }
 
             // 先计算该目录大小，删除后从总量中扣减
-            let dir_size: u64 = walk_dir_recursive(&path)
-                .iter()
-                .filter_map(|p| fs::metadata(p).ok())
-                .map(|m| m.len())
-                .sum();
+            let (_, dir_size, _) = scan_dir_usage(&path);
 
             if let Err(error) =
                 database.clear_screenshot_paths_for_date(&date.format("%Y-%m-%d").to_string())
@@ -292,49 +423,32 @@ impl StorageManager {
             }
         }
 
+        if deleted_count > 0 {
+            invalidate_storage_stats_cache_for(&self.data_dir);
+        }
+
         Ok(deleted_count)
     }
 
     /// 计算当前存储占用大小（字节）
     fn calculate_storage_size(&self) -> Result<u64> {
         let screenshots_dir = self.data_dir.join("screenshots");
-        if !screenshots_dir.exists() {
-            return Ok(0);
-        }
-
-        let total_size: u64 = walk_dir_recursive(&screenshots_dir)
-            .iter()
-            .filter_map(|p| fs::metadata(p).ok())
-            .map(|m| m.len())
-            .sum();
-
+        let (_, total_size) = scan_screenshots_root_usage(&screenshots_dir)?;
         Ok(total_size)
     }
 
     /// 获取存储统计信息
     pub fn get_stats(&self) -> Result<StorageStats> {
         let screenshots_dir = self.data_dir.join("screenshots");
+        let (total_files, total_size_bytes) = scan_screenshots_root_usage(&screenshots_dir)?;
 
-        let mut stats = StorageStats::default();
-        ensure_no_link(&screenshots_dir)?;
-
-        if !screenshots_dir.exists() {
-            return Ok(stats);
-        }
-
-        // 遍历统计
-        for path in walk_dir_recursive(&screenshots_dir) {
-            if let Ok(metadata) = fs::metadata(&path) {
-                stats.total_files += 1;
-                stats.total_size_bytes += metadata.len();
-            }
-        }
-
-        stats.total_size_mb = stats.total_size_bytes as f64 / 1024.0 / 1024.0;
-        stats.storage_limit_mb = self.config.storage_limit_mb;
-        stats.retention_days = self.config.screenshot_retention_days;
-
-        Ok(stats)
+        Ok(StorageStats {
+            total_files,
+            total_size_bytes,
+            total_size_mb: total_size_bytes as f64 / 1024.0 / 1024.0,
+            storage_limit_mb: self.config.storage_limit_mb,
+            retention_days: self.config.screenshot_retention_days,
+        })
     }
 }
 
@@ -521,5 +635,53 @@ mod tests {
         assert!(db.get_activity_by_id(recent_id).unwrap().is_some());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 存储统计应单遍累计多日截图并在失效缓存后反映最新变化() {
+        let dir = std::env::temp_dir().join(format!("storage-stats-cache-{}", uuid::Uuid::new_v4()));
+        let old_dir = dir.join("screenshots/2020-01-01");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let today_dir = dir.join("screenshots").join(&today);
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&today_dir).unwrap();
+        fs::write(old_dir.join("a.jpg"), vec![1u8; 1024]).unwrap();
+        fs::write(today_dir.join("b.jpg"), vec![2u8; 2048]).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.jpg");
+            fs::write(&outside, vec![9u8; 4096]).unwrap();
+            std::os::unix::fs::symlink(&outside, old_dir.join("link.jpg")).unwrap();
+        }
+
+        let manager = StorageManager::new(
+            &dir,
+            StorageConfig {
+                screenshot_retention_days: 0,
+                storage_limit_mb: 4096,
+                ..Default::default()
+            },
+        );
+        let first = manager.get_stats().unwrap();
+        assert_eq!(first.total_files, 2);
+        assert_eq!(first.total_size_bytes, 3072);
+        assert_eq!(first.storage_limit_mb, 4096);
+        assert_eq!(first.retention_days, 0);
+
+        // 今天目录实时追加文件应立即反映
+        fs::write(today_dir.join("c.jpg"), vec![3u8; 512]).unwrap();
+        let second = manager.get_stats().unwrap();
+        assert_eq!(second.total_files, 3);
+        assert_eq!(second.total_size_bytes, 3584);
+
+        // 历史目录删除文件并失效缓存后应准确反映扣减
+        fs::remove_file(old_dir.join("a.jpg")).unwrap();
+        invalidate_storage_stats_cache_for(&dir);
+        let third = manager.get_stats().unwrap();
+        assert_eq!(third.total_files, 2);
+        assert_eq!(third.total_size_bytes, 2560);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -212,4 +212,40 @@ describe('SettingsStorage polling interval (Issue #191 behavioral tests)', () =>
     });
     expect(config.screenshot_interval).toBe(240);
   });
+
+  it('exposes JPEG quality presets and slider and displays keepForever when retention_days is 0', async () => {
+    setLocale('zh-CN');
+    const config = {
+      ...createStorageConfig(30),
+      storage: {
+        ...createStorageConfig(30).storage,
+        screenshot_retention_days: 0,
+        jpeg_quality: 85,
+      },
+    };
+    render(SettingsStorage, {
+      props: {
+        config,
+        storageStats: {
+          total_size_mb: 128.5,
+          storage_limit_mb: 2048,
+          retention_days: 0,
+          total_files: 600,
+        },
+      },
+    });
+
+    const compactBtn = screen.getByRole('button', { name: '省空间' });
+    await fireEvent.click(compactBtn);
+    expect(config.storage.jpeg_quality).toBe(55);
+    expect(compactBtn.getAttribute('aria-pressed')).toBe('true');
+
+    const qualitySlider = screen.getByRole('slider', { name: '归档图片质量 (JPEG)' }) as HTMLInputElement;
+    await fireEvent.input(qualitySlider, { target: { value: '70' } });
+    expect(config.storage.jpeg_quality).toBe(70);
+    expect(screen.getByRole('button', { name: '均衡' }).getAttribute('aria-pressed')).toBe('true');
+
+    // 永久保留(retention_days === 0)在统计卡中应显示「永久保留」而非「0 天」
+    expect(screen.queryByText('0 天')).toBeNull();
+  });
 });

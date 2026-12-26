@@ -1425,6 +1425,7 @@ pub async fn clear_old_activities(
         let state = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
         state.database.delete_activities_before_date(&yesterday)
     })?;
+    crate::storage::invalidate_storage_stats_cache_for(&data_dir);
     let failed_count = cleanup.failed_screenshot_paths.len();
     let message = if failed_count == 0 {
         format!(
@@ -1485,6 +1486,7 @@ fn delete_with_screenshots(
         (guard.data_dir.clone(), paths, deleted)
     };
     let cleanup = remove_screenshot_files(&data_dir, paths);
+    crate::storage::invalidate_storage_stats_cache_for(&data_dir);
     log::info!(
         "清理活动: {deleted} 条记录, {} 张截图, {} 个路径失败",
         cleanup.deleted_screenshots,

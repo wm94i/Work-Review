@@ -67,6 +67,7 @@ impl RecordingMaintenanceGuard {
             let mut guard = state.lock().map_err(|e| AppError::Unknown(e.to_string()))?;
             guard.is_data_maintenance = true;
             guard.data_epoch = guard.data_epoch.wrapping_add(1);
+            crate::storage::invalidate_storage_stats_cache_for(&guard.data_dir);
             guard.screenshot_service.cancel_pending_captures();
             guard.screenshot_service.clone()
         };
@@ -87,6 +88,7 @@ impl Drop for RecordingMaintenanceGuard {
     fn drop(&mut self) {
         if self.armed {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            crate::storage::invalidate_storage_stats_cache_for(&guard.data_dir);
             guard.is_data_maintenance = false;
         }
     }

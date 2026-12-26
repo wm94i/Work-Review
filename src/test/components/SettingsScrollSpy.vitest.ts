@@ -529,4 +529,130 @@ describe('Settings continuous scroll-spy & click-to-scroll (behavioral tests)', 
       expect(get(cache).config).toEqual(saves[1].config);
     },
   );
+
+  it('renders Settings immediately while get_storage_stats is still scanning in the background', async () => {
+    setLocale('zh-CN');
+    const pendingStorageStats: { resolve: ((value: unknown) => void) | null } = { resolve: null };
+    const baseHandler = (cmd: string) => {
+      if (cmd === 'get_storage_stats') {
+        return new Promise((resolve) => {
+          pendingStorageStats.resolve = resolve;
+        });
+      }
+      return undefined;
+    };
+
+    mockIPC((cmd) => {
+      const override = baseHandler(cmd);
+      if (override !== undefined) return override;
+      switch (cmd) {
+        case 'get_config':
+          return {
+            auto_start: false,
+            auto_start_silent: false,
+            screenshot_interval: 30,
+            ai_mode: 'local',
+            ui_visual_style: 'c',
+            avatar_enabled: false,
+            avatar_persona: 'companion',
+            avatar_preset: 'original',
+            avatar_click_through: false,
+            avatar_body_hidden: false,
+            avatar_proactive_ai_enabled: false,
+            break_reminder_enabled: false,
+            break_reminder_interval_minutes: 50,
+            background_image: null,
+            background_opacity: 0.15,
+            background_blur: 0,
+            projects: [],
+            privacy: {
+              app_rules: [],
+              excluded_keywords: [],
+              excluded_domains: [],
+              skip_private_windows: true,
+              unknown_url_fallback: null,
+            },
+            storage: {
+              screenshot_retention_days: 0,
+              metadata_cleanup_enabled: false,
+              metadata_retention_days: 30,
+              storage_limit_mb: 2048,
+              jpeg_quality: 70,
+              max_image_width: 1280,
+              screenshots_enabled: true,
+              screenshot_display_mode: 'active_window',
+              screenshot_width_mode: 'auto',
+            },
+            text_model: {
+              provider: 'ollama',
+              endpoint: 'http://localhost:11434',
+              model: 'qwen2.5',
+              api_key: null,
+            },
+            assistant_web_access_enabled: false,
+            assistant_search_provider: 'duckduckgo',
+            assistant_search_api_key: '',
+            memory_semantic_enabled: false,
+            semantic_auto_index: false,
+            embedding_provider: 'ollama',
+            embedding_endpoint: 'http://localhost:11434',
+            embedding_model: 'nomic-embed-text',
+            embedding_api_key: '',
+            assistant_memory_enabled: false,
+            localhost_api_enabled: false,
+            localhost_api_port: 47831,
+            localhost_api_host: null,
+            node_devices: [],
+            node_gateway: { device_name: null },
+          };
+        case 'get_ai_providers':
+          return [];
+        case 'get_data_dir':
+        case 'get_default_data_dir':
+          return 'D:\\data\\mock';
+        case 'get_runtime_platform':
+          return 'windows';
+        case 'get_running_apps':
+        case 'get_recent_apps':
+        case 'get_projects':
+        case 'list_assistant_memory_entries':
+        case 'fetch_models':
+          return [];
+        case 'get_node_gateway_status':
+          return { deviceId: 'dev-1', protocolVersion: '1', deviceName: 'Mock' };
+        case 'get_localhost_api_status':
+          return { enabled: false, baseUrl: '', tokenPreview: '', lastError: null };
+        case 'is_autostart_enabled':
+          return false;
+        case 'semantic_memory_status':
+          return {
+            status: 'idle',
+            rebuildRequired: false,
+            indexedActivities: 0,
+            totalActivities: 0,
+            pendingReindexDates: 0,
+            lastError: null,
+          };
+        default:
+          return null;
+      }
+    });
+
+    render(Settings);
+    // 设置页主体立即渲染，不等待慢速磁盘统计返回
+    await screen.findByRole('switch', { name: t('settingsGeneral.lightweightMode') });
+    expect(screen.getByText(t('settingsStorage.storageStatsLoading'))).toBeTruthy();
+
+    pendingStorageStats.resolve?.({
+      total_files: 4200,
+      total_size_mb: '512.4',
+      storage_limit_mb: 2048,
+      retention_days: 0,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('4200')).toBeTruthy();
+      expect(screen.queryByText(t('settingsStorage.storageStatsLoading'))).toBeNull();
+    });
+  });
 });

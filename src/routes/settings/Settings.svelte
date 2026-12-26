@@ -134,6 +134,9 @@
   let runningApps: string[] = [];
   let recentApps: string[] = [];
   let storageStats: StorageStats | null = null;
+  let storageStatsLoading = false;
+  let storageStatsRequestId = 0;
+  let settingsDestroyed = false;
   let dataDir = '';
   let defaultDataDir = '';
   let settingsRuntimePlatform = '';
@@ -627,6 +630,14 @@
       if (!loadedConfig.storage.screenshot_width_mode || !['auto', 'fixed'].includes(loadedConfig.storage.screenshot_width_mode)) {
         loadedConfig.storage.screenshot_width_mode = 'auto';
       }
+      const rawJpegQuality = Number(loadedConfig.storage.jpeg_quality);
+      loadedConfig.storage.jpeg_quality = Number.isFinite(rawJpegQuality)
+        ? Math.max(30, Math.min(95, Math.round(rawJpegQuality)))
+        : 85;
+      const rawMaxWidth = Number(loadedConfig.storage.max_image_width);
+      loadedConfig.storage.max_image_width = Number.isFinite(rawMaxWidth)
+        ? Math.max(640, Math.min(3840, Math.round(rawMaxWidth)))
+        : 1280;
       if (!loadedConfig.app_category_rules) loadedConfig.app_category_rules = [];
       if (!Array.isArray(loadedConfig.projects)) loadedConfig.projects = [];
       if (!loadedConfig.privacy) loadedConfig.privacy = {};
@@ -646,22 +657,38 @@
       return loadedConfig as SettingsConfig;
   }
 
-  // 加载配置
+  // 独立异步加载存储统计，避免大量历史截图扫描阻塞设置页打开
+  async function loadStorageStats() {
+    const requestId = ++storageStatsRequestId;
+    storageStatsLoading = true;
+    try {
+      const loadedStorageStats = await invoke<StorageStats>('get_storage_stats');
+      if (settingsDestroyed || requestId !== storageStatsRequestId) return;
+      storageStats = loadedStorageStats;
+    } catch (e) {
+      if (settingsDestroyed || requestId !== storageStatsRequestId) return;
+      console.error('获取存储统计失败:', e);
+    } finally {
+      if (!settingsDestroyed && requestId === storageStatsRequestId) {
+        storageStatsLoading = false;
+      }
+    }
+  }
+
+  // 加载配置（仅等待轻量配置与路径信息，存储空间统计改为后台异步更新）
   async function loadConfig() {
     loading = true;
     error = null;
     try {
-      const [loadedConfig, loadedProviders, loadedStorageStats, loadedDataDir, loadedDefaultDataDir, loadedRuntimePlatform] = await Promise.all([
+      const [loadedConfig, loadedProviders, loadedDataDir, loadedDefaultDataDir, loadedRuntimePlatform] = await Promise.all([
         invoke<DraftSettingsConfig>('get_config'),
         invoke<AiProvider[]>('get_ai_providers'),
-        invoke<StorageStats>('get_storage_stats'),
         invoke<string>('get_data_dir'),
         invoke<string>('get_default_data_dir'),
         invoke<string>('get_runtime_platform'),
       ]);
 
       providers = loadedProviders;
-      storageStats = loadedStorageStats;
       dataDir = loadedDataDir;
       defaultDataDir = loadedDefaultDataDir;
       settingsRuntimePlatform = loadedRuntimePlatform;
@@ -669,6 +696,7 @@
       config = normalizeLoadedConfig(loadedConfig);
       dirty = false;
       cache.setConfig(config);
+      void loadStorageStats();
     } catch (e) {
       error = formatUserError(e, t('common.loadFailedRetry'));
       console.error('加载配置失败:', e);
@@ -821,29 +849,22 @@
   // 清理缓存回调
   async function handleClearCache() {
     try {
-      const [latestStats, latestDataDir] = await Promise.all([
-        invoke<StorageStats>('get_storage_stats'),
-        invoke<string>('get_data_dir'),
-      ]);
-      storageStats = latestStats;
-      dataDir = latestDataDir;
+      dataDir = await invoke<string>('get_data_dir');
     } catch (e) {
-      console.error('刷新存储状态失败:', e);
+      console.error('刷新数据目录失败:', e);
     }
+    void loadStorageStats();
   }
 
   async function handleDataDirChanged() {
+    storageStats = null;
     try {
-      const [latestStats, latestDataDir] = await Promise.all([
-        invoke<StorageStats>('get_storage_stats'),
-        invoke<string>('get_data_dir'),
-      ]);
-      storageStats = latestStats;
-      dataDir = latestDataDir;
+      dataDir = await invoke<string>('get_data_dir');
       cache.clear();
     } catch (e) {
       console.error('切换数据目录后刷新状态失败:', e);
     }
+    void loadStorageStats();
   }
 
   function handleRestoreStateChange(event: CustomEvent<{ restoring: boolean }>) {
@@ -871,6 +892,8 @@
     loadRecentApps();
 
     return () => {
+      settingsDestroyed = true;
+      storageStatsRequestId += 1;
       unsubscribeCache();
       if (successTimer !== null) clearTimeout(successTimer);
     };
@@ -1095,6 +1118,7 @@
             <SettingsStorage
               bind:config
               {storageStats}
+              {storageStatsLoading}
               {dataDir}
               {defaultDataDir}
               hasUnsavedChanges={hasUnsavedChanges}

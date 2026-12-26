@@ -2161,6 +2161,8 @@ impl AppConfig {
             &self.custom_semantic_categories,
         );
         self.screenshot_interval = normalize_screenshot_interval(self.screenshot_interval);
+        self.storage.jpeg_quality = self.storage.jpeg_quality.clamp(30, 95);
+        self.storage.max_image_width = self.storage.max_image_width.clamp(640, 3840);
         self.idle_threshold_minutes = normalize_idle_threshold_minutes(self.idle_threshold_minutes);
         self.ui_visual_style = normalize_ui_visual_style(&self.ui_visual_style);
         self.avatar_scale = normalize_avatar_scale(self.avatar_scale);
