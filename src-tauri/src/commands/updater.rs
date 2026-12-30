@@ -1290,21 +1290,64 @@ pub async fn download_and_install_github_update(
                     Some(digest) => verify_asset_digest(&bytes, digest),
                     None => Ok(()),
                 };
-                digest_check.and_then(|()| {
-                    emit_update_status(
-                        &app,
-                        "installing",
-                        format!("下载及校验完成，正在安装（{source_label}）..."),
-                        Some(source_label.clone()),
-                        Some(update.version.clone()),
-                        None,
-                        None,
-                        Some(100),
-                    );
-                    update
-                        .install(bytes)
-                        .map_err(|error| AppError::Unknown(error.to_string()))
-                })
+                match digest_check {
+                    Ok(()) => {
+                        emit_update_status(
+                            &app,
+                            "installing",
+                            format!("下载及校验完成，正在安装（{source_label}）..."),
+                            Some(source_label.clone()),
+                            Some(update.version.clone()),
+                            None,
+                            None,
+                            Some(100),
+                        );
+
+                        #[cfg(target_os = "macos")]
+                        {
+                            let bundle_id = app.config().identifier.clone();
+                            let version_for_install = update.version.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                let outcome =
+                                    crate::macos_signing::try_install_macos_update_with_local_signing(
+                                        &bytes,
+                                        &version_for_install,
+                                        &bundle_id,
+                                    );
+                                (outcome, bytes)
+                            })
+                            .await
+                            {
+                                Ok((
+                                    Ok(
+                                        crate::macos_signing::MacosLocalUpdateInstallOutcome::InstalledWithLocalSigning { .. },
+                                    ),
+                                    _bytes,
+                                )) => Ok(()),
+                                Ok((
+                                    Ok(
+                                        crate::macos_signing::MacosLocalUpdateInstallOutcome::FallbackToDefaultInstaller,
+                                    ),
+                                    bytes,
+                                )) => update
+                                    .install(bytes)
+                                    .map_err(|error| AppError::Unknown(error.to_string())),
+                                Ok((Err(error), _bytes)) => Err(error),
+                                Err(error) => {
+                                    Err(AppError::Unknown(format!("macOS 更新安装任务异常: {error}")))
+                                }
+                            }
+                        }
+
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            update
+                                .install(bytes)
+                                .map_err(|error| AppError::Unknown(error.to_string()))
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(AppError::Unknown(error.to_string())),
         };

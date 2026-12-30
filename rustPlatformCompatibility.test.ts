@@ -48,6 +48,35 @@ test('Linux 发布构建不应编译仅供 macOS 或测试使用的符号', () =
     screenshot,
     /#\[cfg\(any\(target_os = "macos", target_os = "windows", test\)\)\]\n    fn persist_dynamic_image_capture/,
   );
+
+  const macosSigning = readSource('./src-tauri/src/macos_signing.rs');
+  assert.match(
+    macosSigning,
+    /#\[cfg\(any\(target_os = "macos", test\)\)\]\npub const LOCAL_SIGNER_COMMON_NAME/,
+    'LOCAL_SIGNER_COMMON_NAME 不应在非 macOS 发布构建中触发 dead_code',
+  );
+  assert.match(
+    macosSigning,
+    /#\[cfg\(any\(target_os = "macos", test\)\)\]\n#\[derive\(Debug, Clone, PartialEq, Eq\)\]\npub struct CodeSignatureInfo/,
+    'CodeSignatureInfo 应仅在 macOS 或测试构建中编译',
+  );
+  assert.match(
+    macosSigning,
+    /#\[cfg_attr\(not\(target_os = "macos"\), allow\(dead_code\)\)\]\n#\[derive\(Debug, Clone, Copy, PartialEq, Eq, Serialize\)\]\n#\[serde\(rename_all = "camelCase"\)\]\npub enum CodeSignatureKind/,
+    'CodeSignatureKind 应在非 macOS 构建中显式豁免未使用变体告警',
+  );
+
+  const autostart = readSource('./src-tauri/src/autostart.rs');
+  assert.match(
+    autostart,
+    /WindowsEnableMode::CurrentUser/,
+    'Windows 开机自启应固定使用 CurrentUser 模式，避免 HKLM/HKCU 注册项分裂',
+  );
+  assert.doesNotMatch(
+    autostart,
+    /WindowsEnableMode::Dynamic/,
+    '不得使用 WindowsEnableMode::Dynamic，防止提权场景写入 HKLM',
+  );
 });
 
 test('Linux X11 属性解码与 macOS URL 缓存应满足跨平台零警告门禁', () => {

@@ -6,6 +6,7 @@
   import { portalToBody } from '$lib/actions/portal.ts';
   import { trapFocus } from '$lib/utils/focusTrap.ts';
   import { showToast } from '$lib/stores/toast.ts';
+  import { confirmAndEnableMacosLocalSigning } from '$lib/utils/macosLocalSigning.ts';
 
   type MacPermissionId = 'screen_capture' | 'accessibility' | 'input_monitoring';
 
@@ -16,6 +17,8 @@
     shouldPrompt: boolean;
     avatarEnabled: boolean;
     isAdhocSigned: boolean;
+    isLocalSigned?: boolean;
+    canEnableLocalSigning?: boolean;
     screenCapture: boolean;
     accessibility: boolean;
     inputMonitoring: boolean;
@@ -51,6 +54,7 @@
   let pendingRefreshShowNotice = false;
   let openingId = $state<MacPermissionId | null>(null);
   let relaunching = $state(false);
+  let enablingLocalSigning = $state(false);
   let openedAnySettings = $state(false);
 
   // macOS 三项核心权限始终完整展示（含 macOS 15+ 键盘联动所需的输入监控），与设置页保持一致。
@@ -237,6 +241,21 @@
     }
   }
 
+  async function handleEnableLocalSigning(): Promise<void> {
+    if (enablingLocalSigning || !guideState) return;
+    enablingLocalSigning = true;
+    try {
+      const hasGrantedPermissions =
+        guideState.screenCapture || guideState.accessibility || guideState.inputMonitoring;
+      const outcome = await confirmAndEnableMacosLocalSigning({ hasGrantedPermissions });
+      if (outcome === 'enabled') {
+        open = false;
+      }
+    } finally {
+      enablingLocalSigning = false;
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape' && open) {
       event.preventDefault();
@@ -401,6 +420,28 @@
           </div>
         {/if}
       </details>
+
+      <!-- Optional local fixed signing prompt -->
+      {#if guideState.canEnableLocalSigning && !guideState.isLocalSigned}
+        <div class="mt-3 flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-indigo-200/75 dark:border-indigo-800/60 bg-indigo-50/70 dark:bg-indigo-950/30 px-3.5 py-2.5">
+          <div class="min-w-0 flex-1">
+            <div class="text-xs font-semibold text-indigo-900 dark:text-indigo-200">
+              {tr('localSigning.guideBannerTitle')}
+            </div>
+            <p class="mt-0.5 text-[11px] leading-4 text-indigo-700/90 dark:text-indigo-300/90">
+              {tr('localSigning.guideBannerBody')}
+            </p>
+          </div>
+          <button
+            type="button"
+            onclick={handleEnableLocalSigning}
+            disabled={enablingLocalSigning}
+            class="shrink-0 inline-flex min-h-8 items-center justify-center rounded-lg border border-indigo-300/90 dark:border-indigo-700/80 bg-white dark:bg-[#161b22] px-3 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 disabled:opacity-50 transition-colors"
+          >
+            {enablingLocalSigning ? tr('localSigning.enabling') : tr('localSigning.enableButton')}
+          </button>
+        </div>
+      {/if}
 
       <!-- Footer -->
       <div class="mt-5 flex items-center justify-between gap-2 flex-wrap">

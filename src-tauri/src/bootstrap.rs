@@ -44,6 +44,30 @@ pub(crate) fn should_hide_main_window_on_setup(config: &AppConfig, launch_args: 
     }
 }
 
+/// 结合配置加载状态判定启动时是否隐藏主窗口：
+/// 当配置读取进入故障安全模式（损坏/早启动读盘失败）时，默认配置中的 `auto_start_silent=false`
+/// 不可信，此时若启动参数已显式携带 `--hidden` / `--minimized`，应优先尊重显式隐藏参数。
+pub(crate) fn should_hide_main_window_on_setup_with_status(
+    config: &AppConfig,
+    config_load_status: ConfigLoadStatus,
+    launch_args: &[String],
+) -> bool {
+    if config_load_status.requires_fail_safe() {
+        return args_include_explicit_hidden_flag(launch_args);
+    }
+    should_hide_main_window_on_setup(config, launch_args)
+}
+
+/// 启动期仅在配置正常加载、应用开启自启且系统侧仍处于启用状态时才同步修复自启注册项，
+/// 避免覆盖用户在 Windows 任务管理器或系统登录项中手动禁用的设置。
+pub(crate) fn should_sync_autostart_on_setup(
+    config_auto_start: bool,
+    os_autostart_enabled: bool,
+    config_load_status: ConfigLoadStatus,
+) -> bool {
+    !config_load_status.requires_fail_safe() && config_auto_start && os_autostart_enabled
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn should_request_screen_capture_permission(
     has_screen_capture_permission: bool,

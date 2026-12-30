@@ -12,6 +12,7 @@ import { setLocale } from '$lib/i18n/index.ts';
 import Toast from '$lib/components/Toast.svelte';
 import UpdateDialog from '$lib/components/UpdateDialog.svelte';
 import MacPermissionGuideDialog from '$lib/components/MacPermissionGuideDialog.svelte';
+import SettingsSystem from '../../routes/settings/components/SettingsSystem.svelte';
 import { clearToast, showToast } from '$lib/stores/toast.ts';
 import {
   applyUpdateProgress,
@@ -744,6 +745,171 @@ describe('Toast action, UpdateDialog & MacPermissionGuideDialog', () => {
     render(MacPermissionGuideDialog);
     await new Promise((resolve) => setTimeout(resolve, 750));
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('shows local signing preservation note in UpdateDialog when local certificate is active on macOS', async () => {
+    setLocale('zh-CN');
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_runtime_platform') return 'macos';
+      if (command === 'get_macos_local_signing_status') {
+        return {
+          supported: true,
+          canEnable: false,
+          canReplaceBundle: true,
+          signatureKind: 'localCertificate',
+          isLocalSigned: true,
+          isManagedLocalSigner: true,
+          hasKeychainIdentity: true,
+          leafAuthority: 'Work Review Local Signer',
+          bundlePath: '/Applications/Work Review.app',
+          unavailableReason: null,
+        };
+      }
+      return null;
+    });
+
+    render(UpdateDialog);
+    openUpdateModal({
+      currentVersion: '1.2.3',
+      latestVersion: '1.2.4',
+      available: true,
+      autoUpdateReady: true,
+      prerelease: false,
+      releaseUrl: 'https://github.com/wm94i/Work-Review/releases/tag/v1.2.4',
+      body: '### 修复\n- 优化体验',
+      source: 'github.com',
+    });
+
+    const dialog = await screen.findByRole('dialog');
+    await waitFor(() => {
+      expect(dialog.textContent).toContain('已启用本机固定签名');
+      expect(dialog.textContent).not.toContain('公开包采用临时签名');
+    });
+  });
+
+  it('supports enabling and removing macOS local signing certificate in SettingsSystem with confirmation', async () => {
+    setLocale('zh-CN');
+    let localSigned = false;
+    let hasIdentity = false;
+
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_runtime_platform') return 'macos';
+      if (command === 'check_permissions') {
+        return {
+          screen_capture: true,
+          accessibility: true,
+          input_monitoring: true,
+          screenshot_supported: true,
+          avatar_input_supported: true,
+          all_granted: true,
+        };
+      }
+      if (command === 'get_macos_local_signing_status') {
+        return {
+          supported: true,
+          canEnable: !localSigned || !hasIdentity,
+          canReplaceBundle: true,
+          signatureKind: localSigned ? 'localCertificate' : 'adHoc',
+          isLocalSigned: localSigned,
+          isManagedLocalSigner: localSigned,
+          hasKeychainIdentity: hasIdentity,
+          leafAuthority: localSigned ? 'Work Review Local Signer' : null,
+          bundlePath: '/Applications/Work Review.app',
+          unavailableReason: null,
+        };
+      }
+      if (command === 'enable_macos_local_signing') {
+        localSigned = true;
+        hasIdentity = true;
+        return {
+          status: 'enabled',
+          requiresRelaunch: true,
+          message: '已开启升级免重授权限，正在重启应用',
+        };
+      }
+      if (command === 'remove_macos_local_signing') {
+        hasIdentity = false;
+        return {
+          status: 'removed',
+          requiresRelaunch: false,
+          message: '已移除本机签名证书',
+        };
+      }
+      return null;
+    });
+
+    render(SettingsSystem);
+    render(ConfirmDialog);
+    render(Toast);
+
+    const enableBtn = await screen.findByRole('button', { name: '开启' });
+    await fireEvent.click(enableBtn);
+
+    const confirmBtn = await screen.findByRole('button', { name: '继续开启' });
+    await fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('enable_macos_local_signing', undefined);
+      expect(relaunchMock).toHaveBeenCalledTimes(1);
+    });
+
+    const removeBtn = await screen.findByRole('button', { name: '移除证书' });
+    await fireEvent.click(removeBtn);
+
+    const confirmRemoveBtn = await screen.findAllByRole('button', { name: '移除证书' });
+    await fireEvent.click(confirmRemoveBtn[confirmRemoveBtn.length - 1]);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('remove_macos_local_signing', undefined);
+      expect(screen.getByRole('button', { name: '重新开启' })).toBeTruthy();
+    });
+  });
+
+  it('shows optional local signing prompt inside MacPermissionGuideDialog when canEnableLocalSigning is true', async () => {
+    setLocale('zh-CN');
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_macos_permission_guide_state') {
+        return {
+          platform: 'macos',
+          currentVersion: '1.2.4',
+          justUpdatedFrom: '1.2.3',
+          shouldPrompt: true,
+          avatarEnabled: true,
+          isAdhocSigned: true,
+          isLocalSigned: false,
+          canEnableLocalSigning: true,
+          screenCapture: false,
+          accessibility: true,
+          inputMonitoring: true,
+        };
+      }
+      if (command === 'enable_macos_local_signing') {
+        return {
+          status: 'cancelled',
+          requiresRelaunch: false,
+          message: '已取消配置本机签名证书',
+        };
+      }
+      return null;
+    });
+
+    render(MacPermissionGuideDialog);
+    render(ConfirmDialog);
+    render(Toast);
+
+    const dialog = await screen.findByRole('dialog', {}, { timeout: 2000 });
+    expect(dialog.textContent).toContain('不想每次更新都重新授权？');
+
+    const enableBtn = screen.getByRole('button', { name: '开启' });
+    await fireEvent.click(enableBtn);
+
+    const confirmBtn = await screen.findByRole('button', { name: '继续开启' });
+    await fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('enable_macos_local_signing', undefined);
+      expect(relaunchMock).not.toHaveBeenCalled();
+    });
   });
 });
 

@@ -270,13 +270,14 @@ pub async fn get_macos_permission_guide_state(
         .cloned()
         .unwrap_or_default();
 
-    let (screen_capture, accessibility, input_monitoring, is_adhoc_signed) =
+    let (screen_capture, accessibility, input_monitoring, is_adhoc_signed, local_signing_status) =
         tokio::task::spawn_blocking(|| {
             (
                 crate::screenshot::has_screen_capture_permission(),
                 crate::screenshot::has_accessibility_permission(false),
                 crate::screenshot::has_input_monitoring_permission(),
                 crate::screenshot::is_current_app_adhoc_signed(),
+                crate::macos_signing::get_status(),
             )
         })
         .await
@@ -297,10 +298,41 @@ pub async fn get_macos_permission_guide_state(
         "shouldPrompt": should_prompt,
         "avatarEnabled": avatar_enabled,
         "isAdhocSigned": is_adhoc_signed,
+        "isLocalSigned": local_signing_status.is_local_signed,
+        "canEnableLocalSigning": local_signing_status.can_enable,
         "screenCapture": screen_capture,
         "accessibility": accessibility,
         "inputMonitoring": input_monitoring,
     }))
+}
+
+/// 查询当前 macOS 本机固定签名证书状态（非 macOS 返回 `supported: false`）。
+#[tauri::command]
+pub async fn get_macos_local_signing_status(
+) -> Result<crate::macos_signing::MacosLocalSigningStatus, AppError> {
+    tokio::task::spawn_blocking(crate::macos_signing::get_status)
+        .await
+        .map_err(|e| AppError::Unknown(format!("查询本机签名状态失败: {e}")))
+}
+
+/// 在 macOS 上一键生成/复用本机代码签名证书、重签独立副本并原子替换当前 `.app`。
+#[tauri::command]
+pub async fn enable_macos_local_signing(
+    app: tauri::AppHandle,
+) -> Result<crate::macos_signing::MacosLocalSigningActionResult, AppError> {
+    let bundle_id = app.config().identifier.clone();
+    tokio::task::spawn_blocking(move || crate::macos_signing::enable_local_signing(&bundle_id))
+        .await
+        .map_err(|e| AppError::Unknown(format!("开启本机签名证书任务异常: {e}")))?
+}
+
+/// 移除登录钥匙串中的本机签名证书（保留当前已授权限，下次应用内更新回退默认签名）。
+#[tauri::command]
+pub async fn remove_macos_local_signing(
+) -> Result<crate::macos_signing::MacosLocalSigningActionResult, AppError> {
+    tokio::task::spawn_blocking(crate::macos_signing::remove_local_signing)
+        .await
+        .map_err(|e| AppError::Unknown(format!("移除本机签名证书任务异常: {e}")))?
 }
 
 #[cfg(target_os = "macos")]

@@ -18,7 +18,7 @@
   export let inlinePanel = false;
 
   const dispatch = createEventDispatcher<{ change: void }>();
-  const weekdayBase = new Date(Date.UTC(2026, 2, 1));
+  const weekdayBase = new Date(2026, 2, 1, 12);
 
   let rootElement: HTMLDivElement | null = null;
   let triggerElement: HTMLButtonElement | null = null;

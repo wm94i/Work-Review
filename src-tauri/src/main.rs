@@ -28,6 +28,7 @@ mod feishu_bot;
 mod idle_detector;
 mod linux_session;
 mod localhost_api;
+mod macos_signing;
 mod monitor;
 mod navigation_guard;
 mod node_gateway;
@@ -446,20 +447,44 @@ async fn main() {
             let state = app.state::<Arc<Mutex<AppState>>>();
             let should_hide_main_window = {
                 let state_guard = state.inner().lock().unwrap_or_else(|e| e.into_inner());
-                if state_guard.config.auto_start {
-                    if let Err(e) = autostart::enable_autostart(
-                        app.handle().clone(),
-                        state_guard.config.auto_start_silent,
-                    ) {
-                        log::warn!("同步修复开机自启注册项失败: {e}");
+                if !state_guard.config_load_status.requires_fail_safe()
+                    && state_guard.config.auto_start
+                {
+                    match autostart::is_autostart_enabled(app.handle().clone()) {
+                        Ok(os_enabled) => {
+                            if should_sync_autostart_on_setup(
+                                state_guard.config.auto_start,
+                                os_enabled,
+                                state_guard.config_load_status,
+                            ) {
+                                if let Err(e) = autostart::enable_autostart(
+                                    app.handle().clone(),
+                                    state_guard.config.auto_start_silent,
+                                ) {
+                                    log::warn!("同步修复开机自启注册项失败: {e}");
+                                }
+                            } else {
+                                log::info!(
+                                    "系统开机自启当前处于禁用状态，跳过启动期自动覆写（尊重系统启动项设置）"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("检测系统开机自启状态失败，跳过启动期同步: {e}");
+                        }
                     }
                 }
-                let result = should_hide_main_window_on_setup(&state_guard.config, &launch_args);
+                let result = should_hide_main_window_on_setup_with_status(
+                    &state_guard.config,
+                    state_guard.config_load_status,
+                    &launch_args,
+                );
                 log::info!(
-                    "启动窗口决策: show={} | auto_start={} auto_start_silent={} args={:?}",
+                    "启动窗口决策: show={} | auto_start={} auto_start_silent={} config_status={:?} args={:?}",
                     !result,
                     state_guard.config.auto_start,
                     state_guard.config.auto_start_silent,
+                    state_guard.config_load_status,
                     launch_args,
                 );
                 result
@@ -1056,12 +1081,14 @@ mod tests {
         resolve_browser_url_once, reusable_cached_active_window,
         screen_lock_check_interval_ms_for_platform, should_confirm_idle,
         should_emit_avatar_backlog_nudge, should_hide_main_window_on_setup,
-        should_initialize_avatar_input, should_initialize_startup_permissions,
-        should_merge_contiguous_activity, should_persist_merge_update, should_prevent_exit,
+        should_hide_main_window_on_setup_with_status, should_initialize_avatar_input,
+        should_initialize_startup_permissions, should_merge_contiguous_activity,
+        should_persist_merge_update, should_prevent_exit,
         should_probe_browser_url_before_change_detection, should_request_screen_capture_permission,
         should_run_ocr, should_run_startup_cleanup, should_skip_system_window,
-        tray_recording_toggle_action, tray_recording_toggle_label, AvatarNudgeRuntime,
-        BreakReminderRuntime, BreakReminderSignal, MainWindowCloseBehavior, RecordingToggleAction,
+        should_sync_autostart_on_setup, tray_recording_toggle_action, tray_recording_toggle_label,
+        AvatarNudgeRuntime, BreakReminderRuntime, BreakReminderSignal, MainWindowCloseBehavior,
+        RecordingToggleAction,
     };
     use crate::avatar_engine::{
         apply_avatar_visual_settings, default_avatar_state, derive_avatar_state,
@@ -1937,6 +1964,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn 配置故障安全模式下启动仍应尊重显式隐藏参数() {
+        let default_config = AppConfig::default();
+        assert!(should_hide_main_window_on_setup_with_status(
+            &default_config,
+            ConfigLoadStatus::Corrupted,
+            &[
+                "work-review".to_string(),
+                "--autostart".to_string(),
+                "--hidden".to_string()
+            ],
+        ));
+        assert!(!should_hide_main_window_on_setup_with_status(
+            &default_config,
+            ConfigLoadStatus::Corrupted,
+            &["work-review".to_string()],
+        ));
+        assert!(!should_hide_main_window_on_setup_with_status(
+            &default_config,
+            ConfigLoadStatus::Loaded,
+            &[
+                "work-review".to_string(),
+                "--autostart".to_string(),
+                "--hidden".to_string()
+            ],
+        ));
+    }
+
+    #[test]
+    fn 启动期仅在系统自启仍启用且配置正常时同步自启项() {
+        assert!(should_sync_autostart_on_setup(
+            true,
+            true,
+            ConfigLoadStatus::Loaded
+        ));
+        assert!(should_sync_autostart_on_setup(
+            true,
+            true,
+            ConfigLoadStatus::RecoveredFromBackup
+        ));
+        assert!(!should_sync_autostart_on_setup(
+            true,
+            false,
+            ConfigLoadStatus::Loaded
+        ));
+        assert!(!should_sync_autostart_on_setup(
+            false,
+            true,
+            ConfigLoadStatus::Loaded
+        ));
+        assert!(!should_sync_autostart_on_setup(
+            true,
+            true,
+            ConfigLoadStatus::Corrupted
+        ));
     }
 
     #[test]

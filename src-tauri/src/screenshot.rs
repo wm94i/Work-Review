@@ -165,7 +165,7 @@ pub fn has_input_monitoring_permission() -> bool {
 
 /// 解析 `codesign -dv` 的 stderr 输出，仅在明确为无证书 ad-hoc 签名且不存在
 /// Apple TeamIdentifier 时返回 true；本地自签名证书与正式 Developer ID 均返回 false。
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub fn parse_codesign_is_adhoc(codesign_stderr: &str) -> bool {
     let mut is_adhoc = false;
     let mut has_team_id = false;
@@ -215,44 +215,10 @@ pub fn macos_tcc_service_for_permission(permission: &str) -> Option<&'static str
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_bundle_adhoc_signed(bundle_path: &Path) -> bool {
-    match Command::new("/usr/bin/codesign")
-        .arg("-dv")
-        .arg(bundle_path)
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            parse_codesign_is_adhoc(&String::from_utf8_lossy(&output.stderr))
-        }
-        Ok(output) => {
-            log::warn!(
-                "检测 macOS 代码签名返回非零状态 ({}): status={}",
-                bundle_path.display(),
-                output.status
-            );
-            false
-        }
-        Err(error) => {
-            log::warn!(
-                "检测 macOS 代码签名状态失败 ({}): {error}",
-                bundle_path.display()
-            );
-            false
-        }
-    }
-}
-
-/// 检测当前运行的 macOS `.app` 是否为无证书 ad-hoc 签名（进程生命周期内不可变，缓存结果避免重复派生 codesign）。
+/// 检测当前运行的 macOS `.app` 是否为无证书 ad-hoc 签名（复用统一签名分类缓存，进程生命周期内不变）。
 #[cfg(target_os = "macos")]
 pub fn is_current_app_adhoc_signed() -> bool {
-    static IS_ADHOC_SIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS_ADHOC_SIGNED.get_or_init(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| macos_app_bundle_path_from_exe(&exe))
-            .is_some_and(|bundle| is_bundle_adhoc_signed(&bundle))
-    })
+    crate::macos_signing::current_app_signature().is_ad_hoc()
 }
 
 #[cfg(not(target_os = "macos"))]

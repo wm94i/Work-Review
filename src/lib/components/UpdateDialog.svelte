@@ -22,6 +22,7 @@
     installConfirmedUpdate,
     openSafeReleaseUrl,
   } from '$lib/utils/updater.ts';
+  import { fetchMacosLocalSigningStatus } from '$lib/utils/macosLocalSigning.ts';
 
   const currentLocale = $derived($locale);
   const tr = $derived((key: string, params: InterpolationParams = {}) => {
@@ -36,6 +37,8 @@
   const isPortable = $derived(release?.source === 'portable-release-api');
 
   let runtimePlatform = $state('');
+  let localSigningActive = $state(false);
+  let localSigningChecked = $state(false);
   let relaunching = $state(false);
   const isVerificationFallback = $derived(
     Boolean(release)
@@ -59,6 +62,26 @@
       .catch(() => {
         runtimePlatform = '';
       });
+  });
+
+  $effect(() => {
+    if (!uiState.modalOpen) {
+      localSigningChecked = false;
+      return;
+    }
+    if (runtimePlatform !== 'macos' || localSigningChecked) {
+      return;
+    }
+    localSigningChecked = true;
+    fetchMacosLocalSigningStatus().then((status) => {
+      localSigningActive = Boolean(
+        status
+        && (
+          status.signatureKind === 'developerId'
+          || (status.isLocalSigned && (!status.isManagedLocalSigner || status.hasKeychainIdentity))
+        ),
+      );
+    });
   });
 
   const progressPercent = $derived(
@@ -243,7 +266,7 @@
 
           {#if runtimePlatform === 'macos' && release.autoUpdateReady}
             <p class="text-xs leading-5 text-slate-500 dark:text-[#8b949e]">
-              {tr('updater.macosUpgradeNote')}
+              {tr(localSigningActive ? 'updater.macosUpgradeNoteLocalSigned' : 'updater.macosUpgradeNote')}
             </p>
           {/if}
         </div>

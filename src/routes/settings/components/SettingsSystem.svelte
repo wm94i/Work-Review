@@ -4,6 +4,13 @@
   import { relaunch } from '@tauri-apps/plugin-process';
   import { locale, t } from '$lib/i18n/index.ts';
   import { showToast } from '$lib/stores/toast.ts';
+  import {
+    confirmAndEnableMacosLocalSigning,
+    confirmAndRemoveMacosLocalSigning,
+    fetchMacosLocalSigningStatus,
+    getUnavailableReasonKey,
+    type MacosLocalSigningStatus,
+  } from '$lib/utils/macosLocalSigning.ts';
 
   type PermissionId = 'screen_capture' | 'accessibility' | 'input_monitoring';
 
@@ -60,6 +67,9 @@
   let runtimePlatform = '';
   let permissionStatus: PermissionStatus | null = null;
   let linuxSessionSupport: LinuxSessionSupport | null = null;
+  let localSigningStatus: MacosLocalSigningStatus | null = null;
+  let localSigningBusy = false;
+  let localSigningAction: 'enabling' | 'removing' | null = null;
   let refreshing = false;
   let relaunching = false;
   let gnomeExtensionInstalling = false;
@@ -188,8 +198,13 @@
 
       if (runtimePlatform === 'linux') {
         linuxSessionSupport = await invoke<LinuxSessionSupport>('get_linux_session_support');
+        localSigningStatus = null;
+      } else if (runtimePlatform === 'macos') {
+        linuxSessionSupport = null;
+        localSigningStatus = await fetchMacosLocalSigningStatus();
       } else {
         linuxSessionSupport = null;
+        localSigningStatus = null;
       }
 
       if (showNotice && runtimePlatform === 'macos') {
@@ -289,6 +304,41 @@
     }
   }
 
+  async function handleEnableLocalSigning() {
+    if (localSigningBusy) return;
+    localSigningBusy = true;
+    localSigningAction = 'enabling';
+    try {
+      const hasGrantedPermissions = Boolean(
+        permissionStatus && (
+          permissionStatus.screenCapture
+          || permissionStatus.accessibility
+          || permissionStatus.inputMonitoring
+        ),
+      );
+      await confirmAndEnableMacosLocalSigning({ hasGrantedPermissions });
+      localSigningStatus = await fetchMacosLocalSigningStatus();
+    } finally {
+      localSigningBusy = false;
+      localSigningAction = null;
+    }
+  }
+
+  async function handleRemoveLocalSigning() {
+    if (localSigningBusy) return;
+    localSigningBusy = true;
+    localSigningAction = 'removing';
+    try {
+      const outcome = await confirmAndRemoveMacosLocalSigning();
+      if (outcome === 'removed') {
+        localSigningStatus = await fetchMacosLocalSigningStatus();
+      }
+    } finally {
+      localSigningBusy = false;
+      localSigningAction = null;
+    }
+  }
+
   function permissionSetupMessageKey(permissionId: PermissionId) {
     if (permissionId === 'input_monitoring') {
       return 'settingsGeneral.permissionsInputMonitoringGuide';
@@ -350,6 +400,79 @@
       </button>
     </div>
   </div>
+
+  {#if runtimePlatform === 'macos' && localSigningStatus}
+    {@const signingReady = localSigningStatus.signatureKind === 'developerId' || (localSigningStatus.isLocalSigned && (!localSigningStatus.isManagedLocalSigner || localSigningStatus.hasKeychainIdentity))}
+    <div class={`mt-2.5 permission-item-card ${signingReady ? 'permission-item-card-ready' : 'permission-item-card-action'}`}>
+      <div class="permission-item-main">
+        <div class="permission-item-leading">
+          <span class={`permission-item-marker ${signingReady ? 'permission-item-marker-ready' : 'permission-item-marker-action'}`}></span>
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="permission-item-title">{t('localSigning.title')}</span>
+              <span class={`permission-status-pill ${signingReady ? 'permission-status-pill-ready' : 'permission-status-pill-warn'}`}>
+                {#if localSigningStatus.signatureKind === 'developerId'}
+                  {t('localSigning.statusDeveloperId')}
+                {:else if localSigningStatus.isLocalSigned && (!localSigningStatus.isManagedLocalSigner || localSigningStatus.hasKeychainIdentity)}
+                  {t('localSigning.statusEnabled')}
+                {:else if localSigningStatus.isManagedLocalSigner && !localSigningStatus.hasKeychainIdentity}
+                  {t('localSigning.statusEnabledMissingCert')}
+                {:else if !localSigningStatus.canReplaceBundle}
+                  {t('localSigning.statusUnavailable')}
+                {:else}
+                  {t('localSigning.statusAdhoc')}
+                {/if}
+              </span>
+            </div>
+            <div class="permission-item-copy">
+              {#if localSigningStatus.signatureKind === 'developerId'}
+                {t('localSigning.activeHint', { authority: localSigningStatus.leafAuthority || 'Developer ID' })}
+              {:else if localSigningStatus.isLocalSigned && (!localSigningStatus.isManagedLocalSigner || localSigningStatus.hasKeychainIdentity)}
+                {t('localSigning.activeHint', { authority: localSigningStatus.leafAuthority || 'Work Review Local Signer' })}
+              {:else if localSigningStatus.isManagedLocalSigner && !localSigningStatus.hasKeychainIdentity}
+                {t('localSigning.missingCertHint')}
+              {:else if !localSigningStatus.canReplaceBundle}
+                {t(getUnavailableReasonKey(localSigningStatus.unavailableReason))}
+              {:else}
+                {t('localSigning.description')}
+              {/if}
+            </div>
+          </div>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-2">
+          {#if localSigningStatus.canEnable}
+            <button
+              type="button"
+              class="permission-status-pill permission-status-pill-action"
+              on:click={handleEnableLocalSigning}
+              disabled={localSigningBusy}
+            >
+              {#if localSigningBusy && localSigningAction === 'enabling'}
+                {t('localSigning.enabling')}
+              {:else if localSigningStatus.isManagedLocalSigner && !localSigningStatus.hasKeychainIdentity}
+                {t('localSigning.reenableButton')}
+              {:else}
+                {t('localSigning.enableButton')}
+              {/if}
+            </button>
+          {/if}
+          {#if localSigningStatus.hasKeychainIdentity}
+            <button
+              type="button"
+              class="permission-refresh-button"
+              on:click={handleRemoveLocalSigning}
+              disabled={localSigningBusy}
+            >
+              {localSigningBusy && localSigningAction === 'removing'
+                ? t('localSigning.removing')
+                : t('localSigning.removeButton')}
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 
   {#if showPermissionDetails}
     <div class="permission-details-panel">
