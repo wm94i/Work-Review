@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- Hardened Runtime 下由应用进程直接请求浏览器和 System Events 自动化授权 -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+
     <!-- 屏幕录制权限（截屏功能需要） -->
     <key>com.apple.security.device.screen-capture</key>
     <true/>

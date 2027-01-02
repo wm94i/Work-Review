@@ -99,6 +99,15 @@ test('Linux X11 属性解码与 macOS URL 缓存应满足跨平台零警告门�
   );
 });
 
+test('macOS 浏览器 URL 轮询不应反复启动 osascript 子进程', () => {
+  const monitor = readSource('./src-tauri/src/monitor.rs');
+  assert.doesNotMatch(
+    monitor,
+    /Command::new\(\s*"(?:\/usr\/bin\/)?osascript"/,
+    '浏览器 AppleScript 与 System Events 兜底均应在进程内执行',
+  );
+});
+
 test('Windows 发布构建应保留明确类型并隔离 Unix 测试依赖', () => {
   const monitor = readSource('./src-tauri/src/monitor.rs');
   const ocr = readSource('./src-tauri/src/ocr.rs');

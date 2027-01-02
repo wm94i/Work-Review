@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use std::process::{Command, Output, Stdio};
 #[cfg(any(target_os = "windows", test))]
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Condvar};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use std::sync::{Arc, Mutex};
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::thread;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use std::time::SystemTime;
@@ -47,7 +47,7 @@ const MONITOR_COMMAND_TIMEOUT: Duration = Duration::from_millis(1200);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_MONITOR_COMMAND_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn run_monitor_command_with_timeout(command: &mut Command, context: &str) -> Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -2393,6 +2393,24 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn 进程内浏览器脚本应隔离失败并保留多行候选和中文() {
+        use super::macos_browser_script::run;
+
+        assert_eq!(
+            run(r#"return "https://example.com/一""#.into()).as_deref(),
+            Some("https://example.com/一")
+        );
+        assert_eq!(run("error number -1743".into()), None);
+        let output = run(
+            r#"return "value" & tab & "https://example.com/二" & linefeed & "title" & tab & "标题""#
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(output, "value\thttps://example.com/二\ntitle\t标题");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn zen_浏览器应走_system_events_兜底() {
         assert_eq!(
             browser_url_system_events_process_name_macos("zen browser"),
@@ -3721,7 +3739,7 @@ fn normalize_macos_frontmost_app_name(
 #[cfg(any(target_os = "macos", test))]
 fn build_running_guarded_browser_script_macos(app_name: &str, inner: &str) -> String {
     format!(
-        "if application \"{app_name}\" is running then\n    tell application \"{app_name}\"\n{inner}\n    end tell\nelse\n    return \"\"\nend if"
+        "with timeout of 1 second\nif application \"{app_name}\" is running then\n    tell application \"{app_name}\"\n{inner}\n    end tell\nelse\n    return \"\"\nend if\nend timeout"
     )
 }
 
@@ -3979,7 +3997,8 @@ fn http_url_rest(url: &str) -> Option<&str> {
 #[cfg(target_os = "macos")]
 fn browser_url_ui_script_macos(process_name: &str) -> String {
     format!(
-        r#"set output to ""
+        r#"with timeout of 1 second
+set output to ""
 tell application "System Events"
     tell process "{process_name}"
         if (count of windows) is 0 then return ""
@@ -3991,8 +4010,10 @@ tell application "System Events"
         return my collect_url_candidates(frontWin)
     end tell
 end tell
+end timeout
 
 on collect_url_candidates(rootElem)
+    with timeout of 1 second
     using terms from application "System Events"
         tell application "System Events"
             set output to ""
@@ -4030,6 +4051,7 @@ on collect_url_candidates(rootElem)
             return output
         end tell
     end using terms from
+    end timeout
 end collect_url_candidates"#
     )
 }
@@ -4088,22 +4110,82 @@ fn best_browser_url_candidate_from_output(output: &str) -> Option<String> {
     best_match.map(|(_, url)| url)
 }
 
+// 每轮启动 osascript 会反复向 WindowServer 注册短生命周期的应用（见 #181）。
+// 在同一后台线程内执行两种 URL 脚本，避免阻塞主线程或积压失效的窗口查询。
 #[cfg(target_os = "macos")]
-fn get_browser_url_via_system_events(process_name: &str) -> Option<String> {
-    let script = browser_url_ui_script_macos(process_name);
-    let output = run_monitor_command_with_timeout(
-        Command::new("osascript").arg("-e").arg(script),
-        &format!("{process_name} URL UI 采集"),
-    )
-    .ok()?;
+mod macos_browser_script {
+    use super::{nsstring_to_string, MAX_MONITOR_COMMAND_OUTPUT_BYTES, MONITOR_COMMAND_TIMEOUT};
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::NSString;
+    use objc::rc::{autoreleasepool, StrongPtr};
+    use once_cell::sync::Lazy;
+    use std::{sync::mpsc, thread, time::Instant};
 
-    if !output.status.success() {
-        log::warn!("获取浏览器 UI URL 失败: status={:?}", output.status.code());
-        return None;
+    struct Request {
+        source: String,
+        deadline: Instant,
+        reply: mpsc::Sender<Option<String>>,
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    best_browser_url_candidate_from_output(&stdout)
+    static WORKER: Lazy<Option<mpsc::SyncSender<Request>>> = Lazy::new(|| {
+        let (tx, rx) = mpsc::sync_channel::<Request>(1);
+        thread::Builder::new()
+            .name("browser-applescript".into())
+            .spawn(move || {
+                for request in rx {
+                    if Instant::now() < request.deadline {
+                        let _ = request.reply.send(execute(&request.source));
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    });
+
+    pub(super) fn run(source: String) -> Option<String> {
+        let (reply, result) = mpsc::channel();
+        let deadline = Instant::now() + MONITOR_COMMAND_TIMEOUT;
+        WORKER
+            .as_ref()?
+            .try_send(Request {
+                source,
+                deadline,
+                reply,
+            })
+            .ok()?;
+        // 超时只结束本次等待，不会取消已发送的 Apple Event。独立通道隔离迟到的回复。
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()?
+    }
+
+    fn execute(source: &str) -> Option<String> {
+        // SAFETY: alloc/init 返回的两个对象由 StrongPtr 释放。自动释放的描述符和
+        // NSString 仅在本轮池内访问，跨线程只传递已拷贝的 Rust 字符串。
+        autoreleasepool(|| unsafe {
+            let text = StrongPtr::new(NSString::alloc(nil).init_str(source));
+            let alloc: id = msg_send![class!(NSAppleScript), alloc];
+            let script = StrongPtr::new(msg_send![alloc, initWithSource: *text]);
+            if *script == nil {
+                return None;
+            }
+            let reply: id = msg_send![*script, executeAndReturnError: std::ptr::null_mut::<id>()];
+            if reply == nil {
+                return None;
+            }
+            let value: id = msg_send![reply, stringValue];
+            if value == nil || value.len() as u64 > MAX_MONITOR_COMMAND_OUTPUT_BYTES {
+                return None;
+            }
+            nsstring_to_string(value)
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn get_browser_url_via_system_events(process_name: &str) -> Option<String> {
+    let output = macos_browser_script::run(browser_url_ui_script_macos(process_name))?;
+    best_browser_url_candidate_from_output(&output)
 }
 
 #[cfg(target_os = "macos")]
@@ -4171,37 +4253,17 @@ fn get_browser_url_uncached_macos(app_name: &str, window_title: &str) -> Option<
         return infer_browser_page_hint(window_title);
     }
 
-    let Some((script, browser_name)) = browser_url_script_macos(&app_lower) else {
+    let Some((script, _)) = browser_url_script_macos(&app_lower) else {
         log::debug!("当前浏览器未配置 AppleScript，尝试窗口标题兜底");
         return infer_browser_page_hint(window_title);
     };
 
-    log::debug!("尝试通过 AppleScript 获取浏览器 URL");
-
-    let output = match run_monitor_command_with_timeout(
-        Command::new("osascript").arg("-e").arg(script),
-        &format!("{browser_name} URL 采集"),
-    ) {
-        Ok(output) => output,
-        Err(err) => {
-            log::debug!("执行浏览器 URL AppleScript 失败: {err}");
-            return infer_browser_page_hint(window_title);
-        }
-    };
-
-    if output.status.success() {
-        let raw_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if let Some(url) = normalize_browser_url_candidate(&raw_url).filter(|u| {
+    macos_browser_script::run(script)
+        .and_then(|raw| normalize_browser_url_candidate(raw.trim()))
+        .filter(|u| {
             u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file://")
-        }) {
-            return Some(url);
-        }
-        log::debug!("浏览器 AppleScript 返回空或无效 URL，尝试窗口标题兜底");
-    } else {
-        log::warn!("获取浏览器 URL 失败: status={:?}", output.status.code());
-    }
-
-    infer_browser_page_hint(window_title)
+        })
+        .or_else(|| infer_browser_page_hint(window_title))
 }
 
 #[cfg(any(target_os = "linux", test))]
